@@ -19,7 +19,8 @@
 #define __pte_to_phys(pte)	(pte_val(pte) & PTE_ADDR_MASK)
 #define __pmd_to_phys(pmd)	__pte_to_phys(pmd_pte(pmd))
 #define pte_pfn(pte)		(__pte_to_phys(pte) >> PAGE_SHIFT)
-#define pte_young(pte)		0
+#define PTE_STUB_AF		(1UL << 10)
+#define pte_young(p)		(!!((p).pte & PTE_STUB_AF))
 
 #define pgd_offset(mm, address)		mm
 #define p4d_none(p4d)		0
@@ -60,7 +61,10 @@ static inline int pgd_bad(pgd_t pgd)		{ return 0; }
 static inline int __ptep_test_and_clear_young(void *vma, int address,
 					      pte_t *ptep)
 {
-	return 0;
+	int old = pte_young(*ptep);
+
+	ptep->pte &= ~PTE_STUB_AF;
+	return old;
 }
 #define ptep_test_and_clear_young(vma, address, ptep) __ptep_test_and_clear_young(vma, address, ptep)
 #else

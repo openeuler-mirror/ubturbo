@@ -10,6 +10,7 @@
 #include <linux/mm.h>
 #include <linux/page-flags.h>
 #include <linux/page-flags-layout.h>
+#include <linux/page_idle.h>
 #include <asm/cmpxchg.h>
 
 /*

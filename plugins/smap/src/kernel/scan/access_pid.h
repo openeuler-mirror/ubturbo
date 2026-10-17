@@ -163,6 +163,12 @@ static inline bool access_pid_cur_last_scanning(struct access_pid *ap)
 	return ap->type == NORMAL_SCAN && ap->cur_times + 1 >= ap->ntimes;
 }
 
+/* First scan round = registration (no idle fallback); subsequent rounds = evidence. */
+static inline bool access_pid_is_first_scan(struct access_pid *ap)
+{
+	return ap->cur_times == 0;
+}
+
 static inline void clear_vm_mapping(u8 *priors, u32 len)
 {
 	if (priors)

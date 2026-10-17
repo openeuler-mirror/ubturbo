@@ -28,7 +28,10 @@ SET(GTEST_TARBALL_NAME "ros-humble-gtest-vendor_${GTEST_VERSION}.orig.tar.gz")
 SET(GTEST_TARBALL_SHA256 "79b5f1bd841f84ac1b289ab362031cb18ef396fb6234ddf003af09bca3e050fa")
 SET(GTEST_OPENEULER_REPO "https://gitcode.com/src-openeuler/googletest.git")
 SET(GTEST_OPENEULER_BRANCH "humble")
-SET(GTEST_OPENEULER_RAW_URL "https://gitcode.com/api/v5/repos/src-openeuler/googletest/raw/${GTEST_TARBALL_NAME}?ref=${GTEST_OPENEULER_BRANCH}")
+# 下载 URL 仅供回退：gitcode API v5 raw 接口已下线（404），新版 raw 路径
+# 不直接回传文件。推荐方式：将 googletest 源码放置到本地 vendor 目录
+# ${THIRD_PARTY_DIR}/googletest（见上方 IF 分支）后直接使用，跳过下载
+SET(GTEST_OPENEULER_RAW_URL "https://gitcode.com/src-openeuler/googletest/raw/${GTEST_OPENEULER_BRANCH}/${GTEST_TARBALL_NAME}")
 SET(GTEST_DOWNLOAD_DIR ${CMAKE_BINARY_DIR}/3rdparty/gtest-download)
 SET(GTEST_LOCAL_VENDOR_DIR ${THIRD_PARTY_DIR}/googletest)
 
@@ -60,6 +63,9 @@ SET(GTEST_CMAKE_ARGS
 EXTERNALPROJECT_ADD(gtest
   SOURCE_DIR ${GTEST_SOURCE_DIR}
   CMAKE_ARGS ${GTEST_CMAKE_ARGS}
+  # googletest 的 internal_utils.cmake 对 Debug 构建加 "d" 后缀（libgtestd.a），
+  # 与 TARGET_GTEST 的链接名 libgtest.a 不符；测试依赖统一用 Release 构建
+  -DCMAKE_BUILD_TYPE=Release
   DOWNLOAD_COMMAND ${GTEST_DOWNLOAD_COMMAND}
   LOG_DOWNLOAD On
   LOG_CONFIGURE On
