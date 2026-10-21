@@ -539,7 +539,7 @@ static int hva_to_hpa_hugetlb(struct kvm *kvm, u64 host_va,
 		actc_data_add_fast(paddr, page, ap, g_pagesize_huge);
 
 	if (access_pid_cur_last_scanning(ap))
-		add_to_bm_huge(host_va, page, ap);
+		add_to_bm_huge(page, ap);
 
 	return 0;
 }

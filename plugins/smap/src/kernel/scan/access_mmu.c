@@ -143,50 +143,27 @@ int add_to_bm_page_fast(u64 paddr, int nid, u64 acidx, struct access_pid *ap)
 	return 0;
 }
 
-static int calc_vaddr_acidx(u64 vaddr, struct vm_mapping_info *info, u64 *acidx)
+void fill_vm_prior(struct vm_mapping_info *info)
 {
-	int i;
-	*acidx = 0;
-	int shift = __builtin_ctz(g_pagesize_huge);
-	for (i = 0; i < info->nr_segs; i++) {
-		bool flag = vaddr < info->segs[i].start ||
-			    vaddr >= info->segs[i].end;
-		if (flag) {
-			*acidx += info->segs[i].hugepages;
-			continue;
-		}
-		*acidx += (vaddr - info->segs[i].start) >> shift;
-		return 0;
-	}
-	return -ERANGE;
-}
-
-static void set_pa_prior(struct access_pid *ap, u64 vaddr)
-{
-	u8 prior;
 	int prior_bits;
-	u64 va_idx;
-	int shift = __builtin_ctz(g_pagesize_huge);
-	int ret = calc_vaddr_acidx(vaddr, &ap->info, &va_idx);
-	if (ret != 0 || va_idx >= ap->info.vm_size) {
-		pr_debug("set pa prior out of range\n");
-		return;
-	}
-	if (va_idx & (1 << (shift - 1))) {
-		pr_debug("va_idx is not aligned\n");
-		return;
-	}
+	u64 i;
 
-	prior_bits = MAPPING_U32_BITS - __builtin_clz(ap->info.vm_size);
-	if (prior_bits > MAPPING_PRIOR_BIT) {
-		prior = va_idx >> (prior_bits - MAPPING_PRIOR_BIT);
-	} else {
-		prior = va_idx;
+	if (!info->priors)
+		return;
+
+	/* prior 只依赖分配序(线性 2M 页下标)，add 时一次性填满，
+	 * 避免每次扫描页表遍历时逐页重建。 */
+	prior_bits = MAPPING_U32_BITS - __builtin_clz(info->vm_size);
+	for (i = 0; i < info->vm_size; i++) {
+		if (prior_bits > MAPPING_PRIOR_BIT)
+			info->priors[i] =
+				(u8)(i >> (prior_bits - MAPPING_PRIOR_BIT));
+		else
+			info->priors[i] = (u8)i;
 	}
-	ap->info.priors[va_idx] = prior;
 }
 
-int add_to_bm_hugepage(u64 vaddr, struct page *page, struct access_pid *ap)
+int add_to_bm_hugepage(struct page *page, struct access_pid *ap)
 {
 	int nid, ret;
 	u64 acidx;
@@ -258,7 +235,6 @@ int add_to_bm_hugepage(u64 vaddr, struct page *page, struct access_pid *ap)
 		set_bit(acidx, ap->paddr_bm[nid]);
 		ap->page_num[nid]++;
 	}
-	set_pa_prior(ap, vaddr);
 	return 0;
 }
 
@@ -311,12 +287,12 @@ static bool is_page_ready_for_migrate(struct page *page)
 	return true;
 }
 
-static int add_to_bm(unsigned long vaddr, pagemap_entry_t *pme,
-		     struct pagemapread *pm)
+static int add_to_bm(pagemap_entry_t *pme, struct pagemapread *pm)
 {
 	u64 paddr;
 	u64 pfn;
 	struct page *page;
+
 	pfn = pme->pme & PM_PFRAME_MASK;
 	if (!pfn || !(pme->pme & PM_PRESENT))
 		goto inc_pm_pos;
@@ -353,7 +329,7 @@ static int add_to_bm(unsigned long vaddr, pagemap_entry_t *pme,
 		pm->mig_info.folios[pm->mig_info.mig_cnt++] = page_folio(page);
 	} else {
 		if (is_access_hugepage())
-			add_to_bm_huge(vaddr, page, pm->ap);
+			add_to_bm_huge(page, pm->ap);
 		else
 			add_to_bm_page(paddr, page, pm->ap);
 	}
@@ -409,7 +385,7 @@ static int pagemap_pte_range(pte_t *pte, unsigned long addr, unsigned long next,
 	pagemap_entry_t pme;
 
 	pme = pte_to_pagemap_entry(pm, vma, addr, ptep_get(pte));
-	return add_to_bm(addr, &pme, pm);
+	return add_to_bm(&pme, pm);
 }
 
 static int pagemap_hugetlb_range(pte_t *ptep, unsigned long hmask,
@@ -431,7 +407,7 @@ static int pagemap_hugetlb_range(pte_t *ptep, unsigned long hmask,
 		flags |= PM_PRESENT;
 		frame = pte_pfn(pte) + ((addr & ~hmask) >> PAGE_SHIFT);
 		pme = make_pme(frame, flags);
-		err = add_to_bm(addr, &pme, pm);
+		err = add_to_bm(&pme, pm);
 	}
 	return err;
 }

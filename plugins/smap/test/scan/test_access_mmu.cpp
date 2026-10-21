@@ -127,8 +127,6 @@ TEST_F(AccessMMUTest, AddToBMPageCalcFail)
     EXPECT_EQ(1, ret);
 }
 
-extern "C" void set_pa_prior(struct access_pid *ap, u64 vaddr);
-
 TEST_F(AccessMMUTest, AddToBMPageNumaNoNode)
 {
     MOCKER(is_access_hugepage).stubs().will(returnValue(false));
@@ -140,7 +138,7 @@ TEST_F(AccessMMUTest, AddToBMPageNumaNoNode)
     EXPECT_EQ(-EINVAL, ret);
 }
 
-extern "C" int add_to_bm_hugepage(u64 vaddr, struct page *page, struct access_pid *ap);
+extern "C" int add_to_bm_hugepage(struct page *page, struct access_pid *ap);
 extern "C" int page_to_nid(const struct page *page);
 extern "C" int calc_paddr_acidx_acpi_known_nid(u64 paddr, int nid, u64 *index, int page_size);
 extern "C" int remote_ram_snapshot_paddr_acidx_known_nid(const struct remote_ram_snapshot *snapshot, u64 pa, int nid,
@@ -162,11 +160,11 @@ TEST_F(AccessMMUTest, AddToBmHugepageLocalNuma)
     ap.paddr_bm[0] = (unsigned long *)calloc(2, sizeof(unsigned long));
     struct page page = {};
 
-    ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
+    ret = add_to_bm_hugepage(&page, &ap);
     EXPECT_EQ(0, ret);
     EXPECT_EQ((size_t)1, ap.page_num[0]);
 
-    ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
+    ret = add_to_bm_hugepage(&page, &ap);
     EXPECT_EQ(0, ret);
     EXPECT_EQ((size_t)1, ap.page_num[0]); // same PA counted once
 }
@@ -187,7 +185,7 @@ TEST_F(AccessMMUTest, AddToBmHugepageRemoteNuma)
     ap.paddr_bm[4] = (unsigned long *)calloc(2, sizeof(unsigned long));
     struct page page = {};
 
-    ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
+    ret = add_to_bm_hugepage(&page, &ap);
     EXPECT_EQ(0, ret);
     EXPECT_EQ((size_t)1, ap.page_num[4]);
     free(ap.paddr_bm[4]);
@@ -205,7 +203,7 @@ TEST_F(AccessMMUTest, AddToBmHugepageCalcFail)
     ap.paddr_bm[L1] = (unsigned long *)malloc(sizeof(unsigned long) * 2);
     struct page page = {};
 
-    ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
+    ret = add_to_bm_hugepage(&page, &ap);
     EXPECT_EQ(-1, ret);
     free(ap.paddr_bm[L1]);
 }
@@ -217,38 +215,8 @@ TEST_F(AccessMMUTest, AddToBmHugepageNumaNoNode)
 
     struct access_pid ap = {};
     struct page page = {};
-    int ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
+    int ret = add_to_bm_hugepage(&page, &ap);
     EXPECT_EQ(-EINVAL, ret);
-}
-
-extern "C" int calc_vaddr_acidx(u64 vaddr, struct vm_mapping_info *info, u64 *acidx);
-TEST_F(AccessMMUTest, CalcVaddrAcidx)
-{
-    u32 old_huge_size = g_pagesize_huge;
-    g_pagesize_huge = PMD_SIZE;
-    int ret;
-    u64 vaddr;
-    u64 acidx;
-    struct vm_mapping_info info = {
-        .nr_segs = 2,
-    };
-    info.segs[0].start = 0;
-    info.segs[0].end = info.segs[0].start + PMD_SIZE;
-    info.segs[0].hugepages = 1;
-
-    info.segs[1].start = 0x100000000ULL;
-    info.segs[1].end = info.segs[1].start + 2 * PMD_SIZE;
-    info.segs[1].hugepages = 2;
-
-    vaddr = info.segs[1].start + PMD_SIZE;
-    ret = calc_vaddr_acidx(vaddr, &info, &acidx);
-    EXPECT_EQ(0, ret);
-    EXPECT_EQ(2, acidx);
-
-    vaddr = info.segs[1].start + 2 * PMD_SIZE;
-    ret = calc_vaddr_acidx(vaddr, &info, &acidx);
-    EXPECT_EQ(-ERANGE, ret);
-    g_pagesize_huge = old_huge_size;
 }
 
 extern "C" bool is_paddr_belong_remote_node(u64 pa, int nid);
@@ -297,8 +265,8 @@ TEST_F(AccessMMUTest, HugePageReadyForMigrate)
     EXPECT_EQ(true, ret);
 }
 
-extern "C" int add_to_bm(unsigned long vaddr, pagemap_entry_t *pme, struct pagemapread *pm);
-extern "C" void add_to_bm_huge(u64 vaddr, struct page *page, struct access_pid *ap);
+extern "C" int add_to_bm(pagemap_entry_t *pme, struct pagemapread *pm);
+extern "C" void add_to_bm_huge(struct page *page, struct access_pid *ap);
 TEST_F(AccessMMUTest, AddToBM)
 {
     MOCKER(is_access_hugepage).stubs().will(returnValue(true));
@@ -320,7 +288,7 @@ TEST_F(AccessMMUTest, AddToBM)
         .ap = &ap,
     };
 
-    ret = add_to_bm(0, &pe, &pm);
+    ret = add_to_bm(&pe, &pm);
     EXPECT_EQ(0, ret);
 
     free(ap.paddr_bm[0]);
@@ -340,7 +308,7 @@ TEST_F(AccessMMUTest, AddToBMTwo)
     };
     MOCKER(is_access_hugepage).stubs().will(returnValue(true));
     MOCKER(add_to_bm_page).stubs();
-    int ret = add_to_bm(0, &pe, &pm);
+    int ret = add_to_bm(&pe, &pm);
     EXPECT_EQ(1, ret);
 }
 
@@ -451,29 +419,24 @@ TEST_F(AccessMMUTest, FillAPPAddrBM)
     EXPECT_EQ(16384, pm.len);
 }
 
-TEST_F(AccessMMUTest, SetPaPrior)
+extern "C" void fill_vm_prior(struct vm_mapping_info *info);
+TEST_F(AccessMMUTest, FillVmPrior)
 {
-    access_pid ap;
-    memset(&ap, 0, sizeof(ap));
+    struct vm_mapping_info info = {
+        .vm_size = 100,
+    };
 
-    ap.info.vm_size = 1;
+    info.priors = (u8 *)malloc(info.vm_size * sizeof(u8));
+    ASSERT_NE(info.priors, nullptr);
 
-    ap.info.priors = (u8 *)malloc(sizeof(u8) * ap.info.vm_size);
-    ASSERT_NE(ap.info.priors, nullptr);
-    memset(ap.info.priors, 0xFF, sizeof(u8) * ap.info.vm_size);
+    fill_vm_prior(&info);
 
-    ap.info.nr_segs = 1;
-    ap.info.segs[0].start = 0x0;
-    ap.info.segs[0].end = 0x200000;
-    ap.info.segs[0].hugepages = 1;
+    /* vm_size=100 -> prior_bits=7；prior = i >> (7-6) = i >> 1 */
+    EXPECT_EQ((u8)0, info.priors[0]);
+    EXPECT_EQ((u8)1, info.priors[2]);
+    EXPECT_EQ((u8)49, info.priors[99]);
 
-    u64 vaddr = 0x0;
-
-    set_pa_prior(&ap, vaddr);
-
-    EXPECT_EQ(0u, ap.info.priors[0]);
-
-    free(ap.info.priors);
+    free(info.priors);
 }
 
 TEST_F(AccessMMUTest, PosToAddrWithEmptyVmaTree)

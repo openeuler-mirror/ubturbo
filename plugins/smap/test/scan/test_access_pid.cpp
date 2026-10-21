@@ -104,18 +104,6 @@ TEST_F(DriversAccessPidTest, DestroyAccessStatisticPid)
     EXPECT_EQ(nullptr, elem.sliding_windows);
 }
 
-extern "C" void add_kvm_seg(struct vm_mapping_info *info, struct kvm_memory_slot *memslot, u64 gfn_start, u64 gfn_end);
-TEST_F(DriversAccessPidTest, AddKvmSeg)
-{
-    struct vm_mapping_info info;
-    struct kvm_memory_slot memslot;
-    info.nr_segs = 0;
-    memslot.base_gfn = 0;
-    memslot.userspace_addr = 0;
-    add_kvm_seg(&info, &memslot, 0, 1);
-    EXPECT_EQ(1, info.nr_segs);
-}
-
 extern "C" int scan_kvm_gfn(struct kvm *kvm, struct vm_mapping_info *info);
 TEST_F(DriversAccessPidTest, ScanKvmGfn)
 {
@@ -133,7 +121,6 @@ TEST_F(DriversAccessPidTest, ScanKvmGfn)
     slots.used_slots = 1;
     memslots.npages = 0;
     MOCKER(kvm_memslots).stubs().will(returnValue((struct kvm_memslots *)&slots));
-    MOCKER(add_kvm_seg).stubs();
     ret = scan_kvm_gfn(&kvm, &info);
     EXPECT_EQ(0, ret);
 }
@@ -197,7 +184,7 @@ TEST_F(DriversAccessPidTest, InitVmMappingInfoTwo)
     EXPECT_EQ(1, ret);
 
     GlobalMockObject::verify();
-    struct vm_mapping_info info;
+    struct vm_mapping_info info = {};
     MOCKER(find_get_pid).stubs().will(returnValue((struct pid *)&pid_s));
     MOCKER(get_pid_task).stubs().will(returnValue((struct task_struct *)&task));
     MOCKER(get_kvm_file_from_task).stubs().will(returnValue((struct file *)&filp));
@@ -729,9 +716,7 @@ TEST_F(DriversAccessPidTest, AccessWalkPagemapPrepareFail)
     tmp.info.priors = nullptr;
     set_node_page_count(0, 1);
     MOCKER(clean_last_ap_data).stubs();
-    MOCKER(init_ap_bm).stubs().will(returnValue(0));
-    MOCKER(init_vm_mapping).stubs().will(returnValue(-ENOMEM));
-    MOCKER(free_ap_bm).stubs();
+    MOCKER(init_ap_bm).stubs().will(returnValue(-ENOMEM));
     ret = access_walk_pagemap_prepare(ap);
     EXPECT_EQ(-ENOMEM, ret);
     set_node_page_count(0, 0);
