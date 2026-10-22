@@ -61,7 +61,6 @@ static void access_work_func(struct work_struct *work);
 
 struct access_scan_state {
 	struct workqueue_struct *scanq;
-	struct rw_semaphore lock;
 	char workq_name[WORKQ_NAME_SIZE];
 	u8 page_size_mode;
 };
@@ -470,10 +469,8 @@ int access_tracking_restart_pid(pid_t pid)
 
 static void access_tracking_set_page_size_scan(u8 page_size_index)
 {
-	down_write(&scan_state.lock);
 	WRITE_ONCE(scan_state.page_size_mode, page_size_index);
 	refresh_node_page_count();
-	up_write(&scan_state.lock);
 	pr_info("set tracking page size to %u\n", page_size_index);
 }
 
@@ -492,7 +489,6 @@ static void scan_state_init(void)
 {
 	memset(node_page_count, 0, sizeof(node_page_count));
 	WRITE_ONCE(scan_state.page_size_mode, PAGE_MODE_2M);
-	init_rwsem(&scan_state.lock);
 	refresh_node_page_count();
 }
 
@@ -571,7 +567,6 @@ static void access_work_func(struct work_struct *work)
 			goto scan_failed;
 	}
 
-	down_read(&scan_state.lock);
 	down_read(&slot->ap_lock);
 	page_size = get_scan_page_size();
 	if (ap->pid_type == SMAP_PID_VM) {
@@ -580,7 +575,6 @@ static void access_work_func(struct work_struct *work)
 		ret = scan_accessed_bit_forward_mm(ap, page_size);
 	}
 	up_read(&slot->ap_lock);
-	up_read(&scan_state.lock);
 	end_time = ktime_get();
 	scan_time = ktime_to_us(ktime_sub(end_time, start_time));
 	if (ret < 0) {
