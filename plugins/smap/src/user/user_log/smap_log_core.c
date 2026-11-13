@@ -13,6 +13,7 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
@@ -53,6 +54,7 @@ static int GetTimestamp(char *buffer, size_t bufSize)
 static FILE *OpenLogFile(const char *basePath)
 {
     char filePath[SMAP_LOG_MAX_PATH_LEN];
+    int fd;
     FILE *fp = NULL;
     int ret;
 
@@ -61,8 +63,18 @@ static FILE *OpenLogFile(const char *basePath)
         return NULL;
     }
 
-    fp = fopen(filePath, "a");
+    fd = open(filePath, O_CREAT | O_WRONLY | O_APPEND, 0600);
+    if (fd < 0) {
+        return NULL;
+    }
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        return NULL;
+    }
+
+    fp = fdopen(fd, "a");
     if (fp == NULL) {
+        close(fd);
         return NULL;
     }
 
