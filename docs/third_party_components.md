@@ -38,11 +38,9 @@ rpm -qpR <RPM_FILE>
 
 ## 许可证说明
 
-根项目条款见 [LICENSE](../LICENSE)。SMAP、UBDMA 内核代码和第三方组件可能采用不同许可证；分发时
-应同时保留相应源码头、LICENSE 和 Third Party Open Source Software Notice。
+根项目条款见 [LICENSE](../LICENSE)。SMAP、UBDMA 内核代码和第三方组件可能采用不同许可证；分发时应同时保留相应源码头、LICENSE 和 Third Party Open Source Software Notice。
 
-仓库根 LICENSE 与部分 SPEC 文件中的许可证字段并不完全一致。本文件不对该差异作法律判断，也不
-擅自修改任何许可证标识；正式发布前应由维护者和合规人员确认包元数据。
+仓库根 LICENSE 与部分 SPEC 文件中的许可证字段并不完全一致。本文件不对该差异作法律判断，也不擅自修改任何许可证标识；正式发布前应由维护者和合规人员确认包元数据。
 
 ## 更新流程
 

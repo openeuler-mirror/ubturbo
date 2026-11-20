@@ -4,10 +4,10 @@
 
 ## 阅读导航
 
-- [配置接口](#ubturbogetuint32-获取指定的uint32类型配置项)
-- [IPC 接口](#ubturbofunctioncaller-客户端通过进程间通信调用服务端函数)
-- [日志接口](#ubturbo_log_crit-创建单条crit级别日志写入终端或文件)
-- [公共类型与错误码](#turbobytebuffer-ipc通用数据载体)
+- [配置接口](#ubturbogetuint32)
+- [IPC 接口](#ubturbofunctioncaller)
+- [日志接口](#ubturbo_log_crit)
+- [公共类型与错误码](#turbobytebuffer)
 
 UBTurbo 对外接口分为四类：IPC 通信（客户端调用 / 服务端注册）、配置读取、日志输出，以及插件加载/卸载入口与公共数据类型。各接口所属头文件与库如下。
 
@@ -21,7 +21,7 @@ UBTurbo 对外接口分为四类：IPC 通信（客户端调用 / 服务端注�
 
 外部进程仅需链接 libubturbo_client.so 并包含 turbo_ipc_client.h；插件开发者随插件源码引入其余头文件。
 
-## UBTurboGetUInt32: 获取指定的uint32类型配置项
+## UBTurboGetUInt32
 
 ### 框架 FRAMEWORK
 
@@ -83,7 +83,7 @@ int main(void)
 }
 ```
 
-## UBTurboGetFloat: 获取指定的float类型配置项
+## UBTurboGetFloat
 
 ### 框架 FRAMEWORK
 
@@ -146,7 +146,7 @@ int main(void)
 }
 ```
 
-## UBTurboGetStr: 获取指定的string类型配置项
+## UBTurboGetStr
 
 ### 框架 FRAMEWORK
 
@@ -209,7 +209,7 @@ int main(void)
 }
 ```
 
-## UBTurboGetBool: 获取指定的bool类型配置项
+## UBTurboGetBool
 
 ### 框架 FRAMEWORK
 
@@ -272,7 +272,7 @@ int main(void)
 }
 ```
 
-## UBTurboGetUInt64: 获取指定的uint64类型配置项
+## UBTurboGetUInt64
 
 ### 框架 FRAMEWORK
 
@@ -334,7 +334,7 @@ int main(void)
 }
 ```
 
-## UBTurboFunctionCaller: 客户端通过进程间通信调用服务端函数
+## UBTurboFunctionCaller
 
 ### 框架 FRAMEWORK
 
@@ -401,7 +401,7 @@ int main(void)
 }
 ```
 
-## SetIpcTimeLimit: 配置IPC客户端超时时间
+## SetIpcTimeLimit
 
 ### 框架 FRAMEWORK
 
@@ -453,7 +453,7 @@ int main(void)
 }
 ```
 
-## UBTurboRegIpcService: 服务端注册回调函数
+## UBTurboRegIpcService
 
 ### 框架 FRAMEWORK
 
@@ -514,7 +514,7 @@ int main(void)
 }
 ```
 
-## UBTurboUnRegIpcService: 服务端解注册回调函数
+## UBTurboUnRegIpcService
 
 ### 框架 FRAMEWORK
 
@@ -567,7 +567,7 @@ int main(void)
 }
 ```
 
-## UBTURBO_LOG_CRIT: 创建单条CRIT级别日志，写入终端或文件
+## UBTURBO_LOG_CRIT
 
 ### 框架 FRAMEWORK
 
@@ -623,7 +623,7 @@ int main(void)
 }
 ```
 
-## UBTURBO_LOG_ERROR: 创建单条ERROR级别日志，写入终端或文件
+## UBTURBO_LOG_ERROR
 
 ### 框架 FRAMEWORK
 
@@ -679,7 +679,7 @@ int main(void)
 }
 ```
 
-## UBTURBO_LOG_WARN: 创建单条WARN级别日志，写入终端或文件
+## UBTURBO_LOG_WARN
 
 ### 框架 FRAMEWORK
 
@@ -735,7 +735,7 @@ int main(void)
 }
 ```
 
-## UBTURBO_LOG_INFO: 创建单条INFO级别日志，写入终端或文件
+## UBTURBO_LOG_INFO
 
 ### 框架 FRAMEWORK
 
@@ -791,7 +791,7 @@ int main(void)
 }
 ```
 
-## UBTURBO_LOG_DEBUG: 创建单条DEBUG级别日志，写入终端或文件
+## UBTURBO_LOG_DEBUG
 
 ### 框架 FRAMEWORK
 
@@ -846,7 +846,7 @@ int main(void)
 }
 ```
 
-## RACK_DEFINE_THIS_MODULE: 声明日志模块名与模块码
+## RACK_DEFINE_THIS_MODULE
 
 ### 框架 FRAMEWORK
 
@@ -900,7 +900,7 @@ int main(void)
 }
 ```
 
-## TurboLogOutput: 三方库日志输出
+## TurboLogOutput
 
 ### 框架 FRAMEWORK
 
@@ -953,7 +953,7 @@ int main(void)
 }
 ```
 
-## TurboByteBuffer: IPC通用数据载体
+## TurboByteBuffer
 
 ### 框架 FRAMEWORK
 
@@ -1019,7 +1019,7 @@ int main(void)
 }
 ```
 
-## IpcHandlerFunc: IPC回调函数签名
+## IpcHandlerFunc
 
 ### 框架 FRAMEWORK
 
@@ -1133,7 +1133,7 @@ using IpcHandlerFunc =
 ### IPC 错误码
 
 | 常量 | 值 | 含义 |
-| --- | ---: | --- |
+| --- | --- | --- |
 | `IPC_OK` | 0 | 成功 |
 | `IPC_ERROR` | 1 | 通用错误 |
 | `IPC_BAD_SOCKET` | 2 | socket 创建失败 |

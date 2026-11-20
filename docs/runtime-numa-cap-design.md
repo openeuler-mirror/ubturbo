@@ -495,18 +495,18 @@ SetNumaCap(cap);   /* 此后全库经 GetNumaCap() 读取 */
 - 接口描述：用户态 cap 的唯一读写入口，保证"单一运行期事实"。
 - 接口原型（`numa_nodes.h` / `manage.c`）：
 
-```c
-extern uint32_t g_numaCap;              /* 初始化后只读，缺省 = SMAP_MAX_NUMNODES */
-static inline uint32_t GetNumaCap(void) { return g_numaCap; }
-void SetNumaCap(uint32_t cap);          /* 仅 InitTrackingDev 调用一次 */
-```
+    ```c
+    extern uint32_t g_numaCap;              /* 初始化后只读，缺省 = SMAP_MAX_NUMNODES */
+    static inline uint32_t GetNumaCap(void) { return g_numaCap; }
+    void SetNumaCap(uint32_t cap);          /* 仅 InitTrackingDev 调用一次 */
+    ```
 
 - 输入/输出参数：
 
-| 参数名称 | 输入/输出 | 类型 | 描述 | 取值范围 |
-|---|---|---|---|---|
-| `cap` | 输入 | `uint32_t` | 运行期节点空间宽度 | 2 的幂且 `1 ≤ cap ≤ SMAP_NODE_CAP_LIMIT` |
-| 返回值（`GetNumaCap`） | 输出 | `uint32_t` | 当前生效的 cap | 同上 |
+    | 参数名称 | 输入/输出 | 类型 | 描述 | 取值范围 |
+    |---|---|---|---|---|
+    | `cap` | 输入 | `uint32_t` | 运行期节点空间宽度 | 2 的幂且 `1 ≤ cap ≤ SMAP_NODE_CAP_LIMIT` |
+    | 返回值（`GetNumaCap`） | 输出 | `uint32_t` | 当前生效的 cap | 2 的幂且 `1 ≤ cap ≤ SMAP_NODE_CAP_LIMIT` |
 
 - 异常处理：无（纯赋值/读取）。
 - 约束说明：`SetNumaCap` 只允许在 `InitTrackingDev` 中调用一次，初始化完成后 `g_numaCap` 视为只读；测试可在用例内注入并在结束前恢复，避免污染后续用例。
@@ -544,9 +544,9 @@ void SetNumaCap(uint32_t cap);          /* 仅 InitTrackingDev 调用一次 */
 
 本方案的对外可见性集中在"节点维度一律走 `GetNumaCap()`"与"矩阵走 `node_matrix.h`"两条约束上，需在既有《开发者指南》中**就地更新**（不单独成册）：
 
-1. 新增小节"节点维度与运行期 cap"，说明 cap 的来源、只读语义、禁止新增编译期节点定维；
-2. 新增小节"节点维度矩阵原语"，给出 `NM_*` 宏的使用范式与"行下标 < 分配行数"约束；
-3. 更新位图相关章节：`NumaBitmap` 变长句柄的分配/绑定/深拷贝/释放规范，强调深拷贝不可省略；
+1. 新增小节“节点维度与运行期 cap”，说明 cap 的来源、只读语义、禁止新增编译期节点定维。
+2. 新增小节“节点维度矩阵原语”，给出 `NM_*` 宏的使用范式与“行下标 < 分配行数”约束。
+3. 更新位图相关章节：`NumaBitmap` 变长句柄的分配/绑定/深拷贝/释放规范，强调深拷贝不可省略。
 4. 在《配置说明》中说明：`.so`/`.ko` 必须同 RPM 升级（版本协商拒绝半升级组合），以及解析失败时回退 1024 的行为与日志特征。
 
 ## 4. 缺点和风险
@@ -559,7 +559,7 @@ void SetNumaCap(uint32_t cap);          /* 仅 InitTrackingDev 调用一次 */
 | R4 | **改造遗漏导致混合态**：部分结构按 cap、部分按编译期常量 | 中 | 全量 DT；CI 增量 grep 检查新引入的编译期节点定维；ASan 越界检测 |
 | R5 | 复杂度提升：类型体系编译期→运行期，review 成本上升 | 中 | 分 5 个 PR；`node_matrix.h` 原语集中维度计算；每 PR 控制规模 |
 | R6 | 收益延迟兑现：内核上限短期不变，投入前置 | 低 | P0 先行锁定主要风险价值 |
-| R7 | **proc 打印格式依赖**：`Mems_allowed` 宽度解析依赖 `%*pb` 零填充与文本格式（非承诺稳定 ABI） | 中 | 解析仅取宽度并做"2 的幂 + ≤1024"校验，异常回退定维（安全不拒启）；UT 固定样例单测解析器；内核升级回归时检查启动日志 cap 值 |
+| R7 | **proc 打印格式依赖**：`Mems_allowed` 宽度解析依赖 `%*pb` 零填充与文本格式（非承诺稳定 ABI） | 中 | 解析仅取宽度并做“2 的幂 + ≤1024”校验，异常回退定维（安全不拒启）；UT 固定样例单测解析器；内核升级回归时检查启动日志 cap 值 |
 | R8 | 用户态 `g_remoteNids[]`（sysfs 扫描）与内核 `remote_ram_list`（`refresh_remote_ram`）存在短暂不一致窗口 | 低 | 变化检测在迁移准备阶段周期执行，误差在一个周期内 |
 
 **实现成本**：改造按 P0–P5 分 5 个 PR 推进（见 3.3.8），P0/P1 风险最低且可先行合入；主要成本集中在 P4 的栈爆点堆化与对称矩阵拆分。
@@ -571,7 +571,7 @@ void SetNumaCap(uint32_t cap);          /* 仅 InitTrackingDev 调用一次 */
 | 参考 | 借鉴 | 差异 |
 |---|---|---|
 | **libnuma**（`numa_max_node()`） | 用户态运行期查询节点上界、按查询值定维的标准范式 | libnuma 读 sysfs 单通道；本方案 `Mems_allowed` 宽度主通道 + 1024 保守回退，且需与自家内核模块 ABI 对齐 |
-| **内核 sysfs 节点语义**（`/sys/devices/system/node/possible`） | `nr_node_ids` 的用户态可见性、cpulist 区间格式 | possible 是"当前可能集合"，本方案另以 `BUILD_BUG_ON` 兜编译期上限 |
+| **内核 sysfs 节点语义**（`/sys/devices/system/node/possible`） | `nr_node_ids` 的用户态可见性、cpulist 区间格式 | possible 是“当前可能集合”，本方案另以 `BUILD_BUG_ON` 兜编译期上限 |
 | **`/proc/self/status` 字段语义**（procps 对 `Mems_allowed` 的解析） | procfs 文本逐行扫描、掩码字段逗号分组的解析方式 | procps 等只使用**值**（允许集），本方案利用**打印宽度**（`%*pb` 零填充到 `MAX_NUMNODES`），属独有用法，需防御性解析兜底 |
 | **内核 cpumask 动态分配**（`alloc_cpumask_var`） | "编译期上限 + 运行期实际尺寸"双轨思路 | 内核用 `nr_cpu_ids` 门控，本方案 cap 恒走运行期 |
 
@@ -595,7 +595,7 @@ void SetNumaCap(uint32_t cap);          /* 仅 InitTrackingDev 调用一次 */
 ### 参考资料
 
 - 内核文档：`Documentation/admin-guide/mm/numa_memory_policy.rst`（node mask 语义）
-- libnuma: https://github.com/numactl/numactl
+- libnuma: [https://github.com/numactl/numactl](https://github.com/numactl/numactl)
 - 内核 `setup_nr_node_ids()`：`include/linux/mm.h`；`nr_node_ids` 运行期初始化
 - 内核节点上界定义链：`include/linux/numa.h`（`MAX_NUMNODES = 1 << NODES_SHIFT`）、`arch/arm64/Kconfig`（`NODES_SHIFT` range 1-10）
 - 内核 nodemask 打印原语：`include/linux/nodemask.h` `nodemask_pr_args()`（`__nodemask_pr_numnodes()` 恒返回 `MAX_NUMNODES`，经 `%*pb` 零填充——`Mems_allowed` 宽度语义的机制依据）

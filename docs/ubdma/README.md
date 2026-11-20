@@ -1,9 +1,8 @@
 # UBDMA
 
-UBDMA 是面向 UB/URMA 平台的数据搬移内核组件。它接收 DMA 描述符，管理已注册的内存 segment，
-通过 URMA Jetty 和工作队列提交请求，并在完成路径中释放相关资源。
+UBDMA 是面向 UB/URMA 平台的数据搬移内核组件。它接收 DMA 描述符，管理已注册的内存 segment，通过 URMA Jetty 和工作队列提交请求，并在完成路径中释放相关资源。
 
-> [!IMPORTANT]
+> [!IMPORTANT] 须知
 > UBDMA 依赖目标平台提供的 UB/URMA 能力，内核模块必须与运行内核和平台 SDK 配套。
 
 ## 🧩 核心能力
@@ -26,11 +25,7 @@ UBDMA 是面向 UB/URMA 平台的数据搬移内核组件。它接收 DMA 描述
 
 ## 🚀 安装与验证
 
-UB DMA 内核模块按模块家族以 `-dkms`/`-kmod` 成对交付（二选一安装），安装时自动完成部署与
-depmod：`ubturbo-ubdma-kmod` 安装构建机 `kernel-devel` 预编译的 `ub_dma.ko` 至
-`/lib/modules/<内核版本>/extra/`，需与运行内核版本一致；`ubturbo-ubdma-dkms`（推荐）安装
-`/usr/src/ubturbo-ubdma-<版本>/` 源码树与 `dkms.conf`，安装时 dkms 对当前内核自动编译并部署至
-`/lib/modules/<内核版本>/updates/`，内核升级后 autoinstall 自动重新编译。
+UB DMA 内核模块按模块家族以 `-dkms`/`-kmod` 成对交付（二选一安装），安装时自动完成部署与depmod：`ubturbo-ubdma-kmod` 安装构建机 `kernel-devel` 预编译的 `ub_dma.ko` 至`/lib/modules/<内核版本>/extra/`，需与运行内核版本一致；`ubturbo-ubdma-dkms`（推荐）安装`/usr/src/ubturbo-ubdma-<版本>/` 源码树与 `dkms.conf`，安装时 dkms 对当前内核自动编译并部署至`/lib/modules/<内核版本>/updates/`，内核升级后 autoinstall 自动重新编译。
 
 ```bash
 rpm -qpi <UBDMA_RPM>
@@ -39,10 +34,7 @@ sudo modprobe ub_dma
 lsmod | grep '^ub_dma'
 ```
 
-模块出现在 `lsmod` 中只表示初始化完成，还应验证 URMA 链路、segment 注册、DMA 完成回调和数据
-一致性。卸载前停止所有使用者并等待在途请求完成，再执行 `sudo modprobe -r ub_dma`；返回 busy 时
-不得强制卸载。卸载 `-dkms` 包时安装脚本会自动 `modprobe -r` 并调用 `dkms remove` 清理源码树与
-已编译模块。
+模块出现在 `lsmod` 中只表示初始化完成，还应验证 URMA 链路、segment 注册、DMA 完成回调和数据一致性。卸载前停止所有使用者并等待在途请求完成，再执行 `sudo modprobe -r ub_dma`；返回 busy 时不得强制卸载。卸载 `-dkms` 包时安装脚本会自动 `modprobe -r` 并调用 `dkms remove` 清理源码树与已编译模块。
 
 ## 📌 常见问题
 

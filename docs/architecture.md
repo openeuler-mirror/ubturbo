@@ -2,8 +2,7 @@
 
 ## 设计目标
 
-UBTurbo 为同一节点上的资源管理能力提供统一进程、插件生命周期、配置、日志和 IPC 基础设施。框架
-本身不负责集群调度，也不判断业务侧下发 PID 的归属；这些信息属于上层资源管理系统的信任边界。
+UBTurbo 为同一节点上的资源管理能力提供统一进程、插件生命周期、配置、日志和 IPC 基础设施。框架本身不负责集群调度，也不判断业务侧下发 PID 的归属；这些信息属于上层资源管理系统的信任边界。
 
 ## 系统边界
 
@@ -22,8 +21,7 @@ UBTurbo 为同一节点上的资源管理能力提供统一进程、插件生命
 | RMRS/UCache | 守护进程插件 | 提供具体资源管理策略和服务 |
 | SMAP kernel modules | 内核 | 页面扫描、访问统计和迁移执行 |
 
-SMAP 在主进程中由专用模块集成，不经过通用插件准入配置。RMRS 和 UCache 才是由插件管理器加载的
-动态插件。UBDMA 是面向远端内存复制的数据通路组件，不是 UBTurbo IPC 服务链上的必经模块。
+SMAP 在主进程中由专用模块集成，不经过通用插件准入配置。RMRS 和 UCache 才是由插件管理器加载的动态插件。UBDMA 是面向远端内存复制的数据通路组件，不是 UBTurbo IPC 服务链上的必经模块。
 
 ## 生命周期
 
@@ -38,8 +36,7 @@ SMAP 在主进程中由专用模块集成，不经过通用插件准入配置。
 5. Plugin
 6. IPC
 
-每个模块先执行 `Init()`，随后执行 `Start()`；收到 `SIGINT`、`SIGTERM` 或 `SIGHUP` 后，按相反
-顺序执行 `Stop()` 和 `UnInit()`。`SIGPIPE` 被记录并忽略。
+每个模块先执行 `Init()`，随后执行 `Start()`；收到 `SIGINT`、`SIGTERM` 或 `SIGHUP` 后，按相反顺序执行 `Stop()` 和 `UnInit()`。`SIGPIPE` 被记录并忽略。
 
 当前实现中，初始化或启动失败会立即从 `Run()` 返回；`main()` 随后调用一次全局 `Stop()`。
 各模块的停止函数必须能容忍尚未完整启动的状态。
@@ -53,8 +50,7 @@ SMAP 在主进程中由专用模块集成，不经过通用插件准入配置。
 3. 传入模块码执行初始化。
 4. 退出时调用可选的 `TurboPluginDeInit`，随后 `dlclose`。
 
-插件通过 `UBTurboRegIpcService` 注册回调，通过 UBTurbo 日志宏记录日志。当前插件管理器遇到单个
-插件 `dlopen`、符号解析或初始化失败时会记录错误并跳过该插件，随后继续启动；因此必须通过日志和
+插件通过 `UBTurboRegIpcService` 注册回调，通过 UBTurbo 日志宏记录日志。当前插件管理器遇到单个插件 `dlopen`、符号解析或初始化失败时会记录错误并跳过该插件，随后继续启动；因此必须通过日志和
 服务探测确认所需插件确已加载。准入配置自身无法读取等更早阶段的错误仍可能阻断启动。
 
 ## IPC 数据流
@@ -69,15 +65,11 @@ IPC 是节点内通信机制，不提供跨节点认证、授权或加密。调�
 
 ## 配置与日志
 
-安装包默认将运行文件部署到 `/opt/ubturbo`。主配置控制日志级别，插件准入配置决定加载哪些插件，
-插件配置提供共享库名称及业务参数。详细键值见[配置参考](ubturbo_configuration.md)。
+安装包默认将运行文件部署到 `/opt/ubturbo`。主配置控制日志级别，插件准入配置决定加载哪些插件，插件配置提供共享库名称及业务参数。详细键值见[配置参考](ubturbo_configuration.md)。
 
-日志按模块分开管理，写入前应避免包含凭证、敏感地址或个人信息。文件权限与通信矩阵见
-[安全说明](ubturbo_security_description.md)。
+日志按模块分开管理，写入前应避免包含凭证、敏感地址或个人信息。文件权限与通信矩阵见[安全说明](ubturbo_security_description.md)。
 
-Security 模块由 systemd 授予的能力上界中仅保留 `CAP_DAC_READ_SEARCH` 和 `CAP_SYS_PTRACE`，供 RMRS
-与 SMAP 直接读取受保护的 `/proc/<pid>/{numa_maps,comm,cmdline}`。详细改造背景见
-[权限机制迁移说明](ubturbo_capability_migration.md)。
+Security 模块由 systemd 授予的能力上界中仅保留 `CAP_DAC_READ_SEARCH` 和 `CAP_SYS_PTRACE`，供 RMRS与 SMAP 直接读取受保护的 `/proc/<pid>/{numa_maps,comm,cmdline}`。详细改造背景见[权限机制迁移说明](ubturbo_capability_migration.md)。
 
 ## 设计约束
 

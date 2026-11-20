@@ -73,7 +73,8 @@ ub_turbo_exec / libubturbo_client.so / librmrs_ubturbo_plugin.so
 └── 无静态链接的三方件
 ```
 
-即：**发布件中不存在静态引用的开源三方件**，静态引用仅发生在 UT 构建中（googletest、mockcpp），不产生对外分发的合规义务传递。
+> [!NOTE] 说明
+> **发布件中不存在静态引用的开源三方件**，静态引用仅发生在 UT 构建中（googletest、mockcpp），不产生对外分发的合规义务传递。
 
 ## 5. 变更记录
 

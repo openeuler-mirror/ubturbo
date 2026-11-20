@@ -17,8 +17,7 @@ git submodule update --init --recursive
 ./build.sh -D
 ```
 
-Debug 编译数据库位于 `dist/debug/compile_commands.json`。Release 构建使用 `dist/release/`。项目只在
-aarch64 openEuler 上受支持，因为顶层 CMake 会读取 `/etc/openEuler-release`。
+Debug 编译数据库位于 `dist/debug/compile_commands.json`。Release 构建使用 `dist/release/`。项目只在aarch64 openEuler 上受支持，因为顶层 CMake 会读取 `/etc/openEuler-release`。
 
 ## 外部进程调用
 
@@ -29,9 +28,7 @@ aarch64 openEuler 上受支持，因为顶层 CMake 会读取 `/etc/openEuler-re
 3. 使用与服务端注册完全一致的服务名调用 `UBTurboFunctionCaller`。
 4. 检查返回码，再读取输出缓冲区。
 
-`TurboByteBuffer` 可以引用外部分配的数据。输入在 IPC 调用返回前必须有效。当前客户端实现使用
-`new[]` 分配成功响应，且不会填写 `response.freeFunc`，调用方读取后必须使用 `delete[]` 释放；这一行为
-属于当前 C++ SDK 契约，跨版本升级时应重新核对头文件和实现。
+`TurboByteBuffer` 可以引用外部分配的数据。输入在 IPC 调用返回前必须有效。当前客户端实现使用`new[]` 分配成功响应，且不会填写 `response.freeFunc`，调用方读取后必须使用 `delete[]` 释放；这一行为属于当前 C++ SDK 契约，跨版本升级时应重新核对头文件和实现。
 
 ```cpp
 #include <string>
@@ -94,9 +91,7 @@ turbo.plugin.name=example
 turbo.plugin.pkg=libexample_ubturbo_plugin.so
 ```
 
-插件使用 `UBTurboGetUInt32`、`UBTurboGetUInt64`、`UBTurboGetFloat`、`UBTurboGetBool` 或
-`UBTurboGetStr` 读取本 section 的配置。读取失败时应采用明确的安全默认值或终止初始化，不能继续使用
-未初始化数据。
+插件使用 `UBTurboGetUInt32`、`UBTurboGetUInt64`、`UBTurboGetFloat`、`UBTurboGetBool` 或`UBTurboGetStr` 读取本 section 的配置。读取失败时应采用明确的安全默认值或终止初始化，不能继续使用未初始化数据。
 
 ### 日志
 
@@ -111,9 +106,7 @@ UBTURBO_LOG_INFO("example", 779) << "plugin initialized";
 
 ## 测试
 
-UBTurbo、RMRS 和 SMAP 单元测试的环境准备、完整执行命令、结果判断及覆盖率问题处理，见
-[构建与单元测试指南](unit_testing.md)。修改代码后应运行与变更范围相关的测试；提交前应完成指南中的
-全部测试。
+UBTurbo、RMRS 和 SMAP 单元测试的环境准备、完整执行命令、结果判断及覆盖率问题处理，见[构建与单元测试指南](unit_testing.md)。修改代码后应运行与变更范围相关的测试；提交前应完成指南中的全部测试。
 
 ## 提交检查
 

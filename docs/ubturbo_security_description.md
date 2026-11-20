@@ -6,7 +6,7 @@ UBTurbo 是面向单节点（openEuler Linux / aarch64）的节点内资源管�
 
 1. **节点内信任**：UBTurbo 仅在单机节点内运行，对外通信完全基于 Unix Domain Socket（UDS），**不侦听任何网络端口、不提供 TLS 加密通道、不实现基于角色的访问控制（RBAC）**。调用方（本机进程）默认被视为可信主体，可信前提是：调用进程的执行用户已被加入 `ubturbo` 用户组。
 
-2. **职责分层信任**：UBTurbo 将"内存冷热识别与迁移"这一高风险特权操作下沉到 SMAP 内核态驱动完成，用户态守护进程 `ub_turbo_exec` 自身以**普通系统账户 `ubturbo`** 运行，仅持有读取 `/proc` 所需的两项低阶能力（`CAP_DAC_READ_SEARCH`、`CAP_SYS_PTRACE`），不持有 `CAP_SYS_ADMIN` 等高阶能力。内核态驱动以 root 身份加载并创建设备文件后，通过 udev 规则将设备属主移交 `ubturbo:ubturbo` 并收紧为 `0600`，用户态仅持有"已降权设备"的访问句柄。
+2. **职责分层信任**：UBTurbo 将“内存冷热识别与迁移”这一高风险特权操作下沉到 SMAP 内核态驱动完成，用户态守护进程 `ub_turbo_exec` 自身以**普通系统账户 `ubturbo`** 运行，仅持有读取 `/proc` 所需的两项低阶能力（`CAP_DAC_READ_SEARCH`、`CAP_SYS_PTRACE`），不持有 `CAP_SYS_ADMIN` 等高阶能力。内核态驱动以 root 身份加载并创建设备文件后，通过 udev 规则将设备属主移交 `ubturbo:ubturbo` 并收紧为 `0600`，用户态仅持有"已降权设备"的访问句柄。
 
 3. **最小能力授权**：UBTurbo 需读取受保护进程的 `/proc/<pid>/*` 信息用于迁移决策，该操作受 Linux `/proc` 默认权限约束。为此由 systemd 授予两项最小能力（`CAP_DAC_READ_SEARCH` 绕过 DAC 读取其他 uid 拥有的 `/proc/<pid>/*`、`CAP_SYS_PTRACE` 绕过 ptrace 访问校验），守护进程启动时再由进程内安全模块将能力收敛到该最小集，随后**进程内直读 `/proc`**——不使用 `sudo`、不依赖任何辅助脚本。
 

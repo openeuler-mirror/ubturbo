@@ -13,8 +13,7 @@
 
 ### 公共接口
 
-当前公开接口以 `src/user/smap_interface.h` 为准，包含生命周期、迁出/迁回、进程跟踪、查询和远端
-NUMA 迁移能力。详细清单见 [API 参考](api_reference.md)。
+当前公开接口以 `src/user/smap_interface.h` 为准，包含生命周期、迁出/迁回、进程跟踪、查询和远端NUMA 迁移能力。详细清单见 [API 参考](api_reference.md)。
 
 ### 兼容性
 

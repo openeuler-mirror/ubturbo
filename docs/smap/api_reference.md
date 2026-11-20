@@ -35,7 +35,7 @@ int ubturbo_smap_start(uint32_t pageType, Logfunc extlog);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -100,7 +100,7 @@ int ubturbo_smap_stop(void);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -171,7 +171,7 @@ int ubturbo_smap_migrate_out(struct MigrateOutMsg *msg, int pageType);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -302,7 +302,7 @@ struct GroupedMigrateOutMsg {
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -416,7 +416,7 @@ int ubturbo_smap_remote_numa_info_set(struct SetRemoteNumaInfoMsg *msg);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -496,7 +496,7 @@ int ubturbo_smap_migrate_back(struct MigrateBackMsg *msg);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -584,7 +584,7 @@ int ubturbo_smap_remove(struct RemoveMsg *msg, int pageType);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -661,7 +661,7 @@ int ubturbo_smap_node_enable(struct EnableNodeMsg *msg);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -735,7 +735,7 @@ int ubturbo_smap_freq_query(int pid, uint16_t *data, uint32_t lengthIn, uint32_t
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -806,7 +806,7 @@ int ubturbo_smap_run_mode_set(int runMode);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -875,7 +875,7 @@ int ubturbo_smap_process_migrate_enable(pid_t *pidArr, int len, int enable, int 
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -945,7 +945,7 @@ int ubturbo_smap_remote_numa_migrate(struct MigrateNumaMsg *msg);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -1026,7 +1026,7 @@ int ubturbo_smap_pid_remote_numa_migrate(pid_t *pidArr, int len, int srcNid, int
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -1112,7 +1112,7 @@ int ubturbo_smap_process_tracking_add(pid_t *pidArr, uint32_t *scanTime, uint32_
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -1190,7 +1190,7 @@ int ubturbo_smap_process_tracking_remove(pid_t *pidArr, int len, int flags);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -1266,7 +1266,7 @@ int ubturbo_smap_migrate_out_sync(struct MigrateOutMsg *msg, int pageType, uint6
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -1354,7 +1354,7 @@ int ubturbo_smap_process_config_query(int nid, struct ProcessPayload *result, in
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 

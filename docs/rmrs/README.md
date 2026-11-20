@@ -2,8 +2,7 @@
 
 [简体中文](README.md) | [English](readme_en.md)
 
-RMRS 是运行在 UBTurbo 守护进程中的资源迁移与调度插件。它面向虚机和容器场景，根据业务请求、
-NUMA 容量及页面冷热信息计算迁移方案，并通过 SMAP 执行迁出、迁回和回滚。
+RMRS 是运行在 UBTurbo 守护进程中的资源迁移与调度插件。它面向虚机和容器场景，根据业务请求、NUMA 容量及页面冷热信息计算迁移方案，并通过 SMAP 执行迁出、迁回和回滚。
 
 ## 核心能力
 
@@ -39,8 +38,7 @@ git submodule update --init --recursive
 ./build.sh
 ```
 
-启用前确认 `librmrs_ubturbo_plugin.so` 和 `plugin_rmrs.conf` 已安装，然后编辑
-`/opt/ubturbo/conf/ubturbo_plugin_admission.conf`：
+启用前确认 `librmrs_ubturbo_plugin.so` 和 `plugin_rmrs.conf` 已安装，然后编辑`/opt/ubturbo/conf/ubturbo_plugin_admission.conf`：
 
 ```ini
 rmrs=777
@@ -56,8 +54,7 @@ turbo.plugin.pkg=librmrs_ubturbo_plugin.so
 rmrs.ucache.enable=false
 ```
 
-典型调用顺序为：检查服务、下发进程和 NUMA 信息、获取迁出策略、执行迁移；业务失败时调用回滚，
-资源归还时调用迁回。请求字段、响应和错误码见 [API 参考](api_reference.md)。
+典型调用顺序为：检查服务、下发进程和 NUMA 信息、获取迁出策略、执行迁移；业务失败时调用回滚，资源归还时调用迁回。请求字段、响应和错误码见 [API 参考](api_reference.md)。
 
 ## 📌 常见问题
 

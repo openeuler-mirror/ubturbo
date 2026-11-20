@@ -43,8 +43,7 @@ python3 tools/ubturbo_ipc/ubturbo_ipc.py start 0
 python3 tools/ubturbo_ipc/ubturbo_ipc.py is_running
 ```
 
-`start 0` 启动 4K（容器）模式，`start 1` 启动 2M（虚机）模式。其他迁移与查询命令见
-[IPC 客户端说明](../tools/ubturbo_ipc/README.md)。调用前必须确认 PID 和 NUMA 参数来自可信资源管理中心。
+`start 0` 启动 4K（容器）模式，`start 1` 启动 2M（虚机）模式。其他迁移与查询命令见[IPC 客户端说明](../tools/ubturbo_ipc/README.md)。调用前必须确认 PID 和 NUMA 参数来自可信资源管理中心。
 
 ## 检查运行状态
 
@@ -83,8 +82,7 @@ journalctl -u ubturbo --since today
 | IPC 调用失败            | 守护进程、UDS 文件、服务名、超时       | 检查服务注册和本机权限         |
 | 切换用户/场景后状态异常 | `/dev/shm/smap_config`、页面类型状态 | 停止所有使用者后按发布说明清理 |
 
-不要在进程运行时直接删除共享状态文件。清理 `/dev/shm/smap_config` 或
-`/dev/shm/ubturbo_page_type.dat` 前必须停止所有 SMAP 使用者，并确认没有其他实例共享这些文件。
+不要在进程运行时直接删除共享状态文件。清理 `/dev/shm/smap_config` 或`/dev/shm/ubturbo_page_type.dat` 前必须停止所有 SMAP 使用者，并确认没有其他实例共享这些文件。
 
 ## 插件使用
 
@@ -95,5 +93,4 @@ journalctl -u ubturbo --since today
 
 ## 安全注意事项
 
-UBTurbo 只提供节点内执行能力，不校验 PID 是否属于发起方。部署系统必须完成认证、授权、审计和
-参数完整性保护。详细要求见[安全说明](ubturbo_security_description.md)。
+UBTurbo 只提供节点内执行能力，不校验 PID 是否属于发起方。部署系统必须完成认证、授权、审计和参数完整性保护。详细要求见[安全说明](ubturbo_security_description.md)。

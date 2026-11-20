@@ -35,7 +35,7 @@ uint32_t UBTurboRMRSAgentMigrateStrategy(const MigrateStrategyParamRMRS &migrate
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -110,7 +110,7 @@ uint32_t UBTurboRMRSAgentMigrateExecute(const MigrateStrategyResult &migrateStra
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -181,7 +181,7 @@ uint32_t UBTurboRMRSAgentMigrateBack(MigrateBackResult &migrateBackResult);
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -255,7 +255,7 @@ uint32_t UBTurboRMRSAgentBorrowRollBack(std::map<std::string, std::set<BorrowIdI
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -330,7 +330,7 @@ RMRS提供容器进程内存采集。
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -407,7 +407,7 @@ RMRS提供容器进程内存采集。
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -486,7 +486,7 @@ RMRS提供pagecache迁移策略执行。
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -563,7 +563,7 @@ RMRS提供停止pagecache迁移。
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 
@@ -637,7 +637,7 @@ RMRS提供计算Pagecache远端内存使用比例。
 
 ### 返回值 RETURN VALUE
 
-返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`
+返回 `0` 表示成功，返回其他值表示失败，请见`错误 ERRORS`。
 
 ### 错误 ERRORS
 

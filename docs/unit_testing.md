@@ -1,11 +1,12 @@
 # UBTurbo 构建与单元测试指南
 
-本文用于在源码仓库中完成 UBTurbo 编译，并运行 UBTurbo、RMRS 和 SMAP 单元测试。除特别说明外，
-所有命令均从仓库根目录执行。
+本文用于在源码仓库中完成 UBTurbo 编译，并运行 UBTurbo、RMRS 和 SMAP 单元测试。除特别说明外，所有命令均从仓库根目录执行。
 
 ## 环境要求
 
-> **架构与操作系统要求**：UBTurbo 和 SMAP 仅支持 aarch64 架构，推荐使用 openEuler 24.03 LTS。
+**架构与操作系统要求**：UBTurbo 和 SMAP 仅支持 aarch64 架构，推荐使用 openEuler 24.03 LTS。
+
+**安装依赖**
 
 安装 UBTurbo 编译和单元测试依赖：
 
@@ -29,18 +30,22 @@ sudo dnf install -y make gcc gcc-c++ cmake ninja-build dos2unix chrpath \
 | git | 初始化子模块并应用 mockcpp 补丁 | 测试脚本 |
 | GoogleTest、mockcpp | 单元测试框架 | Git 子模块 |
 
-测试脚本会继续生成覆盖率报告。尤其是 SMAP 的 `run_dt.sh` 会在缺少 `lcov` 或 `genhtml` 时返回失败；
-如需让完整脚本成功结束，应在运行测试前按[代码覆盖率](#代码覆盖率)一节安装覆盖率工具。
+**覆盖率工具**
 
-单元测试使用 mockcpp 修改代码段进行打桩，只能在系统页大小为 4K 的环境实际运行。执行以下命令检查：
+测试脚本会继续生成覆盖率报告。尤其是 SMAP 的 `run_dt.sh` 会在缺少 `lcov` 或 `genhtml` 时返回失败；如需让完整脚本成功结束，应在运行测试前按[代码覆盖率](#代码覆盖率)一节安装覆盖率工具。
 
-```bash
-getconf PAGESIZE
-```
+**页大小要求**
 
-输出必须为 `4096`。如果不是 4K，测试脚本会输出 `[SKIP]` 并以状态码 0 退出；这表示测试被跳过，
-不能视为单元测试通过。建议在干净的工作区执行测试脚本，因为脚本会准备测试源码、构建目录并应用
-mockcpp 补丁。
+1. 单元测试使用 mockcpp 修改代码段进行打桩，只能在系统页大小为 4K 的环境实际运行。执行以下命令检查：
+
+    ```bash
+    getconf PAGESIZE
+    ```
+
+2. 输出必须为 `4096`。如果不是 4K，测试脚本会输出 `[SKIP]` 并以状态码 0 退出；这表示测试被跳过，不能视为单元测试通过。
+
+> [!NOTE] 说明
+> 建议在干净的工作区执行测试脚本，因为脚本会准备测试源码、构建目录并应用mockcpp 补丁。
 
 ## 初始化源码
 
@@ -55,29 +60,31 @@ dos2unix build.sh
 
 ## 编译 UBTurbo
 
-执行 Release 构建：
+1. 执行 Release 构建：
 
-```bash
-./build.sh
-```
+    ```bash
+    ./build.sh
+    ```
 
-构建成功后应存在以下关键产物：
+2. 构建成功后应存在以下关键产物：
 
-- `dist/release/bin/ub_turbo_exec`
-- `dist/release/lib/libubturbo_client.so`
-- `dist/release/conf/ubturbo.conf`
-- `dist/release/conf/ubturbo_plugin_admission.conf`
+   - `dist/release/bin/ub_turbo_exec`
+   - `dist/release/lib/libubturbo_client.so`
+   - `dist/release/conf/ubturbo.conf`
+   - `dist/release/conf/ubturbo_plugin_admission.conf`
 
-可以执行以下命令确认：
+3. 可以执行以下命令确认：
 
-```bash
-test -x dist/release/bin/ub_turbo_exec
-test -f dist/release/lib/libubturbo_client.so
-test -f dist/release/conf/ubturbo.conf
-test -f dist/release/conf/ubturbo_plugin_admission.conf
-```
+    ```bash
+    test -x dist/release/bin/ub_turbo_exec
+    test -f dist/release/lib/libubturbo_client.so
+    test -f dist/release/conf/ubturbo.conf
+    test -f dist/release/conf/ubturbo_plugin_admission.conf
+    ```
 
 ## 运行 UBTurbo 和 RMRS 单元测试
+
+**构建并运行**
 
 在仓库根目录执行：
 
@@ -98,22 +105,25 @@ test -f dist/release/conf/ubturbo_plugin_admission.conf
 sh test/run_ut.sh
 ```
 
-日志中必须同时出现 `ubturbo_ut` 和 `rmrs_ut` 的 GoogleTest 通过结果。仅出现“编译完成”不代表测试已经
-运行。脚本会自动设置 `TZ=Asia/Shanghai`，避免 UTC 时区导致 `TestGenerateCompressedFilename` 失败。
+日志中必须同时出现 `ubturbo_ut` 和 `rmrs_ut` 的 GoogleTest 通过结果。仅出现“编译完成”不代表测试已经运行。脚本会自动设置 `TZ=Asia/Shanghai`，避免 UTC 时区导致 `TestGenerateCompressedFilename` 失败。
 
-运行单个测试套或测试用例时，先完成上述构建，再执行：
+**运行单个测试套或测试用例**
 
-```bash
-./test/build/ubturbo_ut --gtest_filter='SuiteName.CaseName'
-./test/build/rmrs_ut --gtest_filter='SuiteName.CaseName'
-```
+1. 运行单个测试套或测试用例时，先完成上述构建，再执行：
 
-将 `SuiteName.CaseName` 替换为实际的测试套和用例名称。使用 `--gtest_list_tests` 可以列出用例：
+    ```bash
+    ./test/build/ubturbo_ut --gtest_filter='SuiteName.CaseName'
+    ./test/build/rmrs_ut --gtest_filter='SuiteName.CaseName'
+    ```
 
-```bash
-./test/build/ubturbo_ut --gtest_list_tests
-./test/build/rmrs_ut --gtest_list_tests
-```
+    将 `SuiteName.CaseName` 替换为实际的测试套和用例名称。
+
+2. 如需列出所有用例，使用 `--gtest_list_tests`：
+
+    ```bash
+    ./test/build/ubturbo_ut --gtest_list_tests
+    ./test/build/rmrs_ut --gtest_list_tests
+    ```
 
 ## 运行 SMAP 单元测试
 
@@ -124,8 +134,7 @@ cd plugins/smap/test
 sh run_dt.sh
 ```
 
-脚本会构建并运行 `plugins/smap/test/build/smap_dt`，覆盖 drivers、tiering、user、ucache 等模块。日志中
-必须出现 `smap_dt` 的 GoogleTest 通过结果，并且不能出现 `[SKIP]`，才表示 SMAP 单元测试实际通过。
+脚本会构建并运行 `plugins/smap/test/build/smap_dt`，覆盖 drivers、tiering、user、ucache 等模块。日志中必须出现 `smap_dt` 的 GoogleTest 通过结果，并且不能出现 `[SKIP]`，才表示 SMAP 单元测试实际通过。
 
 执行完成后返回仓库根目录：
 
@@ -135,9 +144,7 @@ cd ../../..
 
 ## 代码覆盖率
 
-`test/run_ut.sh` 和 `plugins/smap/test/run_dt.sh` 会在测试后调用 `lcov` 和 `genhtml` 生成覆盖率报告。
-lcov 不在 openEuler 24.03 官方仓库中，需要单独安装；可从
-[Linux Test Project lcov 仓库](https://github.com/linux-test-project/lcov)获取源码，进入源码目录后安装：
+`test/run_ut.sh` 和 `plugins/smap/test/run_dt.sh` 会在测试后调用 `lcov` 和 `genhtml` 生成覆盖率报告。lcov 不在 openEuler 24.03 官方仓库中，需要单独安装；可从[Linux Test Project lcov 仓库](https://github.com/linux-test-project/lcov)获取源码，进入源码目录后安装：
 
 ```bash
 make install PREFIX=/usr/local
@@ -149,9 +156,7 @@ lcov 的运行还需要 Perl 及相关模块：
 sudo dnf install -y perl perl-Capture-Tiny perl-DateTime
 ```
 
-已知 `lcov 2.3` 与 `gcc 12.3.1` 可能出现 `mismatched exception tag` 兼容问题。遇到覆盖率错误时，必须
-先查看三个 GoogleTest 可执行文件的结果：GoogleTest 全部通过而 lcov 失败，表示单元测试通过、覆盖率
-报告生成失败；应改用与当前 GCC/gcov 兼容的 lcov 版本。
+已知 `lcov 2.3` 与 `gcc 12.3.1` 可能出现 `mismatched exception tag` 兼容问题。遇到覆盖率错误时，必须先查看三个 GoogleTest 可执行文件的结果：GoogleTest 全部通过而 lcov 失败，表示单元测试通过、覆盖率报告生成失败；应改用与当前 GCC/gcov 兼容的 lcov 版本。
 
 覆盖率报告的默认位置为：
 
