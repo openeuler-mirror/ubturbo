@@ -1665,12 +1665,25 @@ TEST_F(TestRmrsMigrateModule, TestGetMigrateOutMsgByMemSizeFailed)
 
 TEST_F(TestRmrsMigrateModule, TestGetMigrateOutMsgByMemSizeSuccess)
 {
-    MigrateOutMsg migrateOutMsg;
-    std::vector<pid_t> pidList{1};
-    std::vector<uint16_t> remoteNumaIdList{1};
-    std::vector<uint64_t> memSizeList{1};
+    MigrateOutMsg migrateOutMsg{};
+    std::vector<pid_t> pidList{1, 2};
+    std::vector<uint16_t> remoteNumaIdList{1, 2};
+    std::vector<uint64_t> memSizeList{1, 2};
+    // 预置非-1值，验证builder显式覆盖srcNid而非依赖零初始化
+    migrateOutMsg.payload[0].srcNid = 0;
+    migrateOutMsg.payload[1].srcNid = 0;
     bool res = RmrsSmapHelper::GetMigrateOutMsgByMemSize(migrateOutMsg, pidList, remoteNumaIdList, memSizeList);
     ASSERT_EQ(res, true);
+    ASSERT_EQ(migrateOutMsg.count, static_cast<int>(pidList.size()));
+    for (int i = 0; i < migrateOutMsg.count; ++i) {
+        // 不指定迁出源节点，由smap自行选择
+        ASSERT_EQ(migrateOutMsg.payload[i].srcNid, -1);
+        ASSERT_EQ(migrateOutMsg.payload[i].pid, pidList[i]);
+        ASSERT_EQ(migrateOutMsg.payload[i].count, 1);
+        ASSERT_EQ(migrateOutMsg.payload[i].inner[0].destNid, remoteNumaIdList[i]);
+        ASSERT_EQ(migrateOutMsg.payload[i].inner[0].memSize, memSizeList[i]);
+        ASSERT_EQ(migrateOutMsg.payload[i].inner[0].migrateMode, MIG_MEMSIZE_MODE);
+    }
 }
 
 TEST_F(TestRmrsMigrateModule, TestFillVmOriginSizeFailed_GetVmInfoError)
