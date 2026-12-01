@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <fstream>
 #include <mutex>
+#include <shared_mutex>
 
 #include "client/ulog.h"
 #include "smap_handler_msg.h"
@@ -61,8 +62,9 @@ static SmapQueryProcessConfigFunc g_smapQueryProcessConfig = nullptr;
 static SmapQueryRemoteNumaFreqFunc g_smapQueryRemoteNumaFreq = nullptr;
 
 // libsmap.so 延迟加载：启动时缺库不致命，首次 IPC 请求时补充加载函数指针。
-// IPC 处理线程并发，加载/卸载需互斥；g_smapReady 为指针可用的唯一判据
-static std::mutex g_smapLoadMutex;
+// 请求路径持共享锁直至 handler 执行结束，加载/卸载持独占锁，
+// 避免 Stop 卸载 so 时仍有在途请求执行已解除映射的代码；g_smapReady 为指针可用的唯一判据
+static std::shared_mutex g_smapLoadMutex;
 static bool g_smapReady = false;
 
 RetCode SmapMigrateOutHandler(const TurboByteBuffer &inputBuffer, TurboByteBuffer &outputBuffer)
@@ -721,6 +723,17 @@ void CloseSmapHandler()
     }
 }
 
+// 卸载 libsmap.so 前先停止 smap，join 掉内部扫描线程，避免残留线程跳进已解除映射的代码段导致 SIGSEGV
+// 仅在 smap 已成功加载时调用；若之前已停止，ubturbo_smap_stop 返回 -EPERM 属正常情况
+static void StopAndCloseSmap()
+{
+    if (g_smapHandler != nullptr && g_smapStop != nullptr) {
+        int res = g_smapStop();
+        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] ubturbo_smap_stop before unload, ret: " << res;
+    }
+    CloseSmapHandler();
+}
+
 // 按 pageType 状态文件恢复 SMAP 初始化，启动与延迟加载共用
 static RetCode InitSmapFromPageTypeFile()
 {
@@ -749,22 +762,31 @@ static RetCode InitSmapFromPageTypeFile()
     return TURBO_OK;
 }
 
-// 首次请求时补充加载 libsmap.so 并解析函数指针；已加载则直接放行
-static bool EnsureSmapLoaded()
+// 首次请求时补充加载 libsmap.so 并解析函数指针；已加载则直接放行。
+// 调用方须持有共享锁；加载时升级为独占锁，完成后恢复共享锁，
+// 使互斥范围覆盖整个 handler 执行期，Stop 的独占锁不会与在途请求重叠
+static bool EnsureSmapLoaded(std::shared_lock<std::shared_mutex> &lock)
 {
-    std::lock_guard<std::mutex> lock(g_smapLoadMutex);
     if (g_smapReady) {
         return true;
     }
-    if (OpenSmapHandler() != 0) {
-        UBTURBO_LOG_WARN(MODULE_NAME, MODULE_CODE) << "[Smap] libsmap.so still not available, retry on next request.";
-        return false;
+    lock.unlock();
+    std::unique_lock<std::shared_mutex> uniqueLock(g_smapLoadMutex);
+    if (!g_smapReady) {
+        if (OpenSmapHandler() != 0) {
+            UBTURBO_LOG_WARN(MODULE_NAME, MODULE_CODE)
+                << "[Smap] libsmap.so still not available, retry on next request.";
+            return false;
+        }
+        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] libsmap.so loaded on demand.";
+        if (InitSmapFromPageTypeFile() != TURBO_OK) {
+            // 初始化失败前可能已产生内部线程，与 Stop 约定一致：先停止 smap 再卸载
+            StopAndCloseSmap();
+            return false;
+        }
     }
-    UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] libsmap.so loaded on demand.";
-    if (InitSmapFromPageTypeFile() != TURBO_OK) {
-        CloseSmapHandler();
-        return false;
-    }
+    uniqueLock.unlock();
+    lock.lock();
     return true;
 }
 
@@ -772,7 +794,9 @@ static bool EnsureSmapLoaded()
 template <RetCode (*Handler)(const TurboByteBuffer &, TurboByteBuffer &)>
 RetCode SmapLazyLoadHandler(const TurboByteBuffer &inputBuffer, TurboByteBuffer &outputBuffer)
 {
-    if (!EnsureSmapLoaded()) {
+    // 共享锁覆盖 handler 执行全程，阻止 Stop 在请求执行期间 dlclose
+    std::shared_lock<std::shared_mutex> lock(g_smapLoadMutex);
+    if (!EnsureSmapLoaded(lock)) {
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] libsmap.so not loaded, request rejected.";
         return TURBO_ERROR;
     }
@@ -863,15 +887,9 @@ RetCode TurboModuleSmap::Start()
 void TurboModuleSmap::Stop()
 {
     UnRegSmapHandler();
-    // 与延迟加载互斥，避免卸载 so 的同时有请求正在补充加载
-    std::lock_guard<std::mutex> lock(g_smapLoadMutex);
-    // 卸载 libsmap.so 前先停止 smap，join 掉内部扫描线程，避免残留线程跳进已解除映射的代码段导致 SIGSEGV
-    // 仅在 smap 已成功加载时调用；若之前已停止，ubturbo_smap_stop 返回 -EPERM 属正常情况
-    if (g_smapHandler != nullptr && g_smapStop != nullptr) {
-        int res = g_smapStop();
-        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] ubturbo_smap_stop on shutdown, ret: " << res;
-    }
-    CloseSmapHandler();
+    // 独占锁等待所有在途请求执行结束，再停止并卸载，避免 handler 跳进已解除映射的代码段
+    std::unique_lock<std::shared_mutex> lock(g_smapLoadMutex);
+    StopAndCloseSmap();
 }
 
 void TurboModuleSmap::UnInit() {}
