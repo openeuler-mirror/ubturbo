@@ -4376,6 +4376,52 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalThree)
     free(attr2);
 }
 
+/*
+ * 文件配置覆盖场景：attr->scanTime 保留 per-pid 基线，查询须返回实际下发内核的周期。
+ */
+TEST_F(InterfaceTest, TestSmapQueryProcessConfigReturnsAppliedScanTime)
+{
+    int ret;
+    int inLen;
+    int outLen;
+    struct OldProcessPayload payload[1] = {};
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
+    manager.nrLocalNuma = 4;
+    ProcessAttr *attr = (ProcessAttr *)calloc(1, sizeof(*attr));
+    ASSERT_NE(nullptr, attr);
+
+    attr->type = PROCESS_TYPE;
+    attr->pid = 1064;
+    attr->state = PROC_IDLE;
+    attr->scanType = NORMAL_SCAN;
+    attr->scanTime = 200;
+    attr->initLocalMemRatio = 50;
+
+    EnvAtomicSet(&g_status, RUNNING);
+    MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
+    MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(attr));
+    /* 0b00100001 = bits 0,5；InitProcessAttrArrays 会重新分配并清零，须在其后设置 */
+    NumaBitmapSet(&attr->numaAttr.numaNodes, 0);
+    NumaBitmapSet(&attr->numaAttr.numaNodes, 5);
+    PidSlotInit(&manager);
+    ASSERT_GE(PidSlotAdd(&manager, attr), 0);
+    /* 模拟 smap.scan.period 覆盖已下发：per-pid 基线仍为 200，实际生效值为 5000 */
+    attr->scanTime = 200;
+    attr->adaptivePeriod.appliedScan = 5000;
+
+    inLen = sizeof(payload) / sizeof(payload[0]);
+    ret = ubturbo_smap_process_config_query(5, payload, inLen, &outLen);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(1, outLen);
+    EXPECT_EQ(5000u, payload[0].scanTime);
+
+    FreeProcessAttrArrays(attr);
+    free(attr);
+}
+
 TEST_F(InterfaceTest, TestSmapQueryRemoteNumaFreqExceptionBranch)
 {
     EnvAtomicSet(&g_status, 0);

@@ -31,13 +31,13 @@
 
 /* ---- Frequency field layout (relative to LAST_CPUPID_PGSHIFT) ----
  *
- * bit[0..7]  freq counter   8 bits, value 0..255
+ * bit[0..7]  freq counter    8 bits, value 0..255
  * bit[8]     recycled/liveness  1 bit,  1 = "page freed/recycled"
- * bit[9..13] reserved       5 bits
- * bit[14..19] cold period   6 bits, L3 cold duration in SECONDS (one add per
+ * bit[9..13] reserved        5 bits
+ * bit[14..19] cold period    6 bits, L3 cold duration in SECONDS (one add per
  *            scan cycle, value ceil-rounded), 0..MAX_L3_COLD_THRESHOLD.
  *            all-1s 0x3F = invalid marker (page free resets the whole
- *            LAST_CPUPID field to all-1s, the same write the freq sentinel
+ *            LAST_CPUPID field to all-1s, the same write the liveness bit
  *            relies on): smap_page_cold_period_add() restarts from a fresh
  *            value when it reads the marker, so a freed-then-reused page
  *            starts counting over.
