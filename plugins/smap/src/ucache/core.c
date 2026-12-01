@@ -203,9 +203,9 @@ static int __init ucache_core_init(void)
 
 	dev = device_create(ucache_dev_class, NULL, MKDEV(major, 0), NULL,
 			    DEVICE_FILE_NAME);
-	if (dev == NULL) {
+	if (IS_ERR(dev)) {
 		pr_err("device_create error\n");
-		ret = -ENOMEM;
+		ret = PTR_ERR(dev);
 		goto device_create_fail;
 	}
 	pr_info("ucache_core_init");
