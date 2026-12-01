@@ -3162,6 +3162,19 @@ out:
     return ret;
 }
 
+/*
+ * 查询返回实际生效的扫描周期：NORMAL_SCAN 以最近一次成功下发的 appliedScan 为准
+ * （smap.period.file.config.switch=true 时文件值只体现在这里），attr->scanTime 保留
+ * per-pid 基线；非 NORMAL_SCAN 不参与文件周期覆盖，沿用配置值。
+ */
+static uint32_t GetEffectiveScanTime(const ProcessAttr *attr)
+{
+    if (attr->scanType == NORMAL_SCAN && attr->adaptivePeriod.appliedScan != 0) {
+        return attr->adaptivePeriod.appliedScan;
+    }
+    return attr->scanTime;
+}
+
 static int AssignOldProcessPayload(struct OldProcessPayload *result, ProcessAttr *attr, int l2Node)
 {
     int len;
@@ -3181,7 +3194,7 @@ static int AssignOldProcessPayload(struct OldProcessPayload *result, ProcessAttr
     result->state = attr->state;
     result->l1Node[0] = l1Node;
     result->l2Node[0] = l2Node;
-    result->scanTime = attr->scanTime;
+    result->scanTime = GetEffectiveScanTime(attr);
     result->migrateMode = attr->migrateMode;
     result->memSize = target ? target->memSizeKB : 0;
     // only the first elem of l1Node and l2Node is used, so assign invalid nid to other elems
@@ -3234,12 +3247,15 @@ int ubturbo_smap_process_config_query(int nid, struct OldProcessPayload *result,
     struct PidSlot *all[MAX_PID_SLOTS];
     size_t n = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
     for (size_t k = 0; k < n; k++) {
+        EnvMutexLock(&all[k]->attrLock);
         ProcessAttr *attr = all[k]->attr;
         if (!InAttrL2(attr, nid)) {
+            EnvMutexUnlock(&all[k]->attrLock);
             SMAP_LOGGER_INFO("Skip pid %d because L2 node != %d.", attr->pid, nid);
             continue;
         }
         ret = AssignOldProcessPayload(&result[i], attr, nid);
+        EnvMutexUnlock(&all[k]->attrLock);
         if (ret) {
             SMAP_LOGGER_ERROR("Smap pid %d config is invalid.", attr->pid);
             break;
