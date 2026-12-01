@@ -79,9 +79,10 @@ sudo dnf install -y ubturbo ubturbo-rmrs
 ## 安装 SMAP
 
 SMAP 是 UBTurbo 的必装组件，包含 `libsmap.so`、udev 规则与统一的内核模块 `smap.ko`（由
-`src/kernel` 构建，内含扫描与迁移两部分）。未安装 SMAP 包或未加载 SMAP 驱动时，UBTurbo 服务将
-启动失败（日志提示 `Start module failed, name:Smap`）。推荐通过配套 RPM 安装；需要从源码构建时，
-参见 [SMAP 文档](smap/README.md)。
+`src/kernel` 构建，内含扫描与迁移两部分）。启动时缺少 `libsmap.so` 不会导致服务启动失败：
+服务降级启动（日志提示 `libsmap.so not available at startup`），SMAP 相关 IPC 接口在首次
+请求时自动补充加载该库；若届时仍缺失，请求返回失败，内存迁移能力不可用，补装后无需重启服务。
+推荐通过配套 RPM 安装；需要从源码构建时，参见 [SMAP 文档](smap/README.md)。
 
 内核模块包按 `-dkms` / `-kmod` 成对交付（二选一安装），安装时自动完成模块编译（dkms 方式）、
 部署与 depmod，无需手工 insmod / 写入 `/etc/depmod.d/` 配置：
@@ -176,7 +177,8 @@ fi
 
 RPM 安装场景使用 systemd：
 
-启动前必须完成 SMAP 包安装和驱动加载。
+要使用内存迁移能力，须完成 SMAP 包安装和驱动加载；缺少 `libsmap.so` 时服务可降级启动，
+SMAP 接口在首次请求时尝试补充加载。
 
 ```bash
 sudo systemctl start ubturbo

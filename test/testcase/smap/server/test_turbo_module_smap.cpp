@@ -19,6 +19,9 @@ constexpr int NUM_2 = 2;
 constexpr int NUM_3 = 3;
 void *dlopen(const char *__file, int __mode);
 int dlclose(void *__handle);
+namespace turbo::smap {
+bool StubSmapIsRunning();
+}
 #define MOCKER_CPP(api, TT) MOCKCPP_NS::mockAPI(#api, reinterpret_cast<TT>(api))
 
 using namespace turbo::smap::codec;
@@ -1118,4 +1121,71 @@ TEST_F(TestTurboModuleSmap, PageTypeFileExistsTest)
     TurboModuleSmap module;
     RetCode ret = module.PageTypeFileExists();
     EXPECT_EQ(ret, TURBO_ERROR);
+}
+
+static IpcHandlerFunc g_capturedSmapFunc;
+
+static uint32_t CaptureSmapRegIpcService(const std::string &name, IpcHandlerFunc function)
+{
+    if (name == "ubturbo_smap_is_running") {
+        g_capturedSmapFunc = function;
+    }
+    return 0;
+}
+
+TEST_F(TestTurboModuleSmap, StartDegradedWhenSmapLibMissing)
+{
+    TurboModuleSmap module;
+    MOCKER((int (*)(void *))(dlclose)).stubs().will(returnValue(0));
+    CloseSmapHandler();
+    MOCKER(OpenSmapHandler).stubs().will(returnValue(-ENOENT));
+    MOCKER(RegSmapHandler).stubs();
+    MOCKER_CPP(&turbo::smap::ulog::UpstreamSubscribeLogger, void (*)(Logfunc extlog)).stubs();
+
+    // 缺库时降级启动成功，IPC 服务仍注册，等待首次请求补充加载
+    RetCode result = module.Start();
+    EXPECT_EQ(result, TURBO_OK);
+}
+
+TEST_F(TestTurboModuleSmap, LazyLoadOnFirstRequest)
+{
+    g_capturedSmapFunc = nullptr;
+    MOCKER(UBTurboRegIpcService).stubs().will(invoke(CaptureSmapRegIpcService));
+    RegSmapHandler();
+    ASSERT_NE(g_capturedSmapFunc, nullptr);
+
+    // 模拟启动时缺库后的未就绪状态
+    MOCKER((int (*)(void *))(dlclose)).stubs().will(returnValue(0));
+    CloseSmapHandler();
+
+    // 首次请求触发 dlopen/dlsym 补充加载，所有符号解析到桩函数
+    MOCKER((void *(*)(const char *, int))(dlopen)).stubs().will(returnValue((void *)0x1234));
+    MOCKER((void *(*)(void *, const char *))(dlsym)).stubs().will(returnValue((void *)StubSmapIsRunning));
+    MOCKER_CPP(&TurboModuleSmap::PageTypeFileExists, bool (*)()).stubs().will(returnValue(false));
+
+    TurboByteBuffer inputBuffer;
+    TurboByteBuffer outputBuffer;
+    RetCode result = g_capturedSmapFunc(inputBuffer, outputBuffer);
+    EXPECT_EQ(result, TURBO_OK);
+
+    SmapIsRunningCodec codec;
+    EXPECT_TRUE(codec.DecodeResponse(outputBuffer));
+}
+
+TEST_F(TestTurboModuleSmap, LazyLoadFailedRejectsRequest)
+{
+    g_capturedSmapFunc = nullptr;
+    MOCKER(UBTurboRegIpcService).stubs().will(invoke(CaptureSmapRegIpcService));
+    RegSmapHandler();
+    ASSERT_NE(g_capturedSmapFunc, nullptr);
+
+    MOCKER((int (*)(void *))(dlclose)).stubs().will(returnValue(0));
+    CloseSmapHandler();
+    MOCKER((void *(*)(const char *, int))(dlopen)).stubs().will(returnValue((void *)nullptr));
+
+    // 补充加载仍失败时拒绝请求，进程不退出，下次请求可继续重试
+    TurboByteBuffer inputBuffer;
+    TurboByteBuffer outputBuffer;
+    RetCode result = g_capturedSmapFunc(inputBuffer, outputBuffer);
+    EXPECT_EQ(result, TURBO_ERROR);
 }
