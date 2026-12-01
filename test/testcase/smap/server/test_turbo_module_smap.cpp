@@ -21,6 +21,7 @@ void *dlopen(const char *__file, int __mode);
 int dlclose(void *__handle);
 namespace turbo::smap {
 bool StubSmapIsRunning();
+int StubSmapStop();
 }
 #define MOCKER_CPP(api, TT) MOCKCPP_NS::mockAPI(#api, reinterpret_cast<TT>(api))
 
@@ -1184,6 +1185,36 @@ TEST_F(TestTurboModuleSmap, LazyLoadFailedRejectsRequest)
     MOCKER((void *(*)(const char *, int))(dlopen)).stubs().will(returnValue((void *)nullptr));
 
     // 补充加载仍失败时拒绝请求，进程不退出，下次请求可继续重试
+    TurboByteBuffer inputBuffer;
+    TurboByteBuffer outputBuffer;
+    RetCode result = g_capturedSmapFunc(inputBuffer, outputBuffer);
+    EXPECT_EQ(result, TURBO_ERROR);
+}
+
+TEST_F(TestTurboModuleSmap, LazyLoadInitFailedStopsBeforeClose)
+{
+    g_capturedSmapFunc = nullptr;
+    MOCKER(UBTurboRegIpcService).stubs().will(invoke(CaptureSmapRegIpcService));
+    RegSmapHandler();
+    ASSERT_NE(g_capturedSmapFunc, nullptr);
+
+    MOCKER((int (*)(void *))(dlclose)).stubs().will(returnValue(0));
+    CloseSmapHandler();
+
+    // 库可加载：第 6/7 个符号分别解析到 init/stop 桩，其余为任意非空桩
+    MOCKER((void *(*)(const char *, int))(dlopen)).stubs().will(returnValue((void *)0x1234));
+    MOCKER((void *(*)(void *, const char *))(dlsym))
+        .stubs()
+        .will(repeat((void *)StubSmapIsRunning, 5))
+        .then(returnValue((void *)StubSmapInit))
+        .then(returnValue((void *)StubSmapStop))
+        .then(repeat((void *)StubSmapIsRunning, 13));
+    MOCKER_CPP(&TurboModuleSmap::PageTypeFileExists, bool (*)()).stubs().will(returnValue(true));
+    MOCKER_CPP(&TurboModuleSmap::LoadPageType, RetCode(*)(uint32_t &)).stubs().will(returnValue(TURBO_OK));
+    MOCKER(StubSmapInit).stubs().will(returnValue(-2));
+    // 初始化失败后卸载前必须先停止 smap，join 内部线程
+    MOCKER(StubSmapStop).expects(once()).will(returnValue(0));
+
     TurboByteBuffer inputBuffer;
     TurboByteBuffer outputBuffer;
     RetCode result = g_capturedSmapFunc(inputBuffer, outputBuffer);
