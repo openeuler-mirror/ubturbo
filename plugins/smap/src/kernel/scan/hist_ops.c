@@ -149,12 +149,20 @@ static int hist_scan_duration_per_win_set(const char *val,
 static unsigned int ub_watch_perf_prd_ms = 200;
 static unsigned int ub_watch_sample_interval_ms = 1000;
 
+/*
+ * mar_perf_prd 是 28 位的寄存器字段，每 tick 为 16ns（ms * 1000000 >> 4），
+ * 最大可表示周期为 0xFFFFFFF * 16ns ≈ 4294.967ms；超过该值写入时会被静默截断，
+ * 实际采样周期远小于配置值，且上层仍按配置值换算带宽。
+ */
+#define UB_WATCH_PERF_PRD_MAX_MS 4294u
+
 /**
  * ub_watch_perf_prd_ms_set - Callback for setting ub_watch perf period parameter
  * @val: String containing the new perf period value (in ms)
  * @kp: Pointer to kernel_param structure
  *
- * Validates that 0 < new value <= ub_watch_sample_interval_ms before updating.
+ * Validates that 0 < new value <= min(ub_watch_sample_interval_ms,
+ * UB_WATCH_PERF_PRD_MAX_MS) before updating.
  */
 static int ub_watch_perf_prd_ms_set(const char *val,
 				    const struct kernel_param *kp)
@@ -166,9 +174,10 @@ static int ub_watch_perf_prd_ms_set(const char *val,
 	if (ret)
 		return ret;
 
-	if (new_val == 0 || new_val > ub_watch_sample_interval_ms) {
-		pr_err("ub_watch_perf_prd_ms must be in (0, %u]\n",
-		       ub_watch_sample_interval_ms);
+	if (new_val == 0 || new_val > UB_WATCH_PERF_PRD_MAX_MS ||
+	    new_val > ub_watch_sample_interval_ms) {
+		pr_err("ub_watch_perf_prd_ms must be in (0, %u] and <= sample interval %u\n",
+		       UB_WATCH_PERF_PRD_MAX_MS, ub_watch_sample_interval_ms);
 		return -EINVAL;
 	}
 
@@ -186,7 +195,7 @@ module_param_cb(ub_watch_perf_prd_ms, &ub_watch_perf_prd_ms_ops,
 		&ub_watch_perf_prd_ms, 0644);
 MODULE_PARM_DESC(
 	ub_watch_perf_prd_ms,
-	"ub_watch performance period in ms (default 200, must be 0 < value <= ub_watch_sample_interval_ms)");
+	"ub_watch performance period in ms (default 200, must be 0 < value <= ub_watch_sample_interval_ms and <= 4294)");
 
 /**
  * ub_watch_sample_interval_ms_set - Callback for setting ub_watch sample interval parameter
