@@ -22,7 +22,7 @@ int dlclose(void *__handle);
 namespace turbo::smap {
 bool StubSmapIsRunning();
 int StubSmapStop();
-}
+} // namespace turbo::smap
 #define MOCKER_CPP(api, TT) MOCKCPP_NS::mockAPI(#api, reinterpret_cast<TT>(api))
 
 using namespace turbo::smap::codec;
