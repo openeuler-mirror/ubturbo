@@ -40,7 +40,7 @@ extern "C" {
 #define MIN_SCAN_TIME 5
 #define DEFAULT_L2_NODE (-1)
 #define REMOTE_NUMA_BITS 18
-#define MAX_4K_PROCESSES_CNT 300
+#define MAX_4K_PROCESSES_CNT 700
 
 typedef enum
 {
