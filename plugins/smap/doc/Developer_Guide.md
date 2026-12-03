@@ -699,7 +699,7 @@ struct EnableNodeMsg {
 | result[].l1Node[4] | int16\_t | NA | 出参 | 进程L1 Node |
 | result[].l2Node[4] | int16\_t | NA | 出参 | 进程L2 Node |
 | result[].scanTime | uint32\_t | NA | 出参 | 进程扫描间隔 |
-| inLen | int | 与数组长度一致， 虚机场景小于等于100，普通进程场景小于等于300 | 入参 | 数组长度 |
+| inLen | int | 与数组长度一致， 虚机场景小于等于100，普通进程场景小于等于700 | 入参 | 数组长度 |
 | outLen | int \* | 非空整型指针 | 出参 | 进程数量 |
 
 #### 返回值
