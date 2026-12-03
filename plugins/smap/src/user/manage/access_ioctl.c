@@ -98,6 +98,11 @@ int AccessIoctlRemoveAllPid(void)
 {
     struct ProcessManager *manager = GetProcessManager();
 
+    /* access 设备已关闭时无需再通知内核清 PID，避免误报 EBADF */
+    if (manager->fds.access < 0) {
+        return 0;
+    }
+
     int ret = ioctl(manager->fds.access, SMAP_ACCESS_REMOVE_ALL_PID, 0);
     if (ret < 0) {
         SMAP_LOGGER_ERROR("access ioctl remove all pid error: %d.", ret);
