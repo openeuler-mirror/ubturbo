@@ -12,6 +12,8 @@
 #include "strategy/separate_strategy.h"
 #include "strategy/strategy.h"
 
+#include "securec.h"
+
 using namespace std;
 
 /* cap=1024 时 mlist 全矩阵约 50MB，超出栈预算；gtest 用例串行执行，共用 BSS 数组 */

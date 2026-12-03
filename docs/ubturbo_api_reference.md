@@ -1,33 +1,33 @@
-# UBTurbo API 参考
+# UBTurbo API参考
 
-本文在新版文档结构中完整保留原 API 参考内容。接口按照原文顺序展开，文末保留新版补充说明。
+本文在新版文档结构中完整保留原API参考内容。接口按照原文顺序展开，文末保留新版补充说明。
 
 ## 阅读导航
 
 - [配置接口](#ubturbogetuint32)
-- [IPC 接口](#ubturbofunctioncaller)
+- [IPC接口](#ubturbofunctioncaller)
 - [日志接口](#ubturbo_log_crit)
 - [公共类型与错误码](#turbobytebuffer)
 
-UBTurbo 对外接口分为四类：IPC 通信（客户端调用 / 服务端注册）、配置读取、日志输出，以及插件加载/卸载入口与公共数据类型。各接口所属头文件与库如下。
+UBTurbo对外接口分为这几类：IPC通信（客户端调用 / 服务端注册）、配置读取、日志输出，以及插件加载/卸载入口与公共数据类型。各接口所属头文件与库如下。
 
 | 头文件 | 安装路径 | 所属库 | 用途 |
 | :--- | :--- | :--- | :--- |
-| turbo_def.h | /usr/include | libubturbo_client.so / 框架内部 | 公共数据类型与 IPC 错误码 |
-| turbo_ipc_client.h | /usr/include | /usr/lib64/libubturbo_client.so | 外部进程调用 IPC |
-| turbo_ipc_server.h | /usr/include | 守护进程内部 | 插件注册/注销 IPC 回调 |
+| turbo_def.h | /usr/include | libubturbo_client.so / 框架内部 | 公共数据类型与IPC错误码 |
+| turbo_ipc_client.h | /usr/include | /usr/lib64/libubturbo_client.so | 外部进程调用IPC |
+| turbo_ipc_server.h | /usr/include | 守护进程内部 | 插件注册/注销IPC回调 |
 | turbo_conf.h | /usr/include | 守护进程内部 | 插件读取配置 |
 | turbo_logger.h | /usr/include | 守护进程内部 | 模块日志输出 |
 
-外部进程仅需链接 libubturbo_client.so 并包含 turbo_ipc_client.h；插件开发者随插件源码引入其余头文件。
+外部进程仅需链接libubturbo_client.so并包含turbo_ipc_client.h；插件开发者随插件源码引入其余头文件。
 
 ## UBTurboGetUInt32
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_conf.h"
@@ -35,11 +35,11 @@ UBTurbo框架
 uint32_t UBTurboGetUInt32(const std::string &section, const std::string &configKey, uint32_t &configValue);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 获取指定的uint32类型配置项。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name        | IN/OUT | description  |
 | ----------- | ------ | ------------ |
@@ -47,26 +47,26 @@ uint32_t UBTurboGetUInt32(const std::string &section, const std::string &configK
 | configKey      | IN     | 配置项名称。必须是在plugin_<plugin_name>.conf中存在的配置项名称。否则返回错误1。配置文件中，1<= configKey长度 <= 256。 |
 | configValue | OUT    | 配置项的值。执行成功时，configValue即为获取到的配置项的值。执行失败时，configValue不具有任何意义。配置文件中，1<= configValue长度 <= 256。 |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 
 返回非0错误码：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 配置项名称的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项的值的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项名称只能包含字母、数字、`.`、`_`、`-`
-- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`
-- 执行成功时，configValue即为获取到的配置项的值
-- 同一个配置文件中存在重复配置项则报错，且服务启动失败
+- 配置项名称的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项的值的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项名称只能包含字母、数字、`.`、`_`、`-`。
+- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`。
+- 执行成功时，configValue即为获取到的配置项的值。
+- 同一个配置文件中存在重复配置项则报错，且服务启动失败。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成获取指定的uint32类型配置项。
 
@@ -77,19 +77,22 @@ int main(void)
 {
     const std::string section = "section";
     const std::string configKey = "configKey";
-    uint32_t configVal;
+    uint32_t configVal = 0;                     
     uint32_t ret = UBTurboGetUInt32(section, configKey, configVal);
+    if (ret != 0) {
+        return ret;
+    }
     return 0;
 }
 ```
 
 ## UBTurboGetFloat
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_conf.h"
@@ -97,11 +100,11 @@ UBTurbo框架
 uint32_t UBTurboGetFloat(const std::string &section, const std::string &configKey, float &configValue);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
-获取指定的float类型配置项
+获取指定的float类型配置项。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name        | IN/OUT | description  |
 | ----------- | ------ | ------------ |
@@ -109,27 +112,27 @@ uint32_t UBTurboGetFloat(const std::string &section, const std::string &configKe
 | configKey      | IN     | 配置项名称。必须是在plugin_<plugin_name>.conf中存在的配置项名称。否则返回错误1。配置文件中，1<= configKey长度 <= 256。 |
 | configValue | OUT    | 配置项的值。执行成功时，configValue即为获取到的配置项的值。执行失败时，configValue不具有任何意义。配置文件中，1<= configValue长度 <= 256。 |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 
 返回非0错误码：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
 - 支持指数形式，例如-1.2e3、1E-4。
-- 配置项名称的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项的值的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项名称只能包含字母、数字、`.`、`_`、`-`
-- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`
-- 执行成功时，configValue即为获取到的配置项的值
-- 同一个配置文件中存在重复配置项则报错，且服务启动失败
+- 配置项名称的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项的值的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项名称只能包含字母、数字、`.`、`_`、`-`。
+- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`。
+- 执行成功时，configValue即为获取到的配置项的值。
+- 同一个配置文件中存在重复配置项则报错，且服务启动失败。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成获取指定的float类型配置项。
 
@@ -148,11 +151,11 @@ int main(void)
 
 ## UBTurboGetStr
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_conf.h"
@@ -160,11 +163,11 @@ UBTurbo框架
 uint32_t UBTurboGetStr(const std::string &section, const std::string &configKey, std::string &configValue);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
-获取指定的string类型配置项
+获取指定的string类型配置项。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name        | IN/OUT | description  |
 | ----------- | ------ | ------------ |
@@ -172,27 +175,27 @@ uint32_t UBTurboGetStr(const std::string &section, const std::string &configKey,
 | configKey      | IN     | 配置项名称。必须是在plugin_<plugin_name>.conf中存在的配置项名称。否则返回错误1。配置文件中，1<= configKey长度 <= 256。 |
 | configValue | OUT    | 配置项的值。执行成功时，configValue即为获取到的配置项的值。执行失败时，configValue不具有任何意义。配置文件中，1<= configValue长度 <= 256。 |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 
 返回非0错误码：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 配置项名称的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项的值的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项名称只能包含字母、数字、`.`、`_`、`-`
-- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`
-- 执行成功时，configValue即为获取到的配置项的值
-- 同一个配置文件中存在重复配置项则报错，且服务启动失败
-- 配置项的值前导、后导空白字符均会被删除
+- 配置项名称的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项的值的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项名称只能包含字母、数字、`.`、`_`、`-`。
+- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`。
+- 执行成功时，configValue即为获取到的配置项的值。
+- 同一个配置文件中存在重复配置项则报错，且服务启动失败。
+- 配置项的值前导、后导空白字符均会被删除。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成获取指定的string类型配置项。
 
@@ -211,11 +214,11 @@ int main(void)
 
 ## UBTurboGetBool
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_conf.h"
@@ -223,11 +226,11 @@ UBTurbo框架
 uint32_t UBTurboGetBool(const std::string &section, const std::string &configKey, bool &configValue);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
-获取指定的bool类型配置项
+获取指定的bool类型配置项。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name        | IN/OUT | description  |
 | ----------- | ------ | ------------ |
@@ -235,27 +238,27 @@ uint32_t UBTurboGetBool(const std::string &section, const std::string &configKey
 | configKey      | IN     | 配置项名称。必须是在plugin_<plugin_name>.conf中存在的配置项名称。否则返回错误1。配置文件中，1<= configKey长度 <= 256。 |
 | configValue | OUT    | 配置项的值。执行成功时，configValue即为获取到的配置项的值。执行失败时，configValue不具有任何意义。配置文件中，1<= configValue长度 <= 256。 |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 
 返回非0错误码：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 配置项的值支持true/false、0/1、yse/no，对大小写不敏感
-- 配置项名称的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项的值的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项名称只能包含字母、数字、`.`、`_`、`-`
-- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`
-- 执行成功时，configValue即为获取到的配置项的值
-- 同一个配置文件中存在重复配置项则报错，且服务启动失败
+- 配置项的值支持true/false、0/1、yes/no，对大小写不敏感。
+- 配置项名称的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项的值的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项名称只能包含字母、数字、`.`、`_`、`-`。
+- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`。
+- 执行成功时，configValue即为获取到的配置项的值。
+- 同一个配置文件中存在重复配置项则报错，且服务启动失败。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成获取指定的bool类型配置项。
 
@@ -274,11 +277,11 @@ int main(void)
 
 ## UBTurboGetUInt64
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_conf.h"
@@ -286,11 +289,11 @@ UBTurbo框架
 uint32_t UBTurboGetUInt64(const std::string &section, const std::string &configKey, uint64_t &configValue);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
-获取指定的uint64类型配置项
+获取指定的uint64类型配置项。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name        | IN/OUT | description  |
 | ----------- | ------ | ------------ |
@@ -298,26 +301,26 @@ uint32_t UBTurboGetUInt64(const std::string &section, const std::string &configK
 | configKey      | IN     | 配置项名称。必须是在plugin_<plugin_name>.conf中存在的配置项名称。否则返回错误1。配置文件中，1<= configKey长度 <= 256。 |
 | configValue | OUT    | 配置项的值。执行成功时，configValue即为获取到的配置项的值。执行失败时，configValue不具有任何意义。配置文件中，1<= configValue长度 <= 256。 |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 
 返回非0错误码：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 配置项名称的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项的值的长度区间为[1, 256]，否则报错，进程启动失败
-- 配置项名称只能包含字母、数字、`.`、`_`、`-`
-- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`
-- 执行成功时，configValue即为获取到的配置项的值
-- 同一个配置文件中存在重复配置项则报错，且服务启动失败
+- 配置项名称的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项的值的长度区间为[1,256]，否则报错，进程启动失败。
+- 配置项名称只能包含字母、数字、`.`、`_`、`-`。
+- 配置项的值只能包含字母、数字、`.`、`_`、`-`、`:`、`,`、`/`、`;`。
+- 执行成功时，configValue即为获取到的配置项的值。
+- 同一个配置文件中存在重复配置项则报错，且服务启动失败。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成获取指定的uint64_t类型配置项。
 
@@ -336,11 +339,11 @@ int main(void)
 
 ## UBTurboFunctionCaller
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_ipc_client.h"
@@ -348,11 +351,11 @@ UBTurbo框架
 uint32_t UBTurboFunctionCaller(const std::string &function, const TurboByteBuffer &params, TurboByteBuffer &result);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 客户端通过进程间通信调用服务端函数。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name     | IN/OUT | description                                                  |
 | -------- | ------ | ------------------------------------------------------------ |
@@ -360,7 +363,7 @@ uint32_t UBTurboFunctionCaller(const std::string &function, const TurboByteBuffe
 | params   | IN     | 客户端发送给服务端的数据，由调用方进行序列化。               |
 | result   | OUT    | 服务端返回给客户端的数据，由调用方进行反序列化。result.data的内存通过new进行分配，应该由调用方通过delete进行释放。 |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 返回值1：通用错误码。
@@ -370,15 +373,15 @@ uint32_t UBTurboFunctionCaller(const std::string &function, const TurboByteBuffe
 返回值5：服务端对应函数执行错误。
 返回值6：服务端对应函数出参范围异常。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
 暂无
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成客户端通过进程间通信调用服务端函数。
 
@@ -403,11 +406,11 @@ int main(void)
 
 ## SetIpcTimeLimit
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_ipc_client.h"
@@ -415,30 +418,30 @@ UBTurbo框架
 uint32_t SetIpcTimeLimit(uint32_t timeLimit);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 客户端通过进程间通信调用服务端函数。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name     | IN/OUT | description                                                  |
 | -------- | ------ | ------------------------------------------------------------ |
-| timeLimit | IN     | 超时时间，单位秒，默认值60s                               |
+| timeLimit | IN     | 超时时间，单位秒，默认值60                               |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 返回值1：失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
 暂无
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成客户端超时时间配置。
 
@@ -455,11 +458,11 @@ int main(void)
 
 ## UBTurboRegIpcService
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_ipc_server.h"
@@ -467,32 +470,32 @@ UBTurbo框架
 uint32_t UBTurboRegIpcService(const std::string &name, IpcHandlerFunc function);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 服务端注册回调函数。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name     | IN/OUT | description                          |
 | -------- | ------ | ------------------------------------ |
-| name     | IN     | 服务端回调函数的名称。非空字符串，长度区间[1, 128]且无空格。|
+| name     | IN     | 服务端回调函数的名称。非空字符串，长度区间[1,128]且无空格。|
 | function | IN     | 服务端用于处理客户端请求的回调函数。 |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 返回非0错误码：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 同名函数不能重复注册
-- 回调函数中禁止嵌套调用UBTurboRegIpcService
+- 同名函数不能重复注册。
+- 回调函数中禁止嵌套调用UBTurboRegIpcService。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成服务端注册回调函数。
 
@@ -516,11 +519,11 @@ int main(void)
 
 ## UBTurboUnRegIpcService
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_ipc_server.h"
@@ -528,31 +531,31 @@ UBTurbo框架
 uint32_t UBTurboUnRegIpcService(const std::string &name);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 服务端解注册回调函数。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name | IN/OUT | description              |
 | ---- | ------ | ------------------------ |
 | name | IN     | 已注册的函数名，字符串。 |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 返回非0错误码：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 已注册的服务解注册成功后，再次解注册，返回失败
-- 回调函数中禁止嵌套调用UBTurboUnRegIpcService
+- 已注册的服务解注册成功后，再次解注册，返回失败。
+- 回调函数中禁止嵌套调用UBTurboUnRegIpcService。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成服务端解注册。
 
@@ -569,11 +572,11 @@ int main(void)
 
 ## UBTURBO_LOG_CRIT
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_logger.h"
@@ -581,34 +584,34 @@ UBTurbo框架
 UBTURBO_LOG_CRIT(moduleName, moduleId) << args;
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 创建单条CRIT级别日志，写入终端或文件。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name       | IN/OUT | description        |
 | ---------- | ------ | ------------------ |
-| moduleName | IN     | 打印日志的模块名。；非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
-| moduleId   | IN     | 打印日志的模块id。moduleid作为保留字段，当前无意义。 |
-| args       | IN     | 需要打印的信息。 可打印的类型，支持通过operator <<打印。  |
+| moduleName | IN     | 打印日志的模块名；非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
+| moduleId   | IN     | 打印日志的模块ID。moduleId作为保留字段，当前无意义。 |
+| args       | IN     | 需要打印的信息。可打印的类型，支持通过operator <<打印。  |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值true：表示成功。
 
 返回值false：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
 - 打印内容输出格式为：[时间][CRIT][进程号][线程号][代码所在文件及行数]日志信息。
-- 插件/模块可以通过modulename指定日志的输出文件，modulename作为日志文件的文件名。
+- 插件/模块可以通过moduleName指定日志的输出文件，moduleName作为日志文件的文件名。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成创建单条CRIT级别日志，写入终端或文件。
 
@@ -625,11 +628,11 @@ int main(void)
 
 ## UBTURBO_LOG_ERROR
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_logger.h"
@@ -637,34 +640,34 @@ UBTurbo框架
 UBTURBO_LOG_ERROR(moduleName, moduleId) << args;
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 创建单条ERROR级别日志，写入终端或文件。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name       | IN/OUT | description        |
 | ---------- | ------ | ------------------ |
-| moduleName | IN     | 打印日志的模块名。；非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
-| moduleId   | IN     | 打印日志的模块id。moduleid作为保留字段，当前无意义。 |
+| moduleName | IN     | 打印日志的模块名。非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
+| moduleId   | IN     | 打印日志的模块ID。moduleId作为保留字段，当前无意义。 |
 | args       | IN     | 需要打印的信息。 可打印的类型，支持通过operator <<打印。  |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值true：表示成功。
 
 返回值false：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 打印内容输出格式为：[时间][CRIT][进程号][线程号][代码所在文件及行数]日志信息。
+- 打印内容输出格式为：[时间][ERROR][进程号][线程号][代码所在文件及行数]日志信息。
 - 插件/模块可以通过modulename指定日志的输出文件，modulename作为日志文件的文件名。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成创建单条ERROR级别日志，写入终端或文件。
 
@@ -681,11 +684,11 @@ int main(void)
 
 ## UBTURBO_LOG_WARN
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_logger.h"
@@ -693,34 +696,34 @@ UBTurbo框架
 UBTURBO_LOG_WARN(moduleName, moduleId) << args;
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 创建单条WARN级别日志，写入终端或文件。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name       | IN/OUT | description        |
 | ---------- | ------ | ------------------ |
-| moduleName | IN     | 打印日志的模块名。；非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
-| moduleId   | IN     | 打印日志的模块id。moduleid作为保留字段，当前无意义。 |
+| moduleName | IN     | 打印日志的模块名。非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
+| moduleId   | IN     | 打印日志的模块ID。moduleId作为保留字段，当前无意义。 |
 | args       | IN     | 需要打印的信息。 可打印的类型，支持通过operator <<打印。  |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值true：表示成功。
 
 返回值false：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 打印内容输出格式为：[时间][CRIT][进程号][线程号][代码所在文件及行数]日志信息。
+- 打印内容输出格式为：[时间][WARN][进程号][线程号][代码所在文件及行数]日志信息。
 - 插件/模块可以通过modulename指定日志的输出文件，modulename作为日志文件的文件名。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成创建单条WARN级别日志，写入终端或文件。
 
@@ -737,11 +740,11 @@ int main(void)
 
 ## UBTURBO_LOG_INFO
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_logger.h"
@@ -749,34 +752,34 @@ UBTurbo框架
 UBTURBO_LOG_INFO(moduleName, moduleId) << args;
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 创建单条INFO级别日志，写入终端或文件。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name       | IN/OUT | description        |
 | ---------- | ------ | ------------------ |
-| moduleName | IN     | 打印日志的模块名。；非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
-| moduleId   | IN     | 打印日志的模块id。moduleid作为保留字段，当前无意义。 |
+| moduleName | IN     | 打印日志的模块名。非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
+| moduleId   | IN     | 打印日志的模块ID。moduleId作为保留字段，当前无意义。 |
 | args       | IN     | 需要打印的信息。 可打印的类型，支持通过operator <<打印。  |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值true：表示成功。
 
 返回值false：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 打印内容输出格式为：[时间][CRIT][进程号][线程号][代码所在文件及行数]日志信息。
+- 打印内容输出格式为：[时间][INFO][进程号][线程号][代码所在文件及行数]日志信息。
 - 插件/模块可以通过modulename指定日志的输出文件，modulename作为日志文件的文件名。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成创建单条INFO级别日志，写入终端或文件。
 
@@ -793,11 +796,11 @@ int main(void)
 
 ## UBTURBO_LOG_DEBUG
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_logger.h"
@@ -805,33 +808,33 @@ UBTurbo框架
 UBTURBO_LOG_DEBUG(moduleName, moduleId) << args;
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
 创建单条DEBUG级别日志，写入终端或文件。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name       | IN/OUT | description        |
 | ---------- | ------ | ------------------ |
-| moduleName | IN     | 打印日志的模块名。；非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
-| moduleId   | IN     | 打印日志的模块id。moduleid作为保留字段，当前无意义。 |
+| moduleName | IN     | 打印日志的模块名。非空，以'\0'结尾。传入nullptr时，使用默认值'\0'，此时日志打印在.log文件中。 |
+| moduleId   | IN     | 打印日志的模块ID。moduleId作为保留字段，当前无意义。 |
 | args       | IN     | 需要打印的信息。 可打印的类型，支持通过operator <<打印。  |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值true：表示成功。
 返回值false：表示失败。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 打印内容输出格式为：[时间][CRIT][进程号][线程号][代码所在文件及行数]日志信息。
-- 插件/模块可以通过modulename指定日志的输出文件，modulename作为日志文件的文件名。
+- 打印内容输出格式为：[时间][DEBUG][进程号][线程号][代码所在文件及行数]日志信息。
+- 插件/模块可以通过moduleName指定日志的输出文件，moduleName作为日志文件的文件名。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序完成创建单条DEBUG级别日志，写入终端或文件。
 
@@ -848,11 +851,11 @@ int main(void)
 
 ## RACK_DEFINE_THIS_MODULE
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_logger.h"
@@ -860,38 +863,38 @@ UBTurbo框架
 RACK_DEFINE_THIS_MODULE(mn, mid);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
-在模块/插件实现文件中声明模块名 mn 与模块码 mid，生成内部静态变量 gModuleName 与 gModuleId，供后续 UBTURBO_LOG_* 宏定位日志归属文件。每个使用日志的编译单元须先调用本宏。
+在模块/插件实现文件中声明模块名mn与模块码mid，生成内部静态变量gModuleName与gModuleId，供后续UBTURBO_LOG_* 宏定位日志归属文件。每个使用日志的编译单元须先调用本宏。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name       | IN/OUT | description                                                        |
 | ---------- | ------ | ------------------------------------------------------------------ |
 | mn         | IN     | 模块名（C字符串）。非空，以'\0'结尾。用作日志输出文件名。          |
 | mid        | IN     | 模块码（uint32_t）。保留字段，当前无意义。                         |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 无（宏展开为静态变量声明）。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 每个使用 UBTURBO_LOG_* 宏的编译单元须先调用本宏，否则编译报错。
-- mn 决定日志输出文件名，建议与插件名一致。
+- 每个使用UBTURBO_LOG_* 宏的编译单元须先调用本宏，否则编译报错。
+- mn决定日志输出文件名，建议与插件名一致。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
 以下程序声明模块名与模块码后输出日志。
 
 ```cpp
 #include "turbo_logger.h"
 
-RACK_DEFINE_THIS_MODULE("rmrs", 777)
+RACK_DEFINE_THIS_MODULE("rmrs", 777);
 
 int main(void)
 {
@@ -902,11 +905,11 @@ int main(void)
 
 ## TurboLogOutput
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_logger.h"
@@ -914,34 +917,34 @@ UBTurbo框架
 void TurboLogOutput(const char *moduleName, TurboLogLevel level, const char *msg);
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
-面向三方库/非模块化代码的日志输出接口。将 msg 以指定 level 写入 moduleName 对应的日志文件。不依赖 RACK_DEFINE_THIS_MODULE 声明，便于外部代码接入 UBTurbo 日志体系。
+面向三方库/非模块化代码的日志输出接口。将msg以指定level写入moduleName对应的日志文件。不依赖RACK_DEFINE_THIS_MODULE声明，便于外部代码接入UBTurbo日志体系。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name       | IN/OUT | description                                                        |
 | ---------- | ------ | ------------------------------------------------------------------ |
 | moduleName | IN     | 模块名（C字符串）。非空，以'\0'结尾。决定日志落盘文件名。         |
-| level      | IN     | 日志级别。取值 DEBUG/INFO/WARN/ERROR/CRIT（TurboLogLevel 枚举）。  |
+| level      | IN     | 日志级别。取值DEBUG/INFO/WARN/ERROR/CRIT（TurboLogLevel枚举）。  |
 | msg        | IN     | 日志文本（C字符串）。                                             |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 无。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- level 取值需在 TurboLogLevel 枚举范围内。
-- 低于 ubturbo.conf 中 log.level 设定等级的日志不会被输出。
+- level取值需在TurboLogLevel枚举范围内。
+- 低于ubturbo.conf中log.level设定等级的日志不会被输出。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
-以下程序输出一条 INFO 级别日志。
+以下程序输出一条INFO级别日志。
 
 ```cpp
 #include "turbo_logger.h"
@@ -955,11 +958,11 @@ int main(void)
 
 ## TurboByteBuffer
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_def.h"
@@ -973,35 +976,35 @@ struct TurboByteBuffer {
 };
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
-UBTurbo IPC 的通用数据载体，承载序列化后的入参与出参。data 指向字节缓冲，len 为有效字节长度，freeFunc 表达缓冲的释放归属。
+UBTurbo IPC的通用数据载体，承载序列化后的入参与出参。data指向字节缓冲，len为有效字节长度，freeFunc表达缓冲的释放归属。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name     | IN/OUT | description                                                                  |
 | -------- | ------ | ----------------------------------------------------------------------------- |
 | data     | IN/OUT | 数据指针，指向字节缓冲。                                                      |
 | len      | IN/OUT | 数据长度，单位字节。                                                          |
-| freeFunc | IN/OUT | 释放函数。非空代表接收方需通过该函数释放 data；空代表接收方不需要释放内存。   |
+| freeFunc | IN/OUT | 释放函数。非空代表接收方需通过该函数释放data；空代表接收方不需要释放内存。   |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 无（数据结构）。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 作为入参（UBTurboFunctionCaller 的 params）：由调用方拥有，freeFunc 通常为空。
-- 作为出参（result）：result.data 通过 new 分配，应由调用方通过 delete 释放。
-- 作为回调出参（IpcHandlerFunc 的 output）：由回调分配，框架在合适时机释放。
+- 作为入参（UBTurboFunctionCaller的params）：由调用方拥有，freeFunc通常为空。
+- 作为出参（result）：result.data通过new分配，应由调用方通过delete释放。
+- 作为回调出参（IpcHandlerFunc的output）：由回调分配，框架在合适时机释放。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
-以下程序构造入参缓冲并调用 IPC。
+以下程序构造入参缓冲并调用IPC。
 
 ```cpp
 #include "turbo_ipc_client.h"
@@ -1021,11 +1024,11 @@ int main(void)
 
 ## IpcHandlerFunc
 
-### 框架 FRAMEWORK
+### 框架FRAMEWORK
 
 UBTurbo框架
 
-### 摘要 SYNOPSIS
+### 摘要SYNOPSIS
 
 ```cpp
 #include "turbo_def.h"
@@ -1033,35 +1036,35 @@ UBTurbo框架
 using IpcHandlerFunc = std::function<uint32_t(const TurboByteBuffer &inputBuffer, TurboByteBuffer &outputBuffer)>;
 ```
 
-### 描述 DESCRIPTION
+### 描述DESCRIPTION
 
-IPC 处理回调的统一签名。inputBuffer 为外部进程经 UBTurboFunctionCaller 传入的请求数据（只读），outputBuffer 由回调填充返回数据。返回 0 表示处理成功，非 0 表示处理失败（对应客户端 UBTurboFunctionCaller 收到错误码 5）。
+IPC处理回调的统一签名。inputBuffer为外部进程经UBTurboFunctionCaller传入的请求数据（只读），outputBuffer由回调填充返回数据。返回0表示处理成功，非0表示处理失败（对应客户端UBTurboFunctionCaller收到错误码5）。
 
-### 参数 Parameters
+### 参数Parameters
 
 | name        | IN/OUT | description                                                       |
 | ----------- | ------ | ----------------------------------------------------------------- |
 | inputBuffer | IN     | 客户端传入的请求数据，由调用方序列化。                            |
-| outputBuffer | OUT   | 回调填充的返回数据，由回调序列化。outputBuffer.data 通过 new 分配。 |
+| outputBuffer | OUT   | 回调填充的返回数据，由回调序列化。outputBuffer.data通过new分配。 |
 
-### 返回值 RETURN VALUE
+### 返回值RETURN VALUE
 
 返回值0：表示成功。
 
-返回非0错误码：表示失败，客户端 UBTurboFunctionCaller 收到错误码5。
+返回非0错误码：表示失败，客户端UBTurboFunctionCaller收到错误码5。
 
-### 约束 CONSTRAINTS
+### 约束CONSTRAINTS
 
-- 回调中禁止嵌套调用 UBTurboRegIpcService / UBTurboUnRegIpcService。
-- outputBuffer 的内存须与 TurboByteBuffer 的释放约定一致。
+- 回调中禁止嵌套调用UBTurboRegIpcService / UBTurboUnRegIpcService。
+- outputBuffer的内存须与TurboByteBuffer的释放约定一致。
 
-### 附注 NOTES
+### 附注NOTES
 
 暂无
 
-### 样例 EXAMPLES
+### 样例EXAMPLES
 
-以下程序定义并注册一个 IPC 回调。
+以下程序定义并注册一个IPC回调。
 
 ```cpp
 #include "turbo_ipc_server.h"
@@ -1081,7 +1084,7 @@ int main(void)
 
 ## 错误码
 
-UBTurbo IPC 错误码定义于 turbo_def.h，由 UBTurboFunctionCaller 返回。
+UBTurbo IPC错误码定义于turbo_def.h，由UBTurboFunctionCaller返回。
 
 | 错误码宏 | 值 | 含义 |
 | -------- | -- | ---- |
@@ -1093,22 +1096,22 @@ UBTurbo IPC 错误码定义于 turbo_def.h，由 UBTurboFunctionCaller 返回。
 | IPC_FUNC_ERROR | 5 | 服务端对应函数执行错误。 |
 | IPC_INVALID_RESULT | 6 | 服务端对应函数出参范围异常。 |
 
-守护进程内部接口（UBTurboRegIpcService、UBTurboUnRegIpcService、UBTurboGet*、TurboPluginInit 等）返回 0 表示成功，非 0 表示失败。
+守护进程内部接口（UBTurboRegIpcService、UBTurboUnRegIpcService、UBTurboGet*、TurboPluginInit等）返回0表示成功，非0表示失败。
 
 ## 新版补充说明
 
 ### 使用范围
 
-UBTurbo 公开头文件使用 `std::string`、`std::function` 和引用类型，因此接口面向 C++17 调用方。
-`extern "C"` 只固定部分导出符号名称，不会把这些参数转换为纯 C ABI。
+UBTurbo公开头文件使用`std::string`、`std::function`和引用类型，因此接口面向C++17调用方。
+`extern "C"`只固定部分导出符号名称，不会把这些参数转换为纯C ABI。
 
 | 头文件 | 主要调用方 | 接口 |
 | --- | --- | --- |
-| `turbo_ipc_client.h` | 外部进程 | IPC 调用与超时设置 |
-| `turbo_ipc_server.h` | 守护进程插件 | handler 注册/注销 |
+| `turbo_ipc_client.h` | 外部进程 | IPC调用与超时设置 |
+| `turbo_ipc_server.h` | 守护进程插件 | handler注册/注销 |
 | `turbo_conf.h` | 守护进程插件 | 类型化配置读取 |
 | `turbo_logger.h` | 框架和插件 | 分级日志 |
-| `turbo_def.h` | 双方 | 缓冲区、handler 类型和 IPC 错误码 |
+| `turbo_def.h` | 双方 | 缓冲区、handler类型和IPC错误码 |
 
 ### 公共数据类型
 
@@ -1126,20 +1129,19 @@ using IpcHandlerFunc =
                            TurboByteBuffer &outputBuffer)>;
 ```
 
-`freeFunc` 非空表示接收方需要调用它释放 `data`；为空表示该字段没有提供释放方法。结构体本身没有
-析构函数，复制它不会转移所有权，也不会自动释放缓冲区。特别地，当前客户端 SDK 使用 `new[]` 分配
-成功响应，但未填写 `result.freeFunc`，调用方读取后必须对 `result.data` 执行 `delete[]`。
+`freeFunc`非空表示接收方需要调用它释放`data`；为空表示该字段没有提供释放方法。结构体本身没有析构函数，复制它不会转移所有权，也不会自动释放缓冲区。特别地，当前客户端SDK使用`new[]`分配
+成功响应，但未填写`result.freeFunc`，调用方读取后必须对`result.data`执行`delete[]`。
 
-### IPC 错误码
+### IPC错误码
 
 | 常量 | 值 | 含义 |
 | --- | --- | --- |
 | `IPC_OK` | 0 | 成功 |
 | `IPC_ERROR` | 1 | 通用错误 |
-| `IPC_BAD_SOCKET` | 2 | socket 创建失败 |
+| `IPC_BAD_SOCKET` | 2 | socket创建失败 |
 | `IPC_BAD_CONNECT` | 3 | 连接失败 |
 | `IPC_NO_FUNC` | 4 | 服务名未注册 |
-| `IPC_FUNC_ERROR` | 5 | handler 返回失败 |
+| `IPC_FUNC_ERROR` | 5 | handler返回失败 |
 | `IPC_INVALID_RESULT` | 6 | 响应格式或返回结果无效 |
 
 ### 客户端接口
@@ -1152,8 +1154,8 @@ uint32_t UBTurboFunctionCaller(const std::string &function,
                                TurboByteBuffer &result);
 ```
 
-通过本机 UDS 调用 `function` 对应的服务。`params` 在调用返回前必须保持有效；成功响应由当前实现以
-`new[]` 分配，读取后应 `delete[] result.data`。返回非 `IPC_OK` 时不要解析未验证的输出。
+通过本机UDS调用`function`对应的服务。`params`在调用返回前必须保持有效；成功响应由当前实现以
+`new[]`分配，读取后应`delete[] result.data`。返回非`IPC_OK`时不要解析未验证的输出。
 
 #### SetIpcTimeLimit
 
@@ -1161,9 +1163,7 @@ uint32_t UBTurboFunctionCaller(const std::string &function,
 uint32_t SetIpcTimeLimit(uint32_t timeLimit);
 ```
 
-设置客户端接收等待时间，单位为秒，默认值为 60。当前实现不限制输入范围；`0` 传给
-`SO_RCVTIMEO` 表示不设置接收超时，可能无限阻塞，并非立即超时。调用方应检查返回值。超时表示本次
-等待失败，不证明服务端没有开始执行业务操作。
+设置客户端接收等待时间，单位为秒，默认值为60。当前实现不限制输入范围；`0`传给`SO_RCVTIMEO`表示不设置接收超时，可能无限阻塞，并非立即超时。调用方应检查返回值。超时表示本次等待失败，不证明服务端没有开始执行业务操作。
 
 ### 服务端接口
 
@@ -1174,8 +1174,8 @@ uint32_t UBTurboRegIpcService(const std::string &name,
                               IpcHandlerFunc function);
 ```
 
-注册唯一服务名和 handler。handler 必须验证输入长度和业务字段，并为输出设置一致的 `data`、`len`
-和 `freeFunc`。
+注册唯一服务名和handler。handler必须验证输入长度和业务字段，并为输出设置一致的`data`、`len`
+和`freeFunc`。
 
 #### UBTurboUnRegIpcService
 
@@ -1183,7 +1183,7 @@ uint32_t UBTurboRegIpcService(const std::string &name,
 uint32_t UBTurboUnRegIpcService(const std::string &name);
 ```
 
-注销服务。卸载插件前必须停止新增调用并注销其全部服务，避免 IPC server 保留失效函数对象。
+注销服务。卸载插件前必须停止新增调用并注销其全部服务，避免IPC server保留失效函数对象。
 
 ### 配置接口
 
@@ -1205,22 +1205,22 @@ uint32_t UBTurboGetStr(const std::string &section,
                        std::string &configValue);
 ```
 
-成功返回 `0` 并写入输出；失败返回非零值，调用方不得使用输出变量的旧值或未初始化值。插件 section
-通常来自配置文件名，例如 `plugin_rmrs.conf` 对应 `plugin_rmrs`。
+成功返回`0`并写入输出；失败返回非零值，调用方不得使用输出变量的旧值或未初始化值。插件section
+通常来自配置文件名，例如`plugin_rmrs.conf`对应`plugin_rmrs`。
 
 ### 日志接口
 
-插件使用 `RACK_DEFINE_THIS_MODULE` 声明模块，并使用 `UBTURBO_LOG_DEBUG/INFO/WARN/ERROR/CRIT`
-写日志。`TurboLogOutput` 用于将外部库日志接入 UBTurbo。
+插件使用`RACK_DEFINE_THIS_MODULE`声明模块，并使用`UBTURBO_LOG_DEBUG/INFO/WARN/ERROR/CRIT`
+写日志。`TurboLogOutput`用于将外部库日志接入UBTurbo。
 
 ```cpp
 RACK_DEFINE_THIS_MODULE("example", 779);
 UBTURBO_LOG_INFO("example", 779) << "initialized";
 ```
 
-不要记录凭证、完整 IPC 数据、页面内容或敏感地址。
+不要记录凭证、完整IPC数据、页面内容或敏感地址。
 
-### 最小 IPC 示例
+### 最小IPC示例
 
 ```cpp
 #include <cstring>
@@ -1243,4 +1243,4 @@ if (ret == IPC_OK) {
 }
 ```
 
-实际服务的数据格式由对应插件 API 定义。
+实际服务的数据格式由对应插件API定义。

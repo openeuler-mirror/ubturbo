@@ -2,21 +2,20 @@
 
 [简体中文](README.md) | [English](readme_en.md)
 
-SMAP is the tiered-memory scanning and page-migration component integrated by UBTurbo. It consists of the
-`libsmap.so` user-space library and the unified `smap.ko` kernel module for access tracking and migration. It supports ordinary 4 KiB
-process pages and virtual machines backed by static 2 MiB huge pages.
+SMAP is the tiered-memory scanning and page-migration component integrated by UBTurbo. It consists of the `libsmap.so` user-space library and the unified `smap.ko` kernel module for access tracking and migration. It supports ordinary 4 KiB
+processes, 4 KiB virtual machines, and virtual machines backed by static 2 MiB huge pages.
 
 ## Capabilities
 
-- Software access tracking based on Linux page-table Access Flags.
+- Software access tracking based on Linux page-table Access Flag.
 - Optional HIST-based remote-page access statistics on supported hardware.
 - Selection and exchange of local cold pages and remote hot pages.
 - Migrate-out targets, migrate-back, urgent migration, and remote-to-remote migration.
 - Multiple local and remote NUMA nodes and grouped migration policy.
 
-The `smap.remote.scan.mode` setting in `smap_strategy.conf` selects software-only (`0`), combined software/hardware
+The`smap.remote.scan.mode`setting in`smap_strategy.conf`selects software-only (`0`), combined software/hardware
 (`1`, default), or hardware-only (`2`) remote scanning. HIST is supported only on Kunpeng 950; unavailable hardware
-falls back to software scanning. Module initialization creates `/dev/smap_scan_dev` and initializes software scanning.
+falls back to software scanning. Module initialization creates`/dev/smap_scan_dev`and initializes software scanning.
 The hardware subsystem is initialized on demand by user-space configuration. The management layer sends PID,
 page-table scanning, and frequency-query commands through the scan device and receives the results.
 

@@ -9,6 +9,7 @@
 #include <asm/stage2_pgtable.h>
 
 #include <linux/rmap.h>
+#include <linux/sizes.h>
 #include <linux/vmalloc.h>
 #include <linux/sort.h>
 #include <linux/kvm_host.h>
@@ -48,7 +49,6 @@ LIST_HEAD(ham_pid_list);
 LIST_HEAD(statistic_pid_list);
 spinlock_t ham_lock;
 struct rw_semaphore statistic_lock;
-static u64 freq_info_num;
 
 static int scan_group_size_set(const char *val, const struct kernel_param *kp);
 
@@ -127,16 +127,28 @@ static inline bool is_kvm_file(struct file *filp)
  */
 struct file *get_kvm_file_from_task(struct task_struct *task)
 {
+	struct files_struct *files;
 	struct file *filp = NULL;
 	unsigned int i;
 
-	if (!task || !task->files)
+	if (!task)
 		return NULL;
 
 	rcu_read_lock();
 	task_lock(task);
-	for (i = 0; i < files_fdtable(task->files)->max_fds; i++) {
-		filp = files_lookup_fd_rcu(task->files, i);
+	/*
+	 * exit_files() clears task->files under task_lock(); test and use the
+	 * pointer only while holding it, or a VM exiting between an unlocked
+	 * check and the loop makes us dereference NULL.
+	 */
+	files = task->files;
+	if (!files) {
+		task_unlock(task);
+		rcu_read_unlock();
+		return NULL;
+	}
+	for (i = 0; i < files_fdtable(files)->max_fds; i++) {
+		filp = files_lookup_fd_rcu(files, i);
 		if (!filp) {
 			continue;
 		}
@@ -200,6 +212,11 @@ static struct freq_info *get_freq_info(struct ham_tracking_info *info, u64 *n)
 	struct freq_info *freq_info_array;
 	u64 total_len;
 	total_len = info->len[L1] + info->len[L2];
+	/* vzalloc(0) returns NULL, skip the allocation for an empty result */
+	if (!total_len) {
+		*n = 0;
+		return NULL;
+	}
 	freq_info_array = vzalloc(sizeof(struct freq_info) * total_len);
 	if (!freq_info_array) {
 		pr_err("unable to allocate memory for frequency info array\n");
@@ -225,64 +242,84 @@ static struct freq_info *get_freq_info(struct ham_tracking_info *info, u64 *n)
 	return freq_info_array;
 }
 
-static ssize_t proc_file_read(struct file *file, char __user *buf, size_t count,
-			      loff_t *pos)
+/*
+ * Serialize readers against ham_pid_list removal, which frees the entry and
+ * its arrays. ham_lock only guards the list itself.
+ */
+DEFINE_MUTEX(ham_tracking_lock);
+
+/* Caller must hold ham_tracking_lock. */
+static struct ham_tracking_info *find_ham_tracking_info(pid_t pid)
 {
-	int ret = 0;
-	struct ham_tracking_info *info = NULL;
-	struct ham_tracking_info *tmp;
-	u64 num = 0;
-	struct freq_info *freq_info_array;
-	int pid = get_pid_from_tracking_file(file);
-	if (pid < 0)
-		return -EINVAL;
+	struct ham_tracking_info *info;
 
 	spin_lock(&ham_lock);
-	list_for_each_entry(tmp, &ham_pid_list, node) {
-		if (tmp->pid == pid) {
-			info = tmp;
-			break;
+	list_for_each_entry(info, &ham_pid_list, node) {
+		if (info->pid == pid) {
+			spin_unlock(&ham_lock);
+			return info;
 		}
 	}
 	spin_unlock(&ham_lock);
+	return NULL;
+}
 
+static ssize_t proc_file_read(struct file *file, char __user *buf, size_t count,
+			      loff_t *pos)
+{
+	struct ham_tracking_info *info;
+	struct freq_info *array;
+	size_t total, to_copy;
+	ssize_t ret;
+	u64 num = 0;
+	pid_t pid = get_pid_from_tracking_file(file);
+
+	if (pid < 0)
+		return -EINVAL;
+
+	mutex_lock(&ham_tracking_lock);
+	info = find_ham_tracking_info(pid);
 	if (!info) {
 		pr_err("unable to find tracking file of pid: %d in process file system\n",
 		       pid);
+		mutex_unlock(&ham_tracking_lock);
 		return -ENXIO;
 	}
 
-	freq_info_array = get_freq_info(info, &num);
-	if (!freq_info_array) {
+	array = get_freq_info(info, &num);
+	if (!array) {
 		pr_err("unable to get frequency info array\n");
+		mutex_unlock(&ham_tracking_lock);
 		return -ENOMEM;
 	}
+
 	if (*pos == 0) {
-		if (copy_to_user(buf, &num, sizeof(u64))) {
+		/* first read: report how many entries the next read returns */
+		if (count < sizeof(num)) {
+			ret = -EINVAL;
+		} else if (copy_to_user(buf, &num, sizeof(num))) {
 			pr_err("unable to copy size of frequency info array to user space\n");
 			ret = -EFAULT;
+		} else {
+			*pos += sizeof(num);
+			ret = sizeof(num);
 		}
-		freq_info_num = num;
-		*pos += sizeof(u64);
-		count = sizeof(u64);
-		goto out;
+	} else {
+		total = sizeof(struct freq_info) * num;
+		to_copy = count < total ? count : total;
+		if (copy_to_user(buf, array, to_copy)) {
+			pr_err("unable to copy frequency info array to user space\n");
+			ret = -EFAULT;
+		} else {
+			*pos += to_copy;
+			clear_tracking_info(info);
+			ret = to_copy;
+		}
 	}
-	num = min(num, freq_info_num);
-	if (copy_to_user(buf, freq_info_array,
-			 sizeof(struct freq_info) * num)) {
-		pr_err("unable to copy frequency info array to user space\n");
-		ret = -EFAULT;
-		goto out;
-	}
-	*pos += (sizeof(struct freq_info) * num);
-	count += (sizeof(struct freq_info) * num);
-	clear_tracking_info(info);
 
-out:
-	if (freq_info_array) {
-		vfree(freq_info_array);
-	}
-	return ret ? ret : count;
+	vfree(array);
+	mutex_unlock(&ham_tracking_lock);
+	return ret;
 }
 
 static const struct proc_ops proc_file_ops = {
@@ -307,14 +344,15 @@ int smap_create_tracking_info_file(struct ham_tracking_info *info)
 		       info->pid);
 		return -ENOENT;
 	}
-	proc_file =
-		proc_create("tracking_info", S_IRUGO, proc_dir, &proc_file_ops);
+	proc_file = proc_create("tracking_info", S_IRUSR | S_IRGRP, proc_dir,
+				&proc_file_ops);
 	if (!proc_file) {
 		pr_err("unable to create tracking info file of pid: %d in process file system\n",
 		       info->pid);
 		remove_proc_entry(path, NULL);
 		return -ENOENT;
 	}
+	proc_set_user(proc_file, procfs_kuid, procfs_kgid);
 	info->pde = proc_dir;
 	return 0;
 }
@@ -322,23 +360,18 @@ int smap_create_tracking_info_file(struct ham_tracking_info *info)
 int get_ham_pages_freqs(pid_t pid, struct freq_info **freq_info_array,
 			uint64_t *freq_info_num)
 {
-	struct ham_tracking_info *info = NULL;
-	struct ham_tracking_info *tmp;
+	struct ham_tracking_info *info;
+
 	if (!access_pid_is_scanning(pid)) {
 		pr_info("the current access pid: %d is not scanning\n", pid);
 		return -EINVAL;
 	}
-	spin_lock(&ham_lock);
-	list_for_each_entry(tmp, &ham_pid_list, node) {
-		if (tmp->pid == pid) {
-			info = tmp;
-			break;
-		}
-	}
-	spin_unlock(&ham_lock);
 
+	mutex_lock(&ham_tracking_lock);
+	info = find_ham_tracking_info(pid);
 	if (!info) {
 		pr_err("unable to find pid: %d in HAM managed pid list\n", pid);
+		mutex_unlock(&ham_tracking_lock);
 		return -ENXIO;
 	}
 
@@ -346,9 +379,11 @@ int get_ham_pages_freqs(pid_t pid, struct freq_info **freq_info_array,
 	*freq_info_array = get_freq_info(info, freq_info_num);
 	if (!*freq_info_array) {
 		pr_err("unable to get frequency info of pid: %d\n", pid);
+		mutex_unlock(&ham_tracking_lock);
 		return -ENOMEM;
 	}
 	clear_tracking_info(info);
+	mutex_unlock(&ham_tracking_lock);
 	return 0;
 }
 EXPORT_SYMBOL(get_ham_pages_freqs);
@@ -804,6 +839,29 @@ static bool memslot_is_mem(struct kvm_memory_slot *memslot)
 	return true;
 }
 
+/*
+ * GPA span walked per mmu_lock hold. The whole-VM walk used to run with
+ * kvm->mmu_lock (rwlock, preemption off), mmap_lock and RCU held from the
+ * first to the last memslot: seconds to tens of seconds for large 4K VMs
+ * on a PREEMPT_NONE kernel (soft lockups, RCU stalls), while vCPU faults
+ * and MMU notifiers waiting for the write lock stalled the guest.
+ */
+#define SMAP_KVM_SCAN_CHUNK SZ_256M
+
+/*
+ * Briefly drop the per-scan locks taken by pre_scan_kvm_memslots(). The
+ * SRCU read side stays held, so the memslots being walked stay valid; the
+ * stage-2 page table lives as long as the kvm reference held by the scan.
+ */
+static void smap_kvm_scan_yield(struct kvm *kvm)
+{
+	read_unlock(&kvm->mmu_lock);
+	mmap_read_unlock(kvm->mm);
+	cond_resched();
+	mmap_read_lock(kvm->mm);
+	read_lock(&kvm->mmu_lock);
+}
+
 static int collect_statistic_vaddr(struct kvm *kvm,
 				   struct kvm_memory_slot *memslot,
 				   struct access_pid *ap, int page_size,
@@ -813,9 +871,21 @@ static int collect_statistic_vaddr(struct kvm *kvm,
 	unsigned long hva;
 	bool is_young;
 
+	/*
+	 * The buffer is sized before the locks are retaken for the scan, so
+	 * memslots may have grown since; and the caller keeps iterating
+	 * memslots after one fills it. Never write at or past nr_pages.
+	 */
+	if (*cur_index >= nr_pages)
+		return 0;
+
 	for (gpa = memslot->base_gfn << PAGE_SHIFT;
 	     gpa < (memslot->base_gfn + memslot->npages) << PAGE_SHIFT;
 	     gpa += (gpa_t)page_size) {
+		/* do not hold mmu_lock across the whole memslot */
+		if (gpa != (memslot->base_gfn << PAGE_SHIFT) &&
+		    IS_ALIGNED(gpa, SMAP_KVM_SCAN_CHUNK))
+			smap_kvm_scan_yield(kvm);
 		is_young =
 			smap_kvm_pgtable_stage2_mkold(kvm->arch.mmu.pgt, gpa);
 		if (!is_young && !access_pid_cur_last_scanning(ap))
@@ -824,9 +894,9 @@ static int collect_statistic_vaddr(struct kvm *kvm,
 		if (!get_vma_if_huge_page(kvm, hva))
 			continue;
 		if (is_young) {
-			vaddr[(*cur_index)++] = hva;
 			if (*cur_index >= nr_pages)
 				return 0;
+			vaddr[(*cur_index)++] = hva;
 		}
 	}
 	return 0;
@@ -889,6 +959,8 @@ static int process_memslot_pages(struct kvm *kvm,
 {
 	u64 memslot_start = memslot->base_gfn << PAGE_SHIFT;
 	u64 memslot_end = (memslot->base_gfn + memslot->npages) << PAGE_SHIFT;
+	u64 start, len;
+	int ret = 0;
 	struct smap_stage2_range_mkold_data data = {
 		.kvm = kvm,
 		.memslot = memslot,
@@ -899,10 +971,16 @@ static int process_memslot_pages(struct kvm *kvm,
 	};
 	data.stride = (page_size == PMD_SIZE) ? PTRS_PER_PMD : 1;
 
-	return smap_kvm_pgtable_stage2_mkold_range(kvm->arch.mmu.pgt,
-						   memslot_start,
-						   memslot_end - memslot_start,
-						   &data);
+	for (start = memslot_start; start < memslot_end; start += len) {
+		len = min_t(u64, memslot_end - start, SMAP_KVM_SCAN_CHUNK);
+		ret = smap_kvm_pgtable_stage2_mkold_range(kvm->arch.mmu.pgt,
+							  start, len, &data);
+		if (ret)
+			break;
+		if (start + len < memslot_end)
+			smap_kvm_scan_yield(kvm);
+	}
+	return ret;
 }
 
 /*
@@ -1543,7 +1621,7 @@ int scan_hva_info_4k(pid_t pid, u64 *page_num, u64 **vaddr)
 	int ret;
 
 	mm = get_mm_by_pid(pid);
-	if (IS_ERR(mm) || !mm || !mmget_not_zero(mm)) {
+	if (IS_ERR_OR_NULL(mm)) {
 		pr_err("bad mm of pid: %d\n", pid);
 		return -EINVAL;
 	}
@@ -1675,7 +1753,7 @@ int scan_hva_info_4k_vm(pid_t pid, u64 *page_num, u64 **vaddr)
 		goto out_segs;
 
 	mm = get_mm_by_pid(pid);
-	if (IS_ERR_OR_NULL(mm) || !mmget_not_zero(mm)) {
+	if (IS_ERR_OR_NULL(mm)) {
 		pr_err("bad mm of pid: %d\n", pid);
 		ret = -EINVAL;
 		goto out_segs;
@@ -1842,10 +1920,21 @@ static void process_scan_results(struct pte_walk *pte_walk)
 		struct scan_result_entry *entry = &pte_walk->scan_results[i];
 
 		if (entry->hot) {
-			unsigned long pfn = PHYS_PFN(entry->paddr);
+			/*
+			 * The PTL and mmap_lock are already dropped here: the
+			 * page may have been freed, or its memmap removed by
+			 * memory hot-remove. Only touch an online page whose
+			 * folio we hold a reference on.
+			 */
+			struct page *page =
+				pfn_to_online_page(PHYS_PFN(entry->paddr));
+			struct folio *folio =
+				page ? smap_try_get_page_folio(page) : NULL;
 
-			if (pfn_valid(pfn))
-				folio_set_young(pfn_folio(pfn));
+			if (folio) {
+				folio_set_young(folio);
+				folio_put(folio);
+			}
 		}
 
 		if (nid < nr_local_numa) {
@@ -2056,7 +2145,7 @@ static int scan_forward_4k_mm(struct access_pid *ap, int page_size)
 	pte_walk.type = ap->type;
 
 	mm = get_mm_by_pid(ap->pid);
-	if (IS_ERR(mm) || !mm || !mmget_not_zero(mm)) {
+	if (IS_ERR_OR_NULL(mm)) {
 		pr_err("bad mm of pid: %d\n", ap->pid);
 		return -EINVAL;
 	}

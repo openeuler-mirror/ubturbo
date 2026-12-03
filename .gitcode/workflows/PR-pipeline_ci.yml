@@ -1,4 +1,4 @@
-name: UBTurbo-IO-Validation
+name: PR-pipeline_ci
 
 on:
   workflow_call:
@@ -24,13 +24,6 @@ defaults:
   run:
     shell: bash
 
-permissions:
-  repository: read
-  pr: none
-  issue: none
-  note: none
-  project: none
-
 stages:
   checks_stage:
     name: Checks
@@ -39,7 +32,7 @@ stages:
       pre_commit:
         name: pre-commit
         if: ${{ inputs.target_branch == 'master' }}
-        runs-on: [self-hosted, ubse, arm, cpu=8]
+        runs-on: [self-hosted, openeuler, arm, cpu=8]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/ubscore/soe:latest
 
@@ -101,9 +94,10 @@ stages:
             with:
               name: ci-result-pre-commit
               path: .ci-results/pre-commit
+              overwrite: true
 
       build_x86_64:
-        name: build-x86-64
+        name: Build_x86-64
         runs-on: [self-hosted, ubse, x86, cpu=8]
         timeout-minutes: 5
 
@@ -132,9 +126,10 @@ stages:
             with:
               name: ci-result-x86-64
               path: .ci-results/x86_64
+              overwrite: true
 
       build_aarch64:
-        name: build-aarch64
+        name: Build_aarch64
         runs-on: [self-hosted, ubse, arm, cpu=8]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/openeuler/aarch64/ci/common:24.03-lts-sp1-rust
@@ -278,9 +273,10 @@ stages:
             with:
               name: ci-result-aarch64
               path: .ci-results/aarch64
+              overwrite: true
 
-      dt:
-        name: DT
+      ut:
+        name: UT_ubturbo
         runs-on: [self-hosted, ubse, arm, cpu=8]
         timeout-minutes: 60
         container:
@@ -310,8 +306,7 @@ stages:
                 patch \
                 dos2unix \
                 libboundscheck \
-                libvirt-devel \
-                gmock-devel
+                libvirt-devel
 
               for tool in gcc g++ make cmake unzip wget perl dos2unix; do
                 if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -362,6 +357,7 @@ stages:
               path: |
                 test/build/gcovr_report/
                 test/build/coverage.info
+              overwrite: true
 
           - name: Save result
             if: ${{ always() }}
@@ -383,4 +379,5 @@ stages:
             with:
               name: ci-result-dt
               path: .ci-results/DT
+              overwrite: true
 

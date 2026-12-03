@@ -2250,7 +2250,6 @@ extern "C" int CheckQueryVMFreqMsgValid(int pid, uint16_t *data, uint32_t length
                                         int dataSource);
 extern "C" int QueryVMFreqFromKernel(int pid, uint16_t *data, uint32_t lengthIn, uint32_t *lengthOut);
 extern "C" int QueryVMFreqFromUser(int pid, uint16_t *data, uint32_t lengthIn, uint32_t *lengthOut);
-extern "C" int g_freqQueryWaitTimeoutMs;
 TEST_F(InterfaceTest, TestSmapQueryVmFreqAbnormalOne)
 {
     int ret;
@@ -2385,13 +2384,63 @@ TEST_F(InterfaceTest, TestQueryVMFreqFromUserActcLenZero)
     ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
     g_processManager.tracking.pageSize = PAGESIZE_2M;
     EnvMutexInit(&g_processManager.threadLock);
-    /* 注入短超时，避免超时路径用例空等 20s */
-    int savedTimeout = g_freqQueryWaitTimeoutMs;
-    g_freqQueryWaitTimeoutMs = 100;
+    /* 迁移周期/扫描周期直写最小字段值，等待上限为 5000ms 回调余量 + 2ms，用例约 5s 返回 */
+    attr.scanTime = 1;
+    attr.migPeriod = 1;
     /* 无 scan worker 触发 InvokeFreqCallbacks → freq_query 超时返回 -ETIMEDOUT */
     ret = QueryVMFreqFromUser(pid, data, dataLen, &lengthOut);
-    g_freqQueryWaitTimeoutMs = savedTimeout;
     EXPECT_EQ(-ETIMEDOUT, ret);
+    PidSlotDestroy(&g_processManager);
+}
+
+/* 模拟长迁移周期的 scan worker：等 waiter 注册后再延迟 500ms 才回调 */
+static void *StubScanFillAndInvokeAfterDelay(void *arg)
+{
+    ProcessAttr *attr = (ProcessAttr *)arg;
+    for (int i = 0; i < 5000 && g_processManager.slots[0].freqWaiters == nullptr; i++) {
+        usleep(1000);
+    }
+    usleep(500 * 1000);
+    attr->scanAttr.actcData[0] = g_stubFreq.len0 > 0 ? g_stubFreq.node0 : nullptr;
+    attr->scanAttr.actcLen[0] = g_stubFreq.len0;
+    attr->scanAttr.actcData[1] = g_stubFreq.len1 > 0 ? g_stubFreq.node1 : nullptr;
+    attr->scanAttr.actcLen[1] = g_stubFreq.len1;
+    InvokeFreqCallbacks(attr);
+    attr->scanAttr.actcData[0] = nullptr;
+    attr->scanAttr.actcLen[0] = 0;
+    attr->scanAttr.actcData[1] = nullptr;
+    attr->scanAttr.actcLen[1] = 0;
+    return nullptr;
+}
+
+/* 等待上限按迁移周期放大：迁移周期 3000ms + 扫描周期 1000ms + 余量，回调 500ms 后才到仍应成功 */
+TEST_F(InterfaceTest, TestQueryVMFreqFromUserWaitsForLongMigratePeriod)
+{
+    int pid = 1;
+    uint32_t lengthOut = 0;
+    uint16_t data[5] = {0};
+    EnvAtomicSet(&g_status, 1);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotInit(&g_processManager);
+    ProcessAttr attr = {.pid = 1, .next = nullptr};
+    attr.scanType = NORMAL_SCAN;
+    attr.scanTime = 1000;
+    attr.migPeriod = 3000;
+    ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
+    g_processManager.tracking.pageSize = PAGESIZE_2M;
+    EnvMutexInit(&g_processManager.threadLock);
+    memset(&g_stubFreq, 0, sizeof(g_stubFreq));
+    g_stubFreq.node0[0].freq = 9;
+    g_stubFreq.node0[1].freq = 11;
+    g_stubFreq.len0 = 2;
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, StubScanFillAndInvokeAfterDelay, &attr));
+    int ret = QueryVMFreqFromUser(pid, data, sizeof(data) / sizeof(uint16_t), &lengthOut);
+    pthread_join(tid, nullptr);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(2U, lengthOut);
+    EXPECT_EQ(9, data[0]);
+    EXPECT_EQ(11, data[1]);
     PidSlotDestroy(&g_processManager);
 }
 
@@ -4325,6 +4374,52 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalThree)
     free(attr1);
     FreeProcessAttrArrays(attr2);
     free(attr2);
+}
+
+/*
+ * 文件配置覆盖场景：attr->scanTime 保留 per-pid 基线，查询须返回实际下发内核的周期。
+ */
+TEST_F(InterfaceTest, TestSmapQueryProcessConfigReturnsAppliedScanTime)
+{
+    int ret;
+    int inLen;
+    int outLen;
+    struct OldProcessPayload payload[1] = {};
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
+    manager.nrLocalNuma = 4;
+    ProcessAttr *attr = (ProcessAttr *)calloc(1, sizeof(*attr));
+    ASSERT_NE(nullptr, attr);
+
+    attr->type = PROCESS_TYPE;
+    attr->pid = 1064;
+    attr->state = PROC_IDLE;
+    attr->scanType = NORMAL_SCAN;
+    attr->scanTime = 200;
+    attr->initLocalMemRatio = 50;
+
+    EnvAtomicSet(&g_status, RUNNING);
+    MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
+    MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(attr));
+    /* 0b00100001 = bits 0,5；InitProcessAttrArrays 会重新分配并清零，须在其后设置 */
+    NumaBitmapSet(&attr->numaAttr.numaNodes, 0);
+    NumaBitmapSet(&attr->numaAttr.numaNodes, 5);
+    PidSlotInit(&manager);
+    ASSERT_GE(PidSlotAdd(&manager, attr), 0);
+    /* 模拟 smap.scan.period 覆盖已下发：per-pid 基线仍为 200，实际生效值为 5000 */
+    attr->scanTime = 200;
+    attr->adaptivePeriod.appliedScan = 5000;
+
+    inLen = sizeof(payload) / sizeof(payload[0]);
+    ret = ubturbo_smap_process_config_query(5, payload, inLen, &outLen);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(1, outLen);
+    EXPECT_EQ(5000u, payload[0].scanTime);
+
+    FreeProcessAttrArrays(attr);
+    free(attr);
 }
 
 TEST_F(InterfaceTest, TestSmapQueryRemoteNumaFreqExceptionBranch)
