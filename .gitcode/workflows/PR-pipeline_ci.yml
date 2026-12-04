@@ -31,7 +31,6 @@ stages:
     jobs:
       pre_commit:
         name: pre-commit
-        if: ${{ inputs.target_branch == 'master' }}
         runs-on: [self-hosted, openeuler, arm, cpu=8]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/ubscore/soe:latest
@@ -40,7 +39,7 @@ stages:
           - name: Checkout PR merge code
             uses: checkout
             with:
-              ref: ${{ inputs.merge_commit_sha }}
+              ref: refs/merge-requests/${{ inputs.pr_id }}/merge
               allow-unsafe-pr-checkout: true
 
           - name: Install pre-commit dependencies
@@ -74,31 +73,9 @@ stages:
             with:
               extra_args: --all-files
 
-          - name: Save result
-            if: ${{ always() }}
-            env:
-              CURRENT_JOB_STATUS: ${{ job.status }}
-            run: |
-              mkdir -p .ci-results
-              if [[ "${CURRENT_JOB_STATUS}" == "success" ]]; then
-                echo "SUCCESS" > .ci-results/pre-commit
-              else
-                echo "FAILED" > .ci-results/pre-commit
-              fi
-
-              echo "pre-commit: ${CURRENT_JOB_STATUS}" >> "${ATOMGIT_STEP_SUMMARY}"
-
-          - name: Upload result
-            if: ${{ always() }}
-            uses: upload-artifact
-            with:
-              name: ci-result-pre-commit
-              path: .ci-results/pre-commit
-              overwrite: true
-
       build_x86_64:
         name: Build_x86-64
-        runs-on: [self-hosted, ubse, x86, cpu=8]
+        runs-on: [self-hosted, openeuler, x86, cpu=2]
         timeout-minutes: 5
 
         steps:
@@ -108,29 +85,10 @@ stages:
               echo "UBTurbo 仅支持 aarch64；上游 x86_64 检查为历史占位项，保持 SUCCESS。"
               echo "x86_64=NOT_APPLICABLE" >> "${ATOMGIT_STEP_SUMMARY}"
 
-          - name: Save result
-            if: ${{ always() }}
-            env:
-              CURRENT_JOB_STATUS: ${{ job.status }}
-            run: |
-              mkdir -p .ci-results
-              if [[ "${CURRENT_JOB_STATUS}" == "success" ]]; then
-                echo "SUCCESS" > .ci-results/x86_64
-              else
-                echo "FAILED" > .ci-results/x86_64
-              fi
-
-          - name: Upload result
-            if: ${{ always() }}
-            uses: upload-artifact
-            with:
-              name: ci-result-x86-64
-              path: .ci-results/x86_64
-              overwrite: true
-
       build_aarch64:
         name: Build_aarch64
         runs-on: [self-hosted, ubse, arm, cpu=8]
+        timeout-minutes: 120
         container:
           image: swr.cn-north-4.myhuaweicloud.com/openeuler/aarch64/ci/common:24.03-lts-sp1-rust
 
@@ -138,7 +96,7 @@ stages:
           - name: Checkout PR merge code
             uses: checkout
             with:
-              ref: ${{ inputs.merge_commit_sha }}
+              ref: refs/merge-requests/${{ inputs.pr_id }}/merge
               allow-unsafe-pr-checkout: true
 
           - name: Install build dependencies
@@ -253,28 +211,6 @@ stages:
               sed -i '$d' run_dt.ci.sh
               bash run_dt.ci.sh
 
-          - name: Save result
-            if: ${{ always() }}
-            env:
-              CURRENT_JOB_STATUS: ${{ job.status }}
-            run: |
-              mkdir -p .ci-results
-              if [[ "${CURRENT_JOB_STATUS}" == "success" ]]; then
-                echo "SUCCESS" > .ci-results/aarch64
-              else
-                echo "FAILED" > .ci-results/aarch64
-              fi
-
-              echo "aarch64: ${CURRENT_JOB_STATUS}" >> "${ATOMGIT_STEP_SUMMARY}"
-
-          - name: Upload result
-            if: ${{ always() }}
-            uses: upload-artifact
-            with:
-              name: ci-result-aarch64
-              path: .ci-results/aarch64
-              overwrite: true
-
       ut:
         name: UT_ubturbo
         runs-on: [self-hosted, ubse, arm, cpu=8]
@@ -286,10 +222,10 @@ stages:
           - name: Checkout PR merge code
             uses: checkout
             with:
-              ref: ${{ inputs.merge_commit_sha }}
+              ref: refs/merge-requests/${{ inputs.pr_id }}/merge
               allow-unsafe-pr-checkout: true
 
-          - name: Install dependencies
+          - name: Install dependenciess
             run: |
               set -euxo pipefail
 
@@ -358,26 +294,3 @@ stages:
                 test/build/gcovr_report/
                 test/build/coverage.info
               overwrite: true
-
-          - name: Save result
-            if: ${{ always() }}
-            env:
-              CURRENT_JOB_STATUS: ${{ job.status }}
-            run: |
-              mkdir -p .ci-results
-              if [[ "${CURRENT_JOB_STATUS}" == "success" ]]; then
-                echo "SUCCESS" > .ci-results/DT
-              else
-                echo "FAILED" > .ci-results/DT
-              fi
-
-              echo "DT: ${CURRENT_JOB_STATUS}" >> "${ATOMGIT_STEP_SUMMARY}"
-
-          - name: Upload result
-            if: ${{ always() }}
-            uses: upload-artifact
-            with:
-              name: ci-result-dt
-              path: .ci-results/DT
-              overwrite: true
-
