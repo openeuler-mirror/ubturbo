@@ -51,6 +51,7 @@ endif()
 # 全局作用域的头文件定义，不依赖具体模块
 include_directories(
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/include              # 内部共享头文件
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/smap                 # smap 公共接口头（守护进程 devel 头，rmrs 共用）
         ${CMAKE_BINARY_DIR}/include     # 自动生成头文件
         ${SECUREC_INCLUDE_DIR}
         ${RAPIDJSON_INCLUDE_DIR}
