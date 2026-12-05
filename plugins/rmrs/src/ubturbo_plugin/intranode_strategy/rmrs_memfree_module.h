@@ -23,7 +23,7 @@ public:
     static RmrsResult ReturnRemoteNuma(std::vector<ReturnVmInfo> &canReturnVmInfoList, std::vector<uint16_t> &numaIds);
 
 private:
-    static bool GetExceptPidList(std::vector<rmrs::smap::ProcessPayload> processPayloadList, std::vector<pid_t> pidList,
+    static bool GetExceptPidList(std::vector<ProcessPayload> processPayloadList, std::vector<pid_t> pidList,
                                  std::vector<pid_t> &exceptPidList);
 }; // namespace rmrs::migrate
 
