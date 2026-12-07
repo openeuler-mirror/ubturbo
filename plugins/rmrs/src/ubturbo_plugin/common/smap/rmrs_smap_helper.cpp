@@ -11,6 +11,7 @@
 
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -197,30 +198,31 @@ RmrsResult RmrsSmapHelper::SmapRemoveVMPidToRemoteNuma(std::vector<uint16_t> &re
         return RMRS_ERROR;
     }
 
-    RemoveMsg msg;
-    msg.count = static_cast<int>(vmPids.size());
+    // RemoveMsg 对齐公共 ABI 后约 160KB，堆分配避免栈溢出
+    auto msg = std::make_unique<RemoveMsg>();
+    msg->count = static_cast<int>(vmPids.size());
 
-    if (msg.count == 0) {
+    if (msg->count == 0) {
         UBTURBO_LOG_DEBUG(RMRS_MODULE_NAME, RMRS_MODULE_CODE)
-            << "[RmrsSmapHelper] No VM need to remove, size = " << msg.count << ".";
+            << "[RmrsSmapHelper] No VM need to remove, size = " << msg->count << ".";
         return RMRS_OK;
     }
 
-    if (msg.count > MAX_NR_REMOVE_RMRS) {
+    if (msg->count > MAX_NR_REMOVE) {
         UBTURBO_LOG_ERROR(RMRS_MODULE_NAME, RMRS_MODULE_CODE)
-            << "[RmrsSmapHelper] Too many pids to remove, size = " << msg.count << ".";
+            << "[RmrsSmapHelper] Too many pids to remove, size = " << msg->count << ".";
         return RMRS_ERROR;
     }
 
-    for (int i = 0; i < msg.count; i++) {
-        msg.payload[i].count = 1;
-        msg.payload[i].nid[0] = remoteNumaIdList[i];
-        msg.payload[i].pid = vmPids[i];
+    for (int i = 0; i < msg->count; i++) {
+        msg->payload[i].count = 1;
+        msg->payload[i].nid[0] = remoteNumaIdList[i];
+        msg->payload[i].pid = vmPids[i];
         UBTURBO_LOG_DEBUG(RMRS_MODULE_NAME, RMRS_MODULE_CODE)
-            << "[RmrsSmapHelper] SmapRemoveVMPidToRemoteNuma load pid = " << msg.payload[i].pid << ".";
+            << "[RmrsSmapHelper] SmapRemoveVMPidToRemoteNuma load pid = " << msg->payload[i].pid << ".";
     }
 
-    int ret = smapRemoveFunc(&msg, PID_TYPE_2MB);
+    int ret = smapRemoveFunc(msg.get(), PID_TYPE_2MB);
     if (ret == SMAP_OK) {
         UBTURBO_LOG_DEBUG(RMRS_MODULE_NAME, RMRS_MODULE_CODE)
             << "[RmrsSmapHelper] SmapRemoveVMPidToRemoteNuma success.";
@@ -284,7 +286,25 @@ RmrsResult RmrsSmapHelper::SmapMigratePidRemoteNumaHelper(pid_t *pidArr, int len
         return RMRS_ERROR;
     }
 
-    int ret = smapMigratePidRemoteNumaFunc(pidArr, len, srcNid, destNid);
+    if (pidArr == nullptr || len <= 0 || len > MAX_NR_MIGRATE_ESCAPE) {
+        UBTURBO_LOG_ERROR(RMRS_MODULE_NAME, RMRS_MODULE_CODE)
+            << "[RmrsSmapHelper] SmapMigratePidRemoteNumaHelper invalid param, len = " << len << ".";
+        return RMRS_ERROR;
+    }
+
+    // 真实 ABI 为 MigrateEscapeMsg*；memSize=0 表示迁移该 pid 在 srcNid 上的全部远端内存
+    auto msg = std::make_unique<MigrateEscapeMsg>();
+    msg->count = len;
+    for (int i = 0; i < len; i++) {
+        msg->payload[i].pid = pidArr[i];
+        msg->payload[i].srcNid = srcNid;
+        msg->payload[i].destNid = destNid;
+        msg->payload[i].ratio = 0;
+        msg->payload[i].memSize = 0;
+        msg->payload[i].migrateMode = MIG_MEMSIZE_MODE;
+    }
+
+    int ret = smapMigratePidRemoteNumaFunc(msg.get());
     if (ret == SMAP_OK) {
         UBTURBO_LOG_DEBUG(RMRS_MODULE_NAME, RMRS_MODULE_CODE)
             << "[RmrsSmapHelper] SmapMigratePidRemoteNumaHelper success.";
@@ -406,19 +426,20 @@ RmrsResult RmrsSmapHelper::MigrateColdDataToRemoteNumaSync(std::vector<uint16_t>
         UBTURBO_LOG_ERROR(RMRS_MODULE_NAME, RMRS_MODULE_CODE) << "[RmrsSmapHelper] Failed to get function symbol.";
         return RMRS_ERROR;
     }
-    MigrateOutMsg migrateOutMsg{};
+    // MigrateOutMsg 对齐公共 ABI 后约 1MB，堆分配避免栈溢出
+    auto migrateOutMsg = std::make_unique<MigrateOutMsg>();
     bool retMsg = false;
     if (waitTime == 0) {
-        retMsg = GetMigrateOutMsgByMemSizeBigVm(migrateOutMsg, pidsIn, remoteNumaIdList, memSizeList);
+        retMsg = GetMigrateOutMsgByMemSizeBigVm(*migrateOutMsg, pidsIn, remoteNumaIdList, memSizeList);
     } else {
-        retMsg = GetMigrateOutMsgByMemSize(migrateOutMsg, pidsIn, remoteNumaIdList, memSizeList);
+        retMsg = GetMigrateOutMsgByMemSize(*migrateOutMsg, pidsIn, remoteNumaIdList, memSizeList);
     }
     if (!retMsg) {
         UBTURBO_LOG_ERROR(RMRS_MODULE_NAME, RMRS_MODULE_CODE) << "[RmrsSmapHelper] GetMigrateOutMsgByMemSize failed.";
         return RMRS_ERROR;
     }
 
-    int ret = smapMigrateOutSyncFunc(&migrateOutMsg, PID_TYPE_2MB, waitTime);
+    int ret = smapMigrateOutSyncFunc(migrateOutMsg.get(), PID_TYPE_2MB, waitTime);
     if (ret < 0) {
         UBTURBO_LOG_ERROR(RMRS_MODULE_NAME, RMRS_MODULE_CODE)
             << "[RmrsSmapHelper] MigrateColdDataToRemoteNumaSync failed" << ret << ".";
@@ -451,7 +472,7 @@ bool RmrsSmapHelper::GetMigrateOutMsgByMemSize(MigrateOutMsg &migrateOutMsg, std
         return false;
     }
     migrateOutMsg.count = static_cast<int>(pidList.size());
-    if (migrateOutMsg.count > MAX_NR_MIGOUT_RMRS) {
+    if (migrateOutMsg.count > MAX_NR_MIGOUT) {
         LOG_ERROR << "[RmrsSmapHelper] Parameter limit exceeded.";
         return false;
     }
@@ -497,7 +518,7 @@ bool RmrsSmapHelper::GetMigrateOutMsgByMemSizeBigVm(MigrateOutMsg &migrateOutMsg
     }
     migrateOutMsg.count = 0;
     for (const auto &[pid, items] : aggPidInfoMap) {
-        if (migrateOutMsg.count >= MAX_NR_MIGOUT_RMRS) {
+        if (migrateOutMsg.count >= MAX_NR_MIGOUT) {
             LOG_ERROR << "[RmrsSmapHelper] Parameter payload limit exceeded.";
             return false;
         }

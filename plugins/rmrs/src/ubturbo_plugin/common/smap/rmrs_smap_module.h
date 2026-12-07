@@ -13,44 +13,17 @@
 #include <dlfcn.h>
 #include <sstream>
 #include "rmrs_error.h"
+#include "smap_interface.h"
 
 namespace rmrs::smap {
 const char *const SMAP_LIBSMAPSO_PATH_RMRS = "/usr/lib64/libsmap.so";
 const int RUN_MODE_RMRS = 1;
 const int SMAP_RATIO_RMRS = 25;
-const int MAX_NR_MIGOUT_RMRS = 40;
-const int MAX_NR_MIGBACK_RMRS = 50;
-const int MAX_NR_REMOVE_RMRS = 40;
+// rmrs 业务上限：单 pid 最多聚合的远端 NUMA 数（小于 ABI 容量 SMAP_MAX_NUMNODES）
 const int REMOTE_NUMA_NUM_RMRS = 18;
 
 // 迁出接口超时返回码
 const int MIGRATEOUT_TIMEOUT_RES = -16;
-
-// 迁移模式
-typedef enum
-{
-    MIG_RATIO_MODE = 0, // 按照比例迁移
-    MIG_MEMSIZE_MODE,   // 按照内存大小迁移
-} MigrateMode;
-
-struct MigrateOutPayloadInner {
-    int destNid;
-    int ratio;
-    uint64_t memSize;        // 新增字段： 内存迁移大小(KB)
-    MigrateMode migrateMode; // 新增字段： 内存迁移模式，按照比例或是大小
-};
-
-struct MigrateOutPayload {
-    int srcNid; // 是否指定迁出源节点（-1表示不指定）
-    pid_t pid;
-    int count;
-    struct MigrateOutPayloadInner inner[REMOTE_NUMA_NUM_RMRS];
-};
-
-struct MigrateOutMsg {
-    int count;
-    struct MigrateOutPayload payload[MAX_NR_MIGOUT_RMRS];
-};
 
 struct RemoteNumaInfo {
     int srcNid;
@@ -67,102 +40,6 @@ struct RemoteNumaInfo {
     }
 };
 
-struct RemovePayload {
-    pid_t pid;
-    int count;
-    int nid[REMOTE_NUMA_NUM_RMRS];
-
-    std::string ToString() const
-    {
-        std::ostringstream oss;
-        oss << R"("pid":)" << pid;
-        oss << R"({"count":)" << count << R"(,)";
-        oss << R"("nid":[)";
-        for (size_t i = 0; i < count; ++i) {
-            if (i != 0) {
-                oss << R"(,)";
-            }
-            oss << nid[i];
-        }
-        oss << R"(]})";
-        return oss.str();
-    }
-};
-
-struct RemoveMsg {
-    int count;
-    struct RemovePayload payload[MAX_NR_REMOVE_RMRS];
-
-    std::string ToString() const
-    {
-        std::ostringstream oss;
-        oss << R"({"count":)" << count << R"(,)";
-        oss << R"("payload":[)";
-        for (size_t i = 0; i < count; ++i) {
-            if (i != 0) {
-                oss << R"(,)";
-            }
-            oss << payload[i].ToString();
-        }
-        oss << R"(]})";
-        return oss.str();
-    };
-};
-
-struct MigrateBackPayload {
-    int srcNid;
-    int destNid;
-    uint64_t memid;
-};
-
-struct MigrateBackMsg {
-    unsigned long long taskID;
-    int count;
-    struct MigrateBackPayload payload[MAX_NR_MIGBACK_RMRS];
-};
-
-struct EnableNodeMsg {
-    int enable;
-    int nid;
-};
-
-struct MigrateNumaPayload {
-    // 地址段起始地址
-    uint64_t paStart;
-    // 地址段结束地址
-    uint64_t paEnd;
-};
-
-struct MigrateNumaMsg {
-    // 源 远端NUMAID
-    int srcNid;
-    // 目的 远端NUMAID
-    int destNid;
-    // 1-50的整数  源NUMA地址段数量
-    int count;
-    // 长度最大为50  地址段信息
-    MigrateNumaPayload payload[50];
-};
-
-struct SetRemoteNumaInfoMsg {
-    int srcNid;
-    int destNid;
-    uint64_t size;
-};
-
-struct ProcessPayload {
-    pid_t pid;
-    uint8_t ratio; // remote ratio set by upstream component
-    uint8_t scanType;
-    uint8_t type;
-    uint8_t state;
-    uint8_t migrateMode;
-    int16_t l1Node[4];
-    int16_t l2Node[4];
-    uint32_t scanTime;
-    uint64_t memSize;
-};
-
 using SmapInitFunc = int (*)(const uint32_t, void(int, const char *, const char *));
 using SmapMigrateOutFunc = int (*)(MigrateOutMsg *, int);
 using SmapMigrateOutSyncFunc = int (*)(MigrateOutMsg *, int, uint64_t);
@@ -170,7 +47,7 @@ using SetSmapRemoteNumaInfoFunc = int (*)(RemoteNumaInfo *);
 using SetSmapRunModeFunc = int (*)(int);
 using SmapRemoveFunc = int (*)(RemoveMsg *, int);
 using SmapEnableNodeFunc = int (*)(EnableNodeMsg *);
-using SmapMigratePidRemoteNumaFunc = int (*)(pid_t *, int, int, int);
+using SmapMigratePidRemoteNumaFunc = int (*)(MigrateEscapeMsg *);
 using SmapEnableProcessMigrateFunc = int (*)(pid_t *, int, int, int);
 /* *
  * @brief   查询远端设置为nid的进程

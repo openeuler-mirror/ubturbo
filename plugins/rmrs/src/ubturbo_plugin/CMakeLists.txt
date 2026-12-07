@@ -35,6 +35,7 @@ target_include_directories(rmrs_ubturbo_plugin PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/serialization
     ${CMAKE_CURRENT_SOURCE_DIR}/smap
     ${CMAKE_CURRENT_SOURCE_DIR}/message
+    ${CMAKE_SOURCE_DIR}/src/smap   # smap 公共接口头（守护进程 devel 头，与插件 ABI 一致）
     ${OS_TURBO_INCLUDE_DIR}
 )
 
