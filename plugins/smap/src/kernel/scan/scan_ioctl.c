@@ -11,6 +11,7 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/numa.h>
+#include <linux/mutex.h>
 
 #include "acpi_mem.h"
 #include "iomem.h"
@@ -36,6 +37,17 @@ static struct class *scan_class;
 static struct cdev scan_cdev;
 static struct device *scan_device;
 static struct user_info ubturbo_ui = { 0 };
+
+/*
+ * Serializes the ioctls that change the tracked-pid tables (slot table, HAM
+ * list, statistic list) and the /proc/smap tree. Each add path checks for an
+ * existing pid and only inserts after a sleeping setup (page walks, procfs
+ * creation), so without this two concurrent ADD_PID of one pid both miss the
+ * check and both register /proc/smap/<pid> and a tracking entry. Removal and
+ * procfs-root recreation take it too, so no subdirectory is created under a
+ * root that is being torn down.
+ */
+static DEFINE_MUTEX(pid_table_mutex);
 kuid_t procfs_kuid;
 kgid_t procfs_kgid;
 struct proc_dir_entry *smap_procfs_root = NULL;
@@ -162,7 +174,9 @@ static long ioctl_add_pid(void __user *argp)
 		ret = -EINVAL;
 		goto out_free_payload;
 	}
+	mutex_lock(&pid_table_mutex);
 	ret = add_payload(msg.count, payload, msg.stride, page_size);
+	mutex_unlock(&pid_table_mutex);
 out_free_payload:
 	vfree(payload);
 	return ret;
@@ -196,16 +210,20 @@ static long ioctl_remove_pid(void __user *argp)
 	for (i = 0; i < msg.count; i++)
 		pr_info("[%d] pid %d\n", i, payload[i].pid);
 
+	mutex_lock(&pid_table_mutex);
 	access_remove_pid(msg.count, payload);
 	access_remove_ham_pid(msg.count, payload);
 	access_remove_statistic_pid(msg.count, payload);
+	mutex_unlock(&pid_table_mutex);
 	vfree(payload);
 	return 0;
 }
 
 static long ioctl_remove_all_pid(void __user *argp)
 {
+	mutex_lock(&pid_table_mutex);
 	access_remove_all_pid();
+	mutex_unlock(&pid_table_mutex);
 	return 0;
 }
 
@@ -215,17 +233,14 @@ static void remove_procfs_root(void)
 	smap_procfs_root = NULL;
 }
 
-static int create_procfs_root(struct user_info *ui)
+static int create_procfs_root(kuid_t kuid, kgid_t kgid)
 {
 	smap_procfs_root = proc_mkdir(SMAP_PROC_ROOT, NULL);
 	if (!smap_procfs_root) {
 		pr_err("failed to create /proc/%s\n", SMAP_PROC_ROOT);
 		return -ENOMEM;
 	}
-
-	procfs_kuid = make_kuid(&init_user_ns, ui->uid);
-	procfs_kgid = make_kgid(&init_user_ns, ui->gid);
-	proc_set_user(smap_procfs_root, procfs_kuid, procfs_kgid);
+	proc_set_user(smap_procfs_root, kuid, kgid);
 	return 0;
 }
 
@@ -234,29 +249,56 @@ static inline bool is_user_unchanged(struct user_info *ui)
 	return ui && ui->uid == ubturbo_ui.uid && ui->gid == ubturbo_ui.gid;
 }
 
+/*
+ * The daemon issues this on every start. Same user as last time: keep the
+ * root and only recreate the pid entries a previous attach failed to create,
+ * so such a failure heals on the next start as it did when the root was
+ * rebuilt every time. Otherwise (re)create the root owned by the caller. Tracked pids keep
+ * pointers to their /proc/smap/<pid> entries and proc_remove() of the root
+ * would free those entries under them (the next REMOVE_PID then
+ * proc_remove()s freed memory), so detach them properly first and recreate
+ * them under the new root. Pids stay tracked across a daemon crash, so this
+ * path does see tracked pids.
+ */
 static long ioctl_create_smap_procfs(void __user *argp)
 {
-	int ret;
+	int ret = 0;
 	struct user_info temp_ui;
+	kuid_t kuid;
+	kgid_t kgid;
 
 	if (copy_from_user(&temp_ui, argp, sizeof(temp_ui)))
 		return -EFAULT;
+	kuid = make_kuid(&init_user_ns, temp_ui.uid);
+	kgid = make_kgid(&init_user_ns, temp_ui.gid);
+	if (!uid_valid(kuid) || !gid_valid(kgid))
+		return -EINVAL;
 
+	mutex_lock(&pid_table_mutex);
 	if (smap_procfs_root && is_user_unchanged(&temp_ui)) {
 		pr_info("procfs root directory unchanged\n");
-		return 0;
+		/* Retry entries a previous attach failed to create; pids that
+		 * already have one are skipped. */
+		access_pid_procfs_attach_all();
+		goto out_unlock;
 	}
 
-	remove_procfs_root();
-
-	ret = create_procfs_root(&temp_ui);
-	if (ret) {
+	if (smap_procfs_root) {
+		access_pid_procfs_detach_all();
 		remove_procfs_root();
-		return ret;
 	}
-
-	pr_info("procfs root directory create\n");
-	return 0;
+	ret = create_procfs_root(kuid, kgid);
+	if (ret)
+		goto out_unlock;
+	procfs_kuid = kuid;
+	procfs_kgid = kgid;
+	ubturbo_ui = temp_ui;
+	access_pid_procfs_attach_all();
+	pr_info("procfs root directory created for %u:%u\n", temp_ui.uid,
+		temp_ui.gid);
+out_unlock:
+	mutex_unlock(&pid_table_mutex);
+	return ret;
 }
 
 #ifndef BYTES_PER_LONG
@@ -623,8 +665,10 @@ err_cdev:
 
 void scan_ioctl_exit(void)
 {
+	mutex_lock(&pid_table_mutex);
 	access_remove_all_pid();
 	remove_procfs_root();
+	mutex_unlock(&pid_table_mutex);
 	scan_dev_exit();
 }
 
