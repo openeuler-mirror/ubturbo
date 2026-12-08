@@ -119,14 +119,25 @@ int set_scan_cpus(u32 cpu_start, u32 cpu_end)
 void submit_one_work(struct access_pid *ap)
 {
 	struct access_tracking_dev *adev_head = get_first_access_dev();
+	unsigned long delay = msecs_to_jiffies(ap->scan_time);
+
 	pr_debug("submit_one_work: pid=%d, delay=%dms\n", ap->pid,
 		 ap->scan_time);
-	/* check if work was already initialized */
-	cancel_ap_scan_work(ap);
+	/*
+	 * Callers (add_pid / submit_scan_works) may hold ap_data.lock here.
+	 * cancel_delayed_work_sync() must not be used in that case: a running
+	 * work_func needs ap_data.lock's write lock for the last-round prepare,
+	 * so waiting for it while holding the lock self-deadlocks.
+	 * mod_delayed_work() never blocks; if the work is running it is simply
+	 * re-queued after the current run finishes.
+	 */
 	init_completion(&ap->work_done);
+	if (ap->scan_work.work.func) {
+		mod_delayed_work(adev_head->scanq, &ap->scan_work, delay);
+		return;
+	}
 	INIT_DELAYED_WORK(&ap->scan_work, work_func);
-	queue_delayed_work(adev_head->scanq, &ap->scan_work,
-			   msecs_to_jiffies(ap->scan_time));
+	queue_delayed_work(adev_head->scanq, &ap->scan_work, delay);
 }
 
 static void submit_scan_works(struct access_tracking_dev *adev)
@@ -510,8 +521,15 @@ static void work_func(struct work_struct *work)
 		up_write(&ap_data.lock);
 	}
 
-	adev_buffer_down_read();
+	/*
+	 * Keep the global lock order as ap_data.lock -> buffer_lock, matching
+	 * access_walk_pagemap_prepare() (called above under the write lock) and
+	 * the migration path. Taking buffer_lock first and then waiting for
+	 * ap_data.lock deadlocks with a last-round work that holds ap_data.lock
+	 * and waits for buffer_lock.
+	 */
 	down_read(&ap_data.lock);
+	adev_buffer_down_read();
 	page_size = get_page_size(adev);
 	if (page_size == g_pagesize_huge) {
 		ret = scan_accessed_bit_forward_hugepage(ap, page_size);
@@ -519,8 +537,8 @@ static void work_func(struct work_struct *work)
 		ret = scan_accessed_bit_forward_smallpage(ap, page_size);
 	}
 	ap->first_scan = false;
-	up_read(&ap_data.lock);
 	adev_buffer_up_read();
+	up_read(&ap_data.lock);
 	end_time = ktime_get();
 	scan_time = ktime_to_us(ktime_sub(end_time, start_time));
 	if (ret < 0) {

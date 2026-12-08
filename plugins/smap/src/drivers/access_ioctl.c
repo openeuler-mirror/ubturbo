@@ -25,7 +25,7 @@
 #define MAX_NR_MIGOUT 40
 #define MAX_NR_REMOVE MAX_NR_MIGOUT
 #define SCHEDULE_INTERVAL (100000)
-#define MAX_4K_PROCESSES_CNT 300
+#define MAX_4K_PROCESSES_CNT 700
 #define MAX_2M_PROCESSES_CNT 100
 
 static dev_t ioctl_access_dev;
