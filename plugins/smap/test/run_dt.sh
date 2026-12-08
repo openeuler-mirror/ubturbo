@@ -91,6 +91,13 @@ CURRENT_PATH=$(cd "$(dirname "$0")"; pwd)
 echo "${CURRENT_PATH:?}"
 cd "${CURRENT_PATH:?}"
 
+# 测试依赖来自 Git 子模块，未初始化时 mockcpp 补丁与构建都会失败，提前给出明确提示
+if [[ ! -f "${CURRENT_PATH}/3rdparty/mockcpp/CMakeLists.txt" ]]
+then
+    echo "错误：测试依赖子模块未初始化，请在仓库根目录执行：git submodule update --init --recursive" >&2
+    exit 1
+fi
+
 DT_SRC_DIR=$CURRENT_PATH/dt_src
 if [[ ! -d "$DT_SRC_DIR" ]]
 then
