@@ -99,6 +99,17 @@ throughout the operation.
 
 ## 🚀 Quick Start
 
+The repository uses Git submodules for test dependencies such as mockcpp. Initialize them while cloning,
+otherwise the unit test build will fail:
+
+```bash
+git clone --recursive https://gitcode.com/openeuler/ubturbo.git
+cd ubturbo
+# If the repository was cloned without submodules, run this in the repository root:
+git submodule update --init --recursive
+dos2unix build.sh
+```
+
 Use the following guides to get started:
 
 - [Build and installation](docs/ubturbo_installation.md): dependencies, source builds, RPM installation, SMAP loading, and
