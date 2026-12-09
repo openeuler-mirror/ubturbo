@@ -161,6 +161,33 @@ jobs:
               - "!.gitcode/workflows/PR-pipeline_gate.yml"
               - "!.gitcode/workflows/PR-pipeline_other_branches.yml"
 
+  api-scan:
+    name: API_Scan
+    needs: [detect_changes]
+    if: ${{ jobs.detect_changes.outputs.no_doc_pr == 'true' }}
+    runs-on: [self-hosted, openeuler, x86, cpu=2]
+    timeout-minutes: 10
+    permissions:
+      repository: read
+      id-token: write
+    steps:
+      - name: Checkout PR merge code
+        uses: checkout
+        with:
+          ref: refs/merge-requests/${{ env.PR_ID }}/merge
+          allow-unsafe-pr-checkout: true
+      
+      - name: setup python
+        uses: setup-python
+        with:
+          python-version: 3.14.3
+      
+      - name: Run OpenLibing API Scan
+        uses: openlibing/api-scan-action/api-scan-pr-action@v1.0.2
+        with:
+          project-name: openEuler
+          platform-domain: https://gitcode.com
+
   check_sca:
     name: SCA_ubturbo
     needs: [detect_changes]
