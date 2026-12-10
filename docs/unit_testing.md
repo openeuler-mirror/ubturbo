@@ -26,13 +26,34 @@ sudo dnf install -y make gcc gcc-c++ cmake ninja-build dos2unix chrpath \
 | libboundscheck | 安全字符串与内存函数库 | `ubturbo.spec`、测试CMake配置 |
 | rapidjson | JSON解析库；系统未安装时由CMake下载 | 测试CMake配置 |
 | libvirt-devel | RMRS编译依赖 | `ubturbo.spec` |
-| findutils | 提供`find`、`xargs`，测试脚本需要 | 测试脚本 |
-| git | 初始化子模块并应用mockcpp补丁 | 测试脚本 |
+| findutils | 提供 `find`、`xargs`，测试脚本需要 | 测试脚本 |
+| git | 初始化子模块并应用 mockcpp补丁 | 测试脚本 |
 | GoogleTest、mockcpp | 单元测试框架 | Git子模块 |
+| lcov、genhtml | 生成覆盖率报告；SMAP的 `run_dt.sh` 强依赖 | 源码安装，见下文 |
+| perl、perl-Capture-Tiny、perl-DateTime | lcov运行依赖 | openEuler软件源 |
 
-**覆盖率工具**
+### 覆盖率工具（lcov）
 
-测试脚本会继续生成覆盖率报告。尤其是SMAP的`run_dt.sh`会在缺少`lcov`或`genhtml`时返回失败；如需让完整脚本成功结束，应在运行测试前按[代码覆盖率](#代码覆盖率)一节安装覆盖率工具。
+`test/run_ut.sh` 和 `plugins/smap/test/run_dt.sh` 都会在测试结束后调用 `lcov` 与 `genhtml` 生成覆盖率报告；其中 SMAP 的 `run_dt.sh` 在缺少 `lcov` 时会直接失败。lcov 不在 openEuler 24.03 官方软件源中，需要从源码安装：
+
+```bash
+sudo dnf install -y perl perl-Capture-Tiny perl-DateTime
+git clone https://github.com/linux-test-project/lcov.git
+cd lcov
+sudo make install PREFIX=/usr/local
+lcov --version
+```
+
+`lcov --version` 能输出版本号即安装成功；如果提示命令不存在，请确认 `/usr/local/bin` 已加入 `PATH`。
+版本兼容性问题见[代码覆盖率](#代码覆盖率)。
+
+单元测试使用 mockcpp 修改代码段进行打桩，只能在系统页大小为 4K 的环境实际运行。执行以下命令检查：
+
+```bash
+getconf PAGESIZE
+```
+
+输出必须为 `4096`。如果不是 4K，测试脚本会输出 `[SKIP]` 并以状态码 0 退出；这表示测试被跳过，不能视为单元测试通过。建议在干净的工作区执行测试脚本，因为脚本会准备测试源码、构建目录并应用mockcpp 补丁。
 
 **页大小要求**
 
@@ -144,17 +165,7 @@ cd ../../..
 
 ## 代码覆盖率
 
-`test/run_ut.sh`和`plugins/smap/test/run_dt.sh`会在测试后调用`lcov`和`genhtml`生成覆盖率报告。lcov不在openEuler 24.03官方仓库中，需要单独安装；可从[Linux Test Project lcov 仓库](https://github.com/linux-test-project/lcov)获取源码，进入源码目录后安装：
-
-```bash
-make install PREFIX=/usr/local
-```
-
-lcov的运行还需要Perl及相关模块：
-
-```bash
-sudo dnf install -y perl perl-Capture-Tiny perl-DateTime
-```
+`test/run_ut.sh` 和 `plugins/smap/test/run_dt.sh` 会在测试后调用 `lcov` 和 `genhtml` 生成覆盖率报告，两者的安装方式见[覆盖率工具（lcov）](#覆盖率工具lcov)。
 
 已知`lcov 2.3`与`gcc 12.3.1`可能出现`mismatched exception tag`兼容问题。遇到覆盖率错误时，必须先查看三个GoogleTest可执行文件的结果：GoogleTest全部通过而lcov失败，表示单元测试通过、覆盖率报告生成失败；应改用与当前GCC/gcov兼容的lcov版本。
 

@@ -231,10 +231,11 @@ SmapEnableProcessMigrateFunc SmapModule::GetSmapEnableProcessMigrateFunc()
         return nullptr;
     }
 
-    smapEnableProcessMigrateFunc = (SmapEnableProcessMigrateFunc)dlsym(smapHandle, "SmapEnableProcessMigrate");
+    smapEnableProcessMigrateFunc =
+        (SmapEnableProcessMigrateFunc)dlsym(smapHandle, "ubturbo_smap_process_migrate_enable");
     if (smapEnableProcessMigrateFunc == nullptr) {
         UBTURBO_LOG_ERROR(RMRS_MODULE_NAME, RMRS_MODULE_CODE)
-            << "[RmrsSmapModule] Get SmapEnableProcessMigrate ptr failed.";
+            << "[RmrsSmapModule] Get ubturbo_smap_process_migrate_enable ptr failed.";
         return nullptr;
     }
     return smapEnableProcessMigrateFunc;

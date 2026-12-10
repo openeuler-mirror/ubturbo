@@ -81,6 +81,16 @@ UBTurbo架构图中的模块组成如下：
 
 ## 🚀 快速入门
 
+仓库通过 Git 子模块引入 mockcpp 等测试依赖，克隆时需一并初始化子模块，否则单元测试构建会失败：
+
+```bash
+git clone --recursive https://gitcode.com/openeuler/ubturbo.git
+cd ubturbo
+# 已按普通方式克隆时，在仓库根目录补执行：
+git submodule update --init --recursive
+dos2unix build.sh
+```
+
 请访问以下文档获取简易教程。
 
 - [编译安装](docs/ubturbo_installation.md)：介绍依赖准备、源码构建、RPM安装、SMAP加载和服务验证。
