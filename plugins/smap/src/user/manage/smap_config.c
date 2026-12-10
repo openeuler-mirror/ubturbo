@@ -128,9 +128,21 @@ static inline int RemoveConfig(void)
 
 static inline int OpenConfig(void)
 {
-    int fd = open(SMAP_CONFIG_PATH, O_CREAT | O_RDWR, SMAP_CONFIG_MODE);
+    struct stat st;
+    int fd = open(SMAP_CONFIG_PATH, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, SMAP_CONFIG_MODE);
     if (fd == NORMAL_ERR) {
         return -errno;
+    }
+    /* /dev/shm 为 world-writable tmpfs：文件可能已被其他用户抢占或替换为符号链接，
+     * 必须基于 fd 校验类型与属主，并纠正历史遗留权限 */
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return -EPERM;
+    }
+    if (fchmod(fd, SMAP_CONFIG_MODE) != 0) {
+        int err = -errno;
+        close(fd);
+        return err;
     }
     return fd;
 }
@@ -381,13 +393,13 @@ static int RecoverNumaConfig(char *numaBase)
                 NM_AT(numaInfo->privateSize, i, j) = payload->size;
                 NM_AT(numaInfo->privateUsedInfo, i, j).size = MBToPage(payload->size);
             }
-            SMAP_LOGGER_INFO("Numa privateSize[%d][%d] %u.", i, j, payload->size);
+            SMAP_LOGGER_DEBUG("Numa privateSize[%d][%d] %u.", i, j, payload->size);
             payload++;
         }
     }
     for (int i = 0; i < SMAP_MAX_NUMNODES; i++) {
         numaInfo->sharedSize[i] = payload->size;
-        SMAP_LOGGER_INFO("Numa sharedSize[%d] %u.", i, payload->size);
+        SMAP_LOGGER_DEBUG("Numa sharedSize[%d] %u.", i, payload->size);
         payload++;
     }
     /* payload 流（上两个循环）为固定 SMAP_MAX_NUMNODES 宽，此处仅汇总内存账本，按 cap 收敛 */

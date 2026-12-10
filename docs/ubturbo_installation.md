@@ -96,6 +96,15 @@ SMAP 是 UBTurbo 的必装组件，包含 `libsmap.so`、udev 规则与统一的
 `-dkms` 包内不含任何 `.ko`，编译失败会导致整体安装失败（由 dnf 回滚）；两种方式路径隔离
 （depmod 优先 `updates/`），可共存，同一家族建议二选一。
 
+> **安全风险提示（DKMS）**：DKMS 方式会在内核升级时由 root 自动重新编译并安装内核模块，编译输入包括
+> `/usr/src/ubturbo-smap-<版本>/` 下的 `dkms.conf` 与全部内核模块源码，以及 `/var/lib/dkms/` 下的构建
+> 目录。若这些文件或目录可被非 root 账户写入，攻击者即可篡改源码或 `dkms.conf`（如改写 `MAKE[0]`、
+> `PRE_BUILD`、`POST_BUILD` 等指令），在内核升级或 `dkms autoinstall` 时以 root 身份编译并加载恶意
+> 模块，直接取得内核态权限，实现本地提权与内核级 rootkit 持久化。
+>
+> 安装后建议定期用 `rpm -V ubturbo-smap-dkms` 校验完整性；若无需随内核自动重编译，建议改用预编译的
+> `ubturbo-smap-kmod`。
+
 ```bash
 # 查询是否已安装（应包含 ubturbo-smap 及 ubturbo-smap-dkms 或 ubturbo-smap-kmod）
 rpm -qa | grep '^ubturbo-smap'
