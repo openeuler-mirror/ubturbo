@@ -1944,6 +1944,7 @@ static void UpdateProcessPeriods(ProcessAttr *attr)
         SMAP_LOGGER_WARNING("Update pid %d periods failed: %d.", attr->pid, ret);
     } else {
         RecordPidAppliedPeriods(attr, scan, migrate, adaptive);
+        SMAP_LOGGER_INFO("[pid_period] pid=%d scan_ms=%u migrate_ms=%u", attr->pid, scan, migrate);
     }
 }
 

@@ -5,6 +5,8 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include "gtest/gtest.h"
@@ -249,9 +251,53 @@ TEST_F(SmapConfigTest, TestOpenConfig)
     EXPECT_EQ(-EINVAL, ret);
 
     GlobalMockObject::verify();
-    MOCKER(reinterpret_cast<int (*)(const char *, int)>(open)).stubs().will(returnValue(0));
+    /* 正常路径：open 返回真实临时文件 fd，fstat/fchmod 走真实系统调用 */
+    char okPath[] = "/tmp/smap_config_ut_XXXXXX";
+    int okFd = mkstemp(okPath);
+    ASSERT_GE(okFd, 0);
+    ASSERT_EQ(0, fchmod(okFd, 0644));
+    MOCKER(reinterpret_cast<int (*)(const char *, int)>(open)).stubs().will(returnValue(okFd));
     ret = OpenConfig();
-    EXPECT_EQ(0, ret);
+    EXPECT_EQ(okFd, ret);
+    struct stat st;
+    ASSERT_EQ(0, fstat(okFd, &st));
+    EXPECT_EQ(static_cast<unsigned int>(SMAP_CONFIG_MODE), static_cast<unsigned int>(st.st_mode & 0777));
+    close(okFd);
+    unlink(okPath);
+
+    GlobalMockObject::verify();
+    /* 非普通文件必须拒绝（fd 由 OpenConfig 内部关闭） */
+    int pipeFd[2];
+    ASSERT_EQ(0, pipe(pipeFd));
+    MOCKER(reinterpret_cast<int (*)(const char *, int)>(open)).stubs().will(returnValue(pipeFd[0]));
+    ret = OpenConfig();
+    EXPECT_EQ(-EPERM, ret);
+    close(pipeFd[1]);
+
+    GlobalMockObject::verify();
+    /* 属主非当前 euid（文件被其他用户抢占）必须拒绝 */
+    char ownerPath[] = "/tmp/smap_config_ut_XXXXXX";
+    int ownerFd = mkstemp(ownerPath);
+    ASSERT_GE(ownerFd, 0);
+    struct stat ownerSt;
+    ASSERT_EQ(0, fstat(ownerFd, &ownerSt));
+    MOCKER(reinterpret_cast<int (*)(const char *, int)>(open)).stubs().will(returnValue(ownerFd));
+    MOCKER(geteuid).stubs().will(returnValue(static_cast<uid_t>(ownerSt.st_uid + 1)));
+    ret = OpenConfig();
+    EXPECT_EQ(-EPERM, ret);
+    unlink(ownerPath);
+
+    GlobalMockObject::verify();
+    /* 权限纠正失败 */
+    char chmodPath[] = "/tmp/smap_config_ut_XXXXXX";
+    int chmodFd = mkstemp(chmodPath);
+    ASSERT_GE(chmodFd, 0);
+    MOCKER(reinterpret_cast<int (*)(const char *, int)>(open)).stubs().will(returnValue(chmodFd));
+    MOCKER(fchmod).stubs().will(returnValue(-1));
+    errno = EPERM;
+    ret = OpenConfig();
+    EXPECT_EQ(-EPERM, ret);
+    unlink(chmodPath);
 }
 
 extern "C" int RemoveAndOpenConfig(bool remove);
