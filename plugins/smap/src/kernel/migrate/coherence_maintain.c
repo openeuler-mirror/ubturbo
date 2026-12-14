@@ -11,6 +11,12 @@
 
 #include "basic.h"
 
+#if HAM_CACHE_MAINT_BY_MEMREGION
+#include <linux/module.h>
+
+MODULE_IMPORT_NS(DEVMEM);
+#endif
+
 #undef pr_fmt
 #define pr_fmt(fmt) "HAM: " fmt
 #define MAX_FLUSH_SIZE (1UL << 29)
@@ -283,6 +289,11 @@ int flush_cache_by_pa(phys_addr_t addr, size_t size,
 	int ret = 0, round_to_resched = MAX_RESCHED_ROUND;
 	int retry_times = MAX_CM_RETRY;
 
+	if (!ham_cache_maint_supported()) {
+		pr_err_once("cache maintenance is not supported by kernel\n");
+		return -EOPNOTSUPP;
+	}
+
 	down(&ham_sem);
 	while (remain_size != 0) {
 		size_t flush_size;
@@ -291,12 +302,12 @@ int flush_cache_by_pa(phys_addr_t addr, size_t size,
 		/* Retry if there is contention over hardware */
 		while (retry_times) {
 			pr_debug(
-				"call external: hisi_soc_cache_maintain(%#zx, %u)\n",
+				"call external: ham_cache_maint_by_pa(%#zx, %u)\n",
 				flush_size, maint_type);
-			ret = hisi_soc_cache_maintain(curr_addr, flush_size,
-						      maint_type);
+			ret = ham_cache_maint_by_pa(curr_addr, flush_size,
+						    maint_type);
 			pr_debug(
-				"external called: hisi_soc_cache_maintain(), retval=%d\n",
+				"external called: ham_cache_maint_by_pa(), retval=%d\n",
 				ret);
 
 			if (ret != -EBUSY) {

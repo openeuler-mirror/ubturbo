@@ -7,6 +7,18 @@
 #include <linux/mm.h>
 #include <linux/mm_types.h>
 
+/*
+ * Kernels with the generic cache maintenance framework no longer export
+ * hisi_soc_cache_maintain(); use cpu_cache_invalidate_memregion() instead.
+ */
+#if defined(CONFIG_GENERIC_CPU_CACHE_MAINTENANCE) && \
+	defined(CONFIG_ARCH_HAS_CPU_CACHE_INVALIDATE_MEMREGION)
+#include <linux/memregion.h>
+#define HAM_CACHE_MAINT_BY_MEMREGION 1
+#else
+#define HAM_CACHE_MAINT_BY_MEMREGION 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -51,16 +63,61 @@ static inline int kernel_pgtable_within_pa_set_cacheable(unsigned long start,
 				     (start + size) >> PAGE_SHIFT, !cacheable);
 }
 
+int flush_cache_by_pa(phys_addr_t addr, size_t size,
+		      enum hisi_soc_cache_maint_type maint_type);
+
+#if HAM_CACHE_MAINT_BY_MEMREGION
+
+static inline bool ham_cache_maint_supported(void)
+{
+	return cpu_cache_has_invalidate_memregion();
+}
+
+/*
+ * The generic framework only provides write-back + invalidate of a physical
+ * address range. That is a safe superset of the cleaning/invalidation
+ * variants, so it is used for every maintenance type.
+ */
+static inline int
+ham_cache_maint_by_pa(phys_addr_t addr, size_t size,
+		      enum hisi_soc_cache_maint_type maint_type)
+{
+	(void)maint_type;
+
+	return cpu_cache_invalidate_memregion(addr, size);
+}
+
+/* cpu_cache_invalidate_all() documents "range unknown" as (0, -1). */
+static inline int flush_cache_global(enum hisi_soc_cache_maint_type maint_type)
+{
+	(void)maint_type;
+
+	return cpu_cache_invalidate_all();
+}
+
+#else /* !HAM_CACHE_MAINT_BY_MEMREGION */
+
 extern int hisi_soc_cache_maintain(phys_addr_t addr, size_t size,
 				   enum hisi_soc_cache_maint_type mnt_type);
 
-int flush_cache_by_pa(phys_addr_t addr, size_t size,
-		      enum hisi_soc_cache_maint_type maint_type);
+static inline bool ham_cache_maint_supported(void)
+{
+	return true;
+}
+
+static inline int
+ham_cache_maint_by_pa(phys_addr_t addr, size_t size,
+		      enum hisi_soc_cache_maint_type maint_type)
+{
+	return hisi_soc_cache_maintain(addr, size, maint_type);
+}
 
 static inline int flush_cache_global(enum hisi_soc_cache_maint_type maint_type)
 {
 	return hisi_soc_cache_maintain(0, ~((size_t)0), maint_type);
 }
+
+#endif /* HAM_CACHE_MAINT_BY_MEMREGION */
 
 #ifdef __cplusplus
 }
