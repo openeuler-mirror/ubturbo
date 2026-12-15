@@ -93,7 +93,7 @@ dos2unix build.sh
 
 请访问以下文档获取简易教程。
 
-- [编译安装](docs/ubturbo_installation.md)：介绍依赖准备、源码构建、RPM安装、SMAP加载和服务验证。
+- [编译安装](docs/zh/ubturbo_installation.md)：介绍依赖准备、源码构建、RPM安装、SMAP加载和服务验证。
 - [构建与单元测试](docs/unit_testing.md)：按步骤编译仓库并运行UBTurbo、RMRS和SMAP单元测试。
 - [服务使用](docs/user_guide.md)：介绍配置插件、启动服务、检查状态和常见故障处理。
 - [样例执行](docs/tutorial.md)：介绍如何调用Client SDK、RMRS与SMAP能力。
@@ -101,8 +101,8 @@ dos2unix build.sh
 ## 📑 学习教程
 
 - [功能与架构](docs/architecture.md)：介绍系统边界、组件职责、生命周期和IPC数据流。
-- [C/C++ API](docs/ubturbo_api_reference.md)：介绍公共数据类型、客户端、服务端、配置和日志接口。
-- [配置参考](docs/ubturbo_configuration.md)：介绍UBTurbo、RMRS、UCache和SMAP配置项。
+- [C/C++ API](docs/zh/ubturbo_api_reference.md)：介绍公共数据类型、客户端、服务端、配置和日志接口。
+- [配置参考](docs/zh/ubturbo_configuration.md)：介绍UBTurbo、RMRS、UCache和SMAP配置项。
 - [插件开发](docs/developer_guide.md)：介绍开发环境、插件入口、IPC服务注册、测试和提交检查。
 - [IPC Python客户端](tools/ubturbo_ipc/README.md)：介绍命令、页面模式和调用安全约束。
 
@@ -123,7 +123,7 @@ dos2unix build.sh
 * 内核模块包（二选一）：
   * `ubturbo-smap-dkms`：源码包，dkms自动编译部署至 `/lib/modules/<内核版本>/updates/`。
   * `ubturbo-smap-kmod`：预编译包，安装至 `extra/`。
-* 内核模块已统一为单个 `smap.ko`，经`modprobe smap` 加载；详见 [安装指南](docs/ubturbo_installation.md) 与 [SMAP文档](docs/smap/README.md)。
+* 内核模块已统一为单个 `smap.ko`，经 `modprobe smap` 加载；详见 [安装指南](docs/zh/ubturbo_installation.md) 与 [SMAP文档](docs/smap/README.md)。
 
 ## 📌 FAQ
 
@@ -131,11 +131,11 @@ dos2unix build.sh
 
 ## 📝 相关信息
 
-- [安全声明](docs/ubturbo_security_description.md)
-- [权限机制迁移说明](docs/ubturbo_capability_migration.md)
+- [安全声明](docs/zh/ubturbo_security_description.md)
+- [权限机制迁移说明](docs/zh/ubturbo_capability_migration.md)
 - [许可证](LICENSE)
 - [第三方开源组件](docs/third_party_components.md)
-- [版本说明](docs/release_notes.md)
+- [版本说明](docs/zh/release_notes.md)
 
 ## 说明
 

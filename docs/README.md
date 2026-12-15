@@ -6,18 +6,18 @@
 
 | 文档 | 内容 |
 | ---- | ---- |
-| [安装指南](./ubturbo_installation.md) | 构建、RPM、SMAP安装和验证 |
+| [安装指南](./zh/ubturbo_installation.md) | 构建、RPM、SMAP安装和验证 |
 | [构建与单元测试指南](unit_testing.md) | 源码构建以及UBTurbo、RMRS、SMAP单元测试 |
 | [用户指南](user_guide.md) | 配置、服务管理、运行检查和排障 |
-| [配置参考](ubturbo_configuration.md) | 框架及插件配置项 |
+| [配置参考](./zh/ubturbo_configuration.md) | 框架及插件配置项 |
 | [架构设计](architecture.md) | 系统边界、生命周期和数据流 |
 | [开发者指南](developer_guide.md) | SDK调用、插件开发和测试 |
-| [API 参考](ubturbo_api_reference.md) | UBTurbo公共接口 |
+| [API 参考](./zh/ubturbo_api_reference.md) | UBTurbo公共接口 |
 | [实践教程](tutorial.md) | IPC、RMRS和SMAP集成示例 |
 | [IPC Python 客户端](../tools/ubturbo_ipc/README.md) | 服务启动后通过UDS调用SMAP能力 |
-| [安全说明](ubturbo_security_description.md) | 信任边界、权限模型和部署检查 |
-| [权限机制迁移说明](ubturbo_capability_migration.md) | 从sudo辅助脚本迁移到Linux capabilities的设计与改造清单 |
-| [版本说明](release_notes.md) | 当前能力、限制和维护要求 |
+| [安全说明](./zh/ubturbo_security_description.md) | 信任边界、权限模型和部署检查 |
+| [权限机制迁移说明](./zh/ubturbo_capability_migration.md) | 从sudo辅助脚本迁移到Linux capabilities的设计与改造清单 |
+| [版本说明](./zh/release_notes.md) | 当前能力、限制和维护要求 |
 | [FAQ](faq.md) | 构建、插件、SMAP、IPC和测试常见问题 |
 
 ## 插件文档

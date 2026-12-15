@@ -6,7 +6,7 @@
 
 - 顶层CMake`project(UBTurbo VERSION 1.0)`是构建工程版本。
 - 根目录`ubturbo.spec`通过`rpmbuild`分别生成`ubturbo`主框架包和`ubturbo-rmrs`插件包。
-- SMAP使用独立版本和发布节奏，见 [SMAP发布说明](smap/release_notes.md)。
+- SMAP使用独立版本和发布节奏，见 [SMAP发布说明](../smap/release_notes.md)。
 
 使用者应以实际RPM元数据和目标分支的发布标签为准，不应仅从README推断安装包版本。
 
@@ -30,9 +30,9 @@
 | 文档 | 说明 |
 | --- | --- |
 | [安装指南](ubturbo_installation.md) | 构建、RPM、SMAP和部署验证 |
-| [用户指南](user_guide.md) | 配置、服务管理和排障 |
-| [架构设计](architecture.md) | 组件边界、数据流和生命周期 |
-| [开发者指南](developer_guide.md) | SDK与插件开发 |
+| [用户指南](../user_guide.md) | 配置、服务管理和排障 |
+| [架构设计](../architecture.md) | 组件边界、数据流和生命周期 |
+| [开发者指南](../developer_guide.md) | SDK与插件开发 |
 | [API 参考](ubturbo_api_reference.md) | UBTurbo公共接口 |
 
 ## 维护要求

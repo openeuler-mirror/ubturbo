@@ -400,6 +400,37 @@ int LoadMangerNrVmNum(void)
     return g_processManager.nr[VM_TYPE];
 }
 
+/* 僵尸进程仍保留 /proc/<pid>，但 mm 已释放、无法迁移，需按无效 PID 处理 */
+static const size_t STATE_KEY_LEN = sizeof("State:") - 1;
+
+static bool PidIsZombie(pid_t pid)
+{
+    char path[BUFFER_SIZE] = { 0 };
+    int ret = snprintf_s(path, sizeof(path), sizeof(path) - 1, "/proc/%d/status", pid);
+    if (ret < 0) {
+        return false;
+    }
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        /* 读不到状态时不误判为僵尸，交给调用方按原有语义处理 */
+        return false;
+    }
+    bool zombie = false;
+    char line[MAX_LINE_LENGTH];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, "State:", STATE_KEY_LEN) == 0) {
+            const char *state = line + STATE_KEY_LEN;
+            while (*state == ' ' || *state == '\t') {
+                state++;
+            }
+            zombie = (*state == 'Z');
+            break;
+        }
+    }
+    (void)fclose(fp);
+    return zombie;
+}
+
 bool PidIsValid(pid_t pid)
 {
     char path[32];
@@ -407,7 +438,10 @@ bool PidIsValid(pid_t pid)
     if (ret == -1) {
         return false;
     }
-    return access(path, F_OK) == 0;
+    if (access(path, F_OK) != 0) {
+        return false;
+    }
+    return !PidIsZombie(pid);
 }
 
 int GetPidTypeFromComm(pid_t pid)
@@ -1458,7 +1492,7 @@ int PrepareProcessManageCandidate(ProcessParam *param, PidType type, ProcessMana
     candidate->active = active;
     candidate->prepared = prepared;
     candidate->isNew = active == NULL;
-    candidate->isPending = active && active->state == PROC_MIGRATE;
+    candidate->isPending = active && prepared->state == PROC_MIGRATE;
     ret = ConfigureMigrationTargetsWithCapacityPolicy(prepared, &config, param->ignoreRemoteCapacity, false);
     if (ret) {
         PutProcessAttr(candidate->active);
@@ -1664,19 +1698,8 @@ int IsPidUsingHugePages(pid_t pid)
         SMAP_LOGGER_WARNING("Close numa maps failed when probing page type, pid=%d.", pid);
     }
     /* 被 kill 的进程在回收前可能仍保留 /proc 和 numa_maps，此时应视为无效 PID。 */
-    char statusPath[BUFFER_SIZE];
-    if (snprintf_s(statusPath, sizeof(statusPath), sizeof(statusPath) - 1, "/proc/%d/status", pid) >= 0) {
-        FILE *status = fopen(statusPath, "r");
-        if (status) {
-            char statusLine[MAX_LINE_LENGTH];
-            while (fgets(statusLine, sizeof(statusLine), status) != NULL) {
-                if (strncmp(statusLine, "State:", 6) == 0 && strchr(statusLine, 'Z') != NULL) {
-                    (void)fclose(status);
-                    return -ESRCH;
-                }
-            }
-            (void)fclose(status);
-        }
+    if (PidIsZombie(pid)) {
+        return -ESRCH;
     }
     /* 读取阶段未发现大页：进程可能在读取过程中退出导致后续行丢失，
      * 重新打开一次 numa_maps 复查：access 只校验节点存在性，对僵尸进程无效；

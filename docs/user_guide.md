@@ -7,7 +7,7 @@
 3. 确认所需插件共享库和配置已安装，再启用插件。
 4. 确认PID、源NUMA、目的NUMA和容量信息来自可信资源管理中心。
 
-首次安装步骤见[安装指南](ubturbo_installation.md)。
+首次安装步骤见[安装指南](./zh/ubturbo_installation.md)。
 
 ## 配置
 
@@ -20,7 +20,7 @@
 - `smap/smap_strategy.conf`：SMAP策略参数，由ubturbo-smap包安装；SMAP只读取该文件，运行期不回写。
 
 默认准入文件中的插件项被注释，因此UBTurbo默认不加载RMRS或UCache。修改前备份原配置，并
-使用[配置参考](ubturbo_configuration.md)确认插件名、模块码和共享库均匹配。
+使用[配置参考](./zh/ubturbo_configuration.md)确认插件名、模块码和共享库均匹配。
 
 ## 服务管理
 
@@ -93,4 +93,4 @@ journalctl -u ubturbo --since today
 
 ## 安全注意事项
 
-UBTurbo只提供节点内执行能力，不校验PID是否属于发起方。部署系统必须完成认证、授权、审计和参数完整性保护。详细要求见[安全说明](ubturbo_security_description.md)。
+UBTurbo只提供节点内执行能力，不校验PID是否属于发起方。部署系统必须完成认证、授权、审计和参数完整性保护。详细要求见[安全说明](./zh/ubturbo_security_description.md)。

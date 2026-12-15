@@ -3,7 +3,7 @@
 UCache是运行在UBTurbo守护进程中的页面缓存迁移插件。插件初始化时加载配置并启动任务执行器，
 根据上层请求收集资源信息、计算迁移策略，并通过配套驱动执行页面缓存迁移。
 
-> [!NOTE] 说明
+> [!IMPORTANT] 须知
 > UCache涉及内核设备和页面迁移操作，只能由可信资源管理系统调用。调用方必须校验目标资源归属。
 
 ## 🧩 核心能力
@@ -40,9 +40,9 @@ turbo_ucache=778
 
 ## 🔗 相关文档
 
-- [UBTurbo配置参考](../ubturbo_configuration.md)
+- [UBTurbo配置参考](../zh/ubturbo_configuration.md)
 - [UBTurbo用户指南](../user_guide.md)
-- [UBTurbo安全说明](../ubturbo_security_description.md)
+- [UBTurbo安全说明](../zh/ubturbo_security_description.md)
 
 ## 📜 许可证
 

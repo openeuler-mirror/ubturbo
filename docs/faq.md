@@ -2,7 +2,7 @@
 
 ## 不能在x86或非openEuler环境直接构建
 
-项目当前仅支持aarch64。CMake配置阶段还会读取`/etc/openEuler-release`，因此请在受支持的openEuler环境中构建。环境与依赖要求见[安装指南](ubturbo_installation.md)。
+项目当前仅支持aarch64。CMake配置阶段还会读取`/etc/openEuler-release`，因此请在受支持的openEuler环境中构建。环境与依赖要求见[安装指南](./zh/ubturbo_installation.md)。
 
 ## 插件守护进程启动失败
 
@@ -10,7 +10,7 @@
 
 ## SMAP内核模块无法加载
 
-内核模块必须与运行内核及`kernel-devel`匹配，并按依赖顺序加载。还应检查内核配置、NUMA环境和设备依赖。完整顺序见[安装指南](ubturbo_installation.md#安装smap)。
+内核模块必须与运行内核及`kernel-devel`匹配，并按依赖顺序加载。还应检查内核配置、NUMA环境和设备依赖。完整顺序见[安装指南](./zh/ubturbo_installation.md#安装smap)。
 
 ## IPC客户端无法连接
 

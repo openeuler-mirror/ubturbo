@@ -77,7 +77,7 @@ sudo dnf install -y ubturbo ubturbo-rmrs
 
 SMAP 是 UBTurbo 的必装组件，包含 `libsmap.so`、udev 规则与统一的内核模块 `smap.ko`（由`src/kernel` 构建，内含扫描与迁移两部分）。启动时缺少 `libsmap.so` 不会导致服务启动失败：
 服务降级启动（日志提示 `libsmap.so not available at startup`），SMAP 相关 IPC 接口在首次请求时自动补充加载该库；若届时仍缺失，请求返回失败，内存迁移能力不可用，补装后无需重启服务。
-推荐通过配套 RPM 安装；需要从源码构建时，参见 [SMAP 文档](smap/README.md)。
+推荐通过配套 RPM 安装；需要从源码构建时，参见 [SMAP 文档](../smap/README.md)。
 
 **子包说明**
 
@@ -90,11 +90,16 @@ SMAP 是 UBTurbo 的必装组件，包含 `libsmap.so`、udev 规则与统一的
 | `ubturbo-smap-kmod` | 构建机`kernel-devel`预编译的`smap.ko` | 安装至`/lib/modules/<内核版本>/extra/`，需与运行内核版本一致 |
 
 > [!NOTE] 说明
-> 
 > `-dkms`包内不含任何`.ko`，编译失败会导致整体安装失败（由dnf回滚）。
 > 两种方式路径隔离（depmod优先`updates/`），可共存，同一家族建议二选一。
 
-**安装与加载**
+**安全风险提示（DKMS）**
+
+> DKMS 方式会在内核升级时由 root 自动重新编译并安装内核模块，编译输入包括`/usr/src/ubturbo-smap-<版本>/`下的 `dkms.conf` 与全部内核模块源码，以及`/var/lib/dkms/`下的构建目录。若这些文件或目录可被非 root 账户写入，攻击者即可篡改源码或`dkms.conf`（如改写 `MAKE[0]`、`PRE_BUILD`、`POST_BUILD`等指令），在内核升级或 `dkms autoinstall` 时以 root 身份编译并加载恶意模块，直接取得内核态权限，实现本地提权与内核级 rootkit 持久化。
+>
+> 安装后建议定期用`rpm -V ubturbo-smap-dkms`校验完整性；若无需随内核自动重编译，建议改用预编译的`ubturbo-smap-kmod`。
+
+**安装步骤**
 
 1. 查询是否已安装（应包含ubturbo-smap及ubturbo-smap-dkms或ubturbo-smap-kmod）。
 
@@ -102,25 +107,26 @@ SMAP 是 UBTurbo 的必装组件，包含 `libsmap.so`、udev 规则与统一的
     rpm -qa | grep '^ubturbo-smap'
     ```
 
-2. 在线安装（方式一：DKMS）。
+2. 在线安装。
+   * 方式一：DKMS。
 
-    ```bash
-    sudo dnf install -y ubturbo-smap ubturbo-smap-dkms
-    ```
+     ```bash
+     sudo dnf install -y ubturbo-smap ubturbo-smap-dkms
+     ```
 
-3. 在线安装（方式二：预编译）。
+   * 方式二：预编译。
 
-    ```bash
-    sudo dnf install -y ubturbo-smap ubturbo-smap-kmod
-    ```
+     ```bash
+     sudo dnf install -y ubturbo-smap ubturbo-smap-kmod
+     ```
 
-4. 或安装本地RPM。
+3. 或安装本地RPM。
 
     ```bash
     sudo rpm -Uvh output/ubturbo-smap-*.aarch64.rpm
     ```
 
-5. 加载SMAP内核模块（包安装后经depmod注册，按名称解析，无需进入ko所在目录）。
+4. 加载SMAP内核模块（包安装后经depmod注册，按名称解析，无需进入ko所在目录）。
 
     ```bash
     sudo modprobe smap

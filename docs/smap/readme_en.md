@@ -7,15 +7,15 @@ processes, 4 KiB virtual machines, and virtual machines backed by static 2 MiB h
 
 ## Capabilities
 
-- Software access tracking based on Linux page-table Access Flag.
+- Software access tracking based on Linux page-table Access Flags.
 - Optional HIST-based remote-page access statistics on supported hardware.
 - Selection and exchange of local cold pages and remote hot pages.
 - Migrate-out targets, migrate-back, urgent migration, and remote-to-remote migration.
 - Multiple local and remote NUMA nodes and grouped migration policy.
 
-The`smap.remote.scan.mode`setting in`smap_strategy.conf`selects software-only (`0`), combined software/hardware
+The `smap.remote.scan.mode` setting in `smap_strategy.conf` selects software-only (`0`), combined software/hardware
 (`1`, default), or hardware-only (`2`) remote scanning. HIST is supported only on Kunpeng 950; unavailable hardware
-falls back to software scanning. Module initialization creates`/dev/smap_scan_dev`and initializes software scanning.
+falls back to software scanning. Module initialization creates `/dev/smap_scan_dev` and initializes software scanning.
 The hardware subsystem is initialized on demand by user-space configuration. The management layer sends PID,
 page-table scanning, and frequency-query commands through the scan device and receives the results.
 

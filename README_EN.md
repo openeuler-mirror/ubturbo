@@ -112,7 +112,7 @@ dos2unix build.sh
 
 Use the following guides to get started:
 
-- [Build and installation](docs/ubturbo_installation.md): dependencies, source builds, RPM installation, SMAP loading, and
+- [Build and installation](docs/zh/ubturbo_installation.md): dependencies, source builds, RPM installation, SMAP loading, and
   service verification.
 - [Build and unit testing](docs/unit_testing.md): step-by-step repository build and UBTurbo, RMRS, and SMAP unit
   test instructions.
@@ -123,8 +123,8 @@ Use the following guides to get started:
 
 - [Features and architecture](docs/architecture.md): system boundaries, component responsibilities, lifecycle, and
   IPC data flow.
-- [C/C++ API](docs/ubturbo_api_reference.md): common data types and client, server, configuration, and logging interfaces.
-- [Configuration reference](docs/ubturbo_configuration.md): UBTurbo, RMRS, UCache, and SMAP configuration items.
+- [C/C++ API](docs/zh/ubturbo_api_reference.md): common data types and client, server, configuration, and logging interfaces.
+- [Configuration reference](docs/zh/ubturbo_configuration.md): UBTurbo, RMRS, UCache, and SMAP configuration items.
 - [Plugin development](docs/developer_guide.md): development environment, plugin entry points, IPC service
   registration, testing, and submission checks.
 - [IPC Python client](tools/ubturbo_ipc/README.md): commands, page modes, and invocation security constraints.
@@ -142,7 +142,7 @@ Use the following guides to get started:
 > module package — **ubturbo-smap-dkms** (source tree automatically built by dkms into
 > `/lib/modules/<kver>/updates/`) or **ubturbo-smap-kmod** (prebuilt modules installed to `extra/`). The kernel
 > module has been unified into a single `smap.ko`, loaded via `modprobe smap`; see
-> [installation guide](docs/ubturbo_installation.md) and [SMAP docs](docs/smap/README.md).
+> [installation guide](docs/zh/ubturbo_installation.md) and [SMAP docs](docs/smap/README.md).
 
 - RMRS: `libvirt-devel`
 - SMAP: matching `kernel-devel`, `libsmap.so`, and SMAP kernel modules
@@ -153,11 +153,11 @@ See the [FAQ](docs/faq.md) for frequently asked questions.
 
 ## 📝 Related Information
 
-- [Security](docs/ubturbo_security_description.md)
-- [Capability migration](docs/ubturbo_capability_migration.md)
+- [Security](docs/zh/ubturbo_security_description.md)
+- [Capability migration](docs/zh/ubturbo_capability_migration.md)
 - [License](LICENSE)
 - [Third-party open-source components](docs/third_party_components.md)
-- [Release notes](docs/release_notes.md)
+- [Release notes](docs/zh/release_notes.md)
 
 ## Disclaimer
 

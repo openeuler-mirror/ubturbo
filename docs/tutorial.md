@@ -65,13 +65,13 @@ int main()
 
 ## 示例二：准备RMRS迁移调用
 
-1. 安装并加载SMAP（用户态包`ubturbo-smap`，内核模块包`ubturbo-smap-dkms`/`ubturbo-smap-kmod`二选一，包安装后`modprobe smap`；详见 [安装指南](ubturbo_installation.md#安装smap)），确认页面类型与目标进程一致：普通4kB进程使用`pageType=0`，2MB静态大页虚机使用`pageType=1`。
+1. 安装并加载SMAP（用户态包`ubturbo-smap`，内核模块包`ubturbo-smap-dkms`/`ubturbo-smap-kmod`二选一，包安装后`modprobe smap`；详见 [安装指南](./zh/ubturbo_installation.md#安装smap)），确认页面类型与目标进程一致：普通4kB进程使用`pageType=0`，2MB静态大页虚机使用`pageType=1`。
 2. 安装RMRS插件，并在`ubturbo_plugin_admission.conf`中启用`rmrs=777`。
 3. 启动UBTurbo，确认RMRS注册的服务没有报错。
 4. 从可信资源管理器取得PID、远端NUMA和容量信息。
 5. 按 [RMRS API 参考](rmrs/api_reference.md) 构造请求；先执行策略计算，再根据业务事务状态执行迁移、迁回或回滚。
 
-> [!NOTE] 说明
+> [!CAUTION] 安全警告
 > 不要使用随意选择的系统PID验证迁移。UBTurbo不校验PID的业务归属和有效性，调用链路必须在请求到达UBTurbo前完成认证、授权和资源归属校验。
 
 ## 示例三：直接集成SMAP

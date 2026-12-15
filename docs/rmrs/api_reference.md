@@ -324,7 +324,7 @@ uint32_t UBTurboRMRSAgentPidNumaInfoCollect(const PidNumaInfoCollectParam &pidNu
 
 ### 描述DESCRIPTION
 
-按PID列表采集个进程的NUMA内存信息。
+按PID列表采集进程的NUMA内存信息。
 
 ### 参数Parameters
 

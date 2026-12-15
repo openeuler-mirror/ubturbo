@@ -9,7 +9,7 @@
 - [日志接口](#ubturbo_log_crit)
 - [公共类型与错误码](#turbobytebuffer)
 
-UBTurbo对外接口分为这几类：IPC通信（客户端调用 / 服务端注册）、配置读取、日志输出，以及插件加载/卸载入口与公共数据类型。各接口所属头文件与库如下。
+UBTurbo对外接口分为这四类：IPC通信（客户端调用 / 服务端注册）、配置读取、日志输出，以及插件加载/卸载入口与公共数据类型。各接口所属头文件与库如下。
 
 | 头文件 | 安装路径 | 所属库 | 用途 |
 | :--- | :--- | :--- | :--- |
@@ -77,7 +77,7 @@ int main(void)
 {
     const std::string section = "section";
     const std::string configKey = "configKey";
-    uint32_t configVal = 0;                     
+    uint32_t configVal = 0;
     uint32_t ret = UBTurboGetUInt32(section, configKey, configVal);
     if (ret != 0) {
         return ret;

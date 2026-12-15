@@ -64,11 +64,11 @@ IPC是节点内通信机制，不提供跨节点认证、授权或加密。调�
 
 ## 配置与日志
 
-安装包默认将运行文件部署到`/opt/ubturbo`。主配置控制日志级别，插件准入配置决定加载哪些插件，插件配置提供共享库名称及业务参数。详细键值见[配置参考](ubturbo_configuration.md)。
+安装包默认将运行文件部署到`/opt/ubturbo`。主配置控制日志级别，插件准入配置决定加载哪些插件，插件配置提供共享库名称及业务参数。详细键值见[配置参考](./zh/ubturbo_configuration.md)。
 
-日志按模块分开管理，写入前应避免包含凭证、敏感地址或个人信息。文件权限与通信矩阵见[安全说明](ubturbo_security_description.md)。
+日志按模块分开管理，写入前应避免包含凭证、敏感地址或个人信息。文件权限与通信矩阵见[安全说明](./zh/ubturbo_security_description.md)。
 
-Security模块在systemd授予的能力上界中仅保留`CAP_DAC_READ_SEARCH`和`CAP_SYS_PTRACE`，供RMRS与SMAP直接读取受保护的`/proc/<pid>/{numa_maps,comm,cmdline}`。详细改造背景见[权限机制迁移说明](ubturbo_capability_migration.md)。
+Security模块在systemd授予的能力上界中仅保留`CAP_DAC_READ_SEARCH`和`CAP_SYS_PTRACE`，供RMRS与SMAP直接读取受保护的`/proc/<pid>/{numa_maps,comm,cmdline}`。详细改造背景见[权限机制迁移说明](./zh/ubturbo_capability_migration.md)。
 
 ## 设计约束
 
@@ -80,7 +80,7 @@ Security模块在systemd授予的能力上界中仅保留`CAP_DAC_READ_SEARCH`�
 ## 相关文档
 
 - [开发者指南](developer_guide.md)
-- [API参考](ubturbo_api_reference.md)
+- [API参考](./zh/ubturbo_api_reference.md)
 - [RMRS](rmrs/README.md)
 - [SMAP](smap/README.md)
 - [UBDMA](ubdma/README.md)

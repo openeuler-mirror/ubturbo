@@ -47,7 +47,7 @@ lsmod | grep '^ub_dma'
 
 ## 📑 文档
 
-- [UBTurbo安全说明](../ubturbo_security_description.md)
+- [UBTurbo安全说明](../zh/ubturbo_security_description.md)
 
 ## ⚠️ 约束
 

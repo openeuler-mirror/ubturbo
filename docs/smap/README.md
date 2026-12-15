@@ -49,7 +49,7 @@ make -C src/kernel KERNEL_VERSION=openeuler -j"$(nproc)"
 ```
 
 内核模块的安装、加载、扫描模式配置和卸载方法统一参见
-[UBTurbo安装指南](../ubturbo_installation.md#安装smap)。
+[UBTurbo安装指南](../zh/ubturbo_installation.md#安装smap)。
 
 `ubturbo_smap_start` 的 `pageType` 为 `0` 时使用4K页面（支持普通进程与4K虚机），为 `1` 时使用2M静态大页（仅支持虚机）；同一实例
 不得混用。典型流程为启动SMAP、设置远端容量、添加PID或配置迁出目标、查询结果、移除PID并停止

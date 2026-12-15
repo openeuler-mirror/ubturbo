@@ -189,7 +189,7 @@ int ubturbo_smap_migrate_out(struct MigrateOutMsg *msg, int pageType);
 * pageType需要和当前场景匹配。
 * 远端NUMA nid为全局绝对节点号，合法范围为`[本地NUMA数量, 运行期节点上限)`，上限默认256、最大1024。
 * 远端NUMA被禁用时无法配置迁出（调用ubturbo_smap_migrate_back接口时会默认禁用远端NUMA）。
-* 如果已配置某虚机的远端NUMA，后续配置不能改变虚机的远端NUMA，只能通过SmapMigratePidRemoteNuma接口改变远端NUMA。
+* 如果已配置某虚机的远端NUMA，后续配置不能改变虚机的远端NUMA，只能通过ubturbo_smap_pid_remote_numa_migrate接口改变远端NUMA。
 * 配置PID内存迁出后，由SMAP线程异步迁移，在迁移周期到来时才会执行迁移操作。
 * 配置PID内存迁出后，PID会被SMAP纳管并参与后续周期冷热迁移；冷热迁移依赖迁移目标NUMA存在可用空闲内存。对于2M大页虚机场景，本地NUMA和远端NUMA均需要存在可用的空闲2M大页；若本地NUMA空闲2M大页不足，远端热页回迁或冷热交换可能无法执行；若远端NUMA空闲2M大页不足，初始迁出或后续冷页迁出可能无法执行，实际迁移效果会受限。
 * 建议在PID相关的本地NUMA和远端NUMA上均预留不低于计划迁移规模5%~10%的空闲内存；对于2M大页虚机，该预留量应换算为对应数量的空闲2M大页。上述预留值为部署建议，不是接口入参校验条件；调用成功仅表示策略配置成功，不保证后续每轮冷热迁移都能实际迁移页面。
@@ -433,9 +433,9 @@ int ubturbo_smap_remote_numa_info_set(struct SetRemoteNumaInfoMsg *msg);
 
 * SMAP初始化后才能调用。
 * 远端NUMA nid为全局绝对节点号，合法范围为`[本地NUMA数量, 运行期节点上限)`，上限默认256、最大1024。
-* 如果已配置某虚机的远端NUMA，后续配置不能改变虚机的远端NUMA，只能通过SmapMigratePidRemoteNuma接口改变远端NUMA。
+* 如果已配置某虚机的远端NUMA，后续配置不能改变虚机的远端NUMA，只能通过ubturbo_smap_pid_remote_numa_migrate接口改变远端NUMA。
 * 当配置的PID可迁出的量大于借用内存量时，SMAP不会使用完所有的借用量，每个本地NUMA对应的远端借用都有MIN[借用量的5%，200MB]的量不会使用，这是为了迁移内存时能申请到新的内存页面。例如：NUMA0 NUMA1分别借用了2GB和6GB共8GB，NUMA0借的2GB的预留按5%来算是100MB，NUMA1借的6GB的预留是200MB，合计300MB。
-* 此接口仅在水线场景中生效，且水线场景调用SmapMigrateOut接口前需通过此接口设置远端NUMA使用量才能迁出PID的内存。
+* 此接口仅在水线场景中生效，且水线场景调用ubturbo_smap_migrate_out接口前需通过此接口设置远端NUMA使用量才能迁出PID的内存。
 * 如果未调用ubturbo_smap_remote_numa_info_set接口，默认初始化size值为0。
 
 ### 附注NOTES
@@ -963,7 +963,7 @@ int ubturbo_smap_remote_numa_migrate(struct MigrateNumaMsg *msg);
 
 * SMAP初始化后才能调用。
 * 传入的地址段需要和源NUMA ID对应的地址段匹配。
-* 调用该接口前必须调用SmapEnableProcessMigrate禁用PID迁移功能。
+* 调用该接口前必须调用ubturbo_smap_process_migrate_enable禁用PID迁移功能。
 
 ### 附注NOTES
 
@@ -1047,7 +1047,7 @@ int ubturbo_smap_pid_remote_numa_migrate(struct MigrateEscapeMsg *msg);
 * SMAP初始化后才能调用。
 * 目的NUMA ID内存余量充足。
 * 不支持重复调用。
-* 调用该接口前必须调用SmapEnableProcessMigrate禁用PID迁移功能。
+* 调用该接口前必须调用ubturbo_smap_process_migrate_enable禁用PID迁移功能。
 
 ### 附注NOTES
 
@@ -1207,7 +1207,7 @@ int ubturbo_smap_process_tracking_remove(pid_t *pidArr, int len, int flag);
 ### 约束CONSTRAINTS
 
 * SMAP初始化后才能调用。
-* 只有通过SmapAddProcessTracking接口设置的scanType为0或2的PID才能被这个接口移除。
+* 只有通过ubturbo_smap_process_tracking_add接口设置的scanType为0或2的PID才能被这个接口移除。
 
 ### 附注NOTES
 

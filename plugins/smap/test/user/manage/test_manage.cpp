@@ -3,6 +3,9 @@
  * Create: 2024-09-18
  */
 
+#include <sys/wait.h>
+#include <unistd.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include "gtest/gtest.h"
@@ -840,6 +843,43 @@ TEST_F(ManageTest, TestPidIsValid)
         .will(returnValue(-1));
     ret = PidIsValid(1);
     EXPECT_EQ(ret, false);
+}
+
+TEST_F(ManageTest, TestPidIsValidZombie)
+{
+    /* 存活进程必须有效 */
+    EXPECT_TRUE(PidIsValid(getpid()));
+
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        _exit(0);
+    }
+    /* 轮询等待子进程退出成为僵尸（已退出未回收），不依赖 waitid 的 WEXITED/WNOWAIT 宏 */
+    bool zombie = false;
+    for (int i = 0; i < 1000 && !zombie; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/status", pid);
+        FILE *fp = fopen(path, "r");
+        if (fp != nullptr) {
+            char line[256];
+            while (fgets(line, sizeof(line), fp) != nullptr) {
+                if (strncmp(line, "State:", 6) == 0 && strchr(line, 'Z') != nullptr) {
+                    zombie = true;
+                    break;
+                }
+            }
+            fclose(fp);
+        }
+        if (!zombie) {
+            usleep(1000);
+        }
+    }
+    ASSERT_TRUE(zombie);
+    EXPECT_FALSE(PidIsValid(pid));
+
+    int status = 0;
+    EXPECT_EQ(pid, waitpid(pid, &status, 0));
 }
 
 extern "C" int snprintf_s(char *strDest, unsigned long destMax, unsigned long count, const char *format, ...);

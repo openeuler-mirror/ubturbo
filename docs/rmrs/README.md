@@ -67,8 +67,8 @@ rmrs.ucache.enable=false
 ## 📑 文档
 
 - [API参考](api_reference.md)
-- [UBTurbo配置参考](../ubturbo_configuration.md)
-- [安全说明](../ubturbo_security_description.md)
+- [UBTurbo配置参考](../zh/ubturbo_configuration.md)
+- [安全说明](../zh/ubturbo_security_description.md)
 
 ## 📜 许可证
 
