@@ -76,8 +76,7 @@ unsigned long get_pfnblock_flags_mask(const struct page *page,
 	return __get_pfnblock_flags_mask(page, pfn, mask);
 }
 
-static pte_t *smap__pte_offset_map(pmd_t *pmd, unsigned long addr,
-				   pmd_t *pmdvalp)
+pte_t *smap__pte_offset_map(pmd_t *pmd, unsigned long addr, pmd_t *pmdvalp)
 {
 	unsigned long irqflags;
 	pmd_t pmdval;
@@ -160,7 +159,7 @@ pte_t smap_huge_ptep_get(pte_t *ptep)
 {
 	int ncontig, i;
 	size_t pgsize;
-#ifdef KERNEL_VELINUX
+#ifdef OS_VENDOR_V1
 	pte_t orig_pte = ptep_get(ptep);
 #else
 	pte_t orig_pte = __ptep_get(ptep);
@@ -170,7 +169,7 @@ pte_t smap_huge_ptep_get(pte_t *ptep)
 
 	ncontig = num_contig_ptes(page_size(pte_page(orig_pte)), &pgsize);
 	for (i = 0; i < ncontig; i++, ptep++) {
-#ifdef KERNEL_VELINUX
+#ifdef OS_VENDOR_V1
 		pte_t pte = ptep_get(ptep);
 #else
 		pte_t pte = __ptep_get(ptep);

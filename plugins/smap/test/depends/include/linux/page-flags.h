@@ -33,7 +33,17 @@ static inline int PageTransHuge(struct page *page)
 	return 0;
 }
 
+static inline int PageCompound(struct page *page)
+{
+	return 0;
+}
+
 static inline bool folio_test_hugetlb(struct folio *folio)
+{
+    return false;
+}
+
+static inline bool is_page_hwpoison(struct page *page)
 {
     return false;
 }
@@ -56,6 +66,20 @@ static inline bool folio_test_swapcache(struct folio *folio)
 static inline bool folio_test_lru(struct folio *folio)
 {
 	return folio && test_bit(2, &folio->flags);
+}
+
+static inline bool folio_test_lru(struct folio *folio)
+{
+    return false;
+}
+
+static inline void folio_clear_referenced(struct folio *folio)
+{
+}
+
+static inline bool folio_test_unevictable(struct folio *folio)
+{
+    return false;
 }
 
 #define PF_POISONED_CHECK(page) ({ page; })

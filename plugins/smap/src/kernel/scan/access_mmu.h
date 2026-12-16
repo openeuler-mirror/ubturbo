@@ -16,8 +16,8 @@ extern rwlock_t rem_ram_list_lock;
 void walk_pid_pagemap(struct pagemapread *pm);
 struct mm_struct *get_mm_by_pid(pid_t pid);
 
-int add_to_bm_hugepage(u64 vaddr, u64 paddr, struct access_pid *ap);
-int add_to_bm_page(u64 paddr, struct access_pid *ap);
+int add_to_bm_hugepage(u64 vaddr, struct page *page, struct access_pid *ap);
+int add_to_bm_page(u64 paddr, struct page *page, struct access_pid *ap);
 int add_to_bm_page_fast(u64 paddr, int nid, u64 acidx, struct access_pid *ap);
 
 static inline struct page *smap_paddr_to_page(phys_addr_t paddr)
@@ -29,10 +29,10 @@ static inline struct page *smap_paddr_to_page(phys_addr_t paddr)
 	return NULL;
 }
 
-static inline void add_to_bm_huge(u64 vaddr, u64 paddr, struct access_pid *ap)
+static inline void add_to_bm_huge(u64 vaddr, struct page *page,
+				  struct access_pid *ap)
 {
-	u64 mask_paddr = paddr & PMD_MASK;
-	add_to_bm_hugepage(vaddr, mask_paddr, ap);
+	add_to_bm_hugepage(vaddr, page, ap);
 }
 
 #endif /* _SRC_ACCESS_MMU_H */

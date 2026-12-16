@@ -6,16 +6,17 @@
 
 #include <linux/hugetlb.h>
 #include <linux/pagewalk.h>
+#include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/swapops.h>
-#include <linux/sched/mm.h>
 
-#include "check.h"
-#include "iomem.h"
-#include "scan_main.h"
 #include "access_mmu.h"
 #include "acpi_mem.h"
+#include "check.h"
+#include "iomem.h"
+#include "smap_page_flags.h"
+#include "scan_main.h"
 
 #define PM_PRESENT BIT_ULL(63)
 extern "C" bool is_access_hugepage(void);
@@ -23,12 +24,12 @@ extern "C" int nr_local_numa;
 
 using namespace std;
 
-inline bool operator==(const pte_t& a, const pte_t& b)
+inline bool operator==(const pte_t &a, const pte_t &b)
 {
     return a.pte == b.pte;
 }
 
-inline bool operator==(const pagemap_entry_t& a, const pagemap_entry_t& b)
+inline bool operator==(const pagemap_entry_t &a, const pagemap_entry_t &b)
 {
     return a.pme == b.pme;
 }
@@ -36,17 +37,21 @@ inline bool operator==(const pagemap_entry_t& a, const pagemap_entry_t& b)
 class AccessMMUTest : public ::testing::Test {
 protected:
     int saved_nr_local_numa;
+    u32 saved_g_pagesize_huge;
     void SetUp() override
     {
         cout << "[Phase SetUp Begin]" << endl;
         saved_nr_local_numa = nr_local_numa;
         nr_local_numa = 4;
+        saved_g_pagesize_huge = g_pagesize_huge;
+        g_pagesize_huge = PMD_SIZE;
         cout << "[Phase SetUp End]" << endl;
     }
     void TearDown() override
     {
         cout << "[Phase TearDown Begin]" << endl;
         nr_local_numa = saved_nr_local_numa;
+        g_pagesize_huge = saved_g_pagesize_huge;
         GlobalMockObject::verify();
         cout << "[Phase TearDown End]" << endl;
     }
@@ -59,113 +64,168 @@ TEST_F(AccessMMUTest, MakePME)
     EXPECT_EQ(1, entry.pme);
 }
 
-extern "C" int calc_paddr_acidx(u64 paddr, int *nid, u64 *index);
-extern "C" bool is_paddr_local(u64 pa);
-extern "C" int calc_paddr_acidx_iomem(u64 pa, int *nid, u64 *index, int page_size);
-TEST_F(AccessMMUTest, CalcPaddrACidx)
-{
-    MOCKER(is_access_hugepage).stubs().will(returnValue(true));
-    MOCKER(is_paddr_local).stubs().will(returnValue(false));
-    MOCKER(calc_paddr_acidx_iomem).stubs().will(ignoreReturnValue());
-
-    int nid = 0;
-    u64 index = 1;
-    calc_paddr_acidx((u64)0x00005000, &nid, &index);
-    EXPECT_EQ(0, nid);
-    EXPECT_EQ(1, index);
-}
-
-extern "C" int calc_paddr_acidx_acpi(u64 paddr, int *nid, u64 *index, int page_size);
-TEST_F(AccessMMUTest, CalcPaddrACidxTwo)
-{
-    int nid;
-    u64 index;
-    MOCKER(is_access_hugepage).stubs().will(returnValue(true));
-    MOCKER(is_paddr_local).stubs().will(returnValue(true));
-    MOCKER(calc_paddr_acidx_acpi).stubs().will(returnValue(0));
-
-    nid = 0;
-    index = 1;
-    int ret = calc_paddr_acidx((u64)0x00005000, &nid, &index);
-    EXPECT_EQ(0, ret);
-}
-
-static int fake_calc_paddr_acidx(u64 paddr, int *nid, u64 *index)
-{
-    *nid = 0;
-    *index = 1;
-    return 0;
-}
-
 extern "C" bool pfn_valid(unsigned long pfn);
 extern "C" struct page *pfn_to_online_page(unsigned long pfn);
 extern "C" int PageHuge(struct page *page);
 extern "C" bool PageAnon(struct page *page);
 
-extern "C" int add_to_bm_page(u64 paddr, struct access_pid *ap);
-TEST_F(AccessMMUTest, AddToBMPage)
+extern "C" int add_to_bm_page(u64 paddr, struct page *page, struct access_pid *ap);
+TEST_F(AccessMMUTest, AddToBMPageLocalNuma)
 {
-    MOCKER(calc_paddr_acidx).stubs().will(invoke(fake_calc_paddr_acidx));
+    u64 acidx = 1;
+    MOCKER(is_access_hugepage).stubs().will(returnValue(false));
+    MOCKER(page_to_nid).stubs().will(returnValue(0)); // nid=0, local NUMA
+    MOCKER(calc_paddr_acidx_acpi_known_nid)
+        .stubs()
+        .with(any(), any(), outBoundP(&acidx, sizeof(acidx)), any())
+        .will(returnValue(0));
 
     int ret = 0;
     struct access_pid ap = {};
     ap.bm_len[0] = 2;
     ap.paddr_bm[0] = (unsigned long *)malloc(sizeof(unsigned long) * 2);
+    struct page page = {};
 
-    /* set_non_anon_bm removed; no longer needed in add_to_bm_page path */
-    ret = add_to_bm_page((u64)0x00005000, &ap);
+    ret = add_to_bm_page((u64)0x00005000, &page, &ap);
     EXPECT_EQ(0, ret);
 
     free(ap.paddr_bm[0]);
 }
 
-TEST_F(AccessMMUTest, AddToBMPageTwo)
+TEST_F(AccessMMUTest, AddToBMPageRemoteNuma)
 {
+    u64 acidx = 1;
+    MOCKER(is_access_hugepage).stubs().will(returnValue(false));
+    MOCKER(page_to_nid).stubs().will(returnValue(4)); // nid=4, remote NUMA
+    MOCKER(remote_ram_snapshot_paddr_acidx_known_nid)
+        .stubs()
+        .with(any(), any(), any(), outBoundP(&acidx, sizeof(acidx)), any())
+        .will(returnValue(0));
+
     int ret = 0;
     struct access_pid ap = {};
+    ap.bm_len[4] = 2;
+    ap.paddr_bm[4] = (unsigned long *)malloc(sizeof(unsigned long) * 2);
+    struct page page = {};
 
-    MOCKER(calc_paddr_acidx).stubs().will(returnValue(1));
-    ret = add_to_bm_page((u64)0x00005000, &ap);
+    ret = add_to_bm_page((u64)0x00005000, &page, &ap);
+    EXPECT_EQ(0, ret);
+
+    free(ap.paddr_bm[4]);
+}
+
+TEST_F(AccessMMUTest, AddToBMPageCalcFail)
+{
+    MOCKER(is_access_hugepage).stubs().will(returnValue(false));
+    MOCKER(page_to_nid).stubs().will(returnValue(0));
+    MOCKER(calc_paddr_acidx_acpi_known_nid).stubs().will(returnValue(1));
+
+    int ret = 0;
+    struct access_pid ap = {};
+    struct page page = {};
+    ret = add_to_bm_page((u64)0x00005000, &page, &ap);
     EXPECT_EQ(1, ret);
-
-    free(ap.paddr_bm[L1]);
 }
 
 extern "C" void set_pa_prior(struct access_pid *ap, u64 vaddr);
-extern "C" int add_to_bm_hugepage(u64 vaddr, u64 paddr, struct access_pid *ap);
-TEST_F(AccessMMUTest, AddToBmHugepage)
+
+TEST_F(AccessMMUTest, AddToBMPageNumaNoNode)
 {
-    MOCKER(calc_paddr_acidx).stubs().will(invoke(fake_calc_paddr_acidx));
+    MOCKER(is_access_hugepage).stubs().will(returnValue(false));
+    MOCKER(page_to_nid).stubs().will(returnValue(NUMA_NO_NODE));
+
+    struct access_pid ap = {};
+    struct page page = {};
+    int ret = add_to_bm_page((u64)0x00005000, &page, &ap);
+    EXPECT_EQ(-EINVAL, ret);
+}
+
+extern "C" int add_to_bm_hugepage(u64 vaddr, struct page *page, struct access_pid *ap);
+extern "C" int page_to_nid(const struct page *page);
+extern "C" int calc_paddr_acidx_acpi_known_nid(u64 paddr, int nid, u64 *index, int page_size);
+extern "C" int remote_ram_snapshot_paddr_acidx_known_nid(const struct remote_ram_snapshot *snapshot, u64 pa, int nid,
+                                                         u64 *index, int page_size);
+
+TEST_F(AccessMMUTest, AddToBmHugepageLocalNuma)
+{
+    u64 acidx = 1;
+    MOCKER(is_access_hugepage).stubs().will(returnValue(true));
+    MOCKER(page_to_nid).stubs().will(returnValue(0)); // nid=0, local NUMA
+    MOCKER(calc_paddr_acidx_acpi_known_nid)
+        .stubs()
+        .with(any(), any(), outBoundP(&acidx, sizeof(acidx)), any())
+        .will(returnValue(0));
 
     int ret = 0;
     struct access_pid ap = {};
     ap.bm_len[0] = 2;
-    /* paddr_bm 必须清零：计数路径依赖 bit 初值为 0 */
     ap.paddr_bm[0] = (unsigned long *)calloc(2, sizeof(unsigned long));
-    ret = add_to_bm_hugepage((u64)0x00005000, 0, &ap);
+    struct page page = {};
+
+    ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
     EXPECT_EQ(0, ret);
     EXPECT_EQ((size_t)1, ap.page_num[0]);
 
-    ret = add_to_bm_hugepage((u64)0x00005000, 0, &ap);
+    ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
     EXPECT_EQ(0, ret);
-    EXPECT_EQ((size_t)1, ap.page_num[0]); /* same PA counted once */
+    EXPECT_EQ((size_t)1, ap.page_num[0]); // same PA counted once
 }
 
-TEST_F(AccessMMUTest, AddToBmHugepageTwo)
+TEST_F(AccessMMUTest, AddToBmHugepageRemoteNuma)
 {
+    u64 acidx = 1;
+    MOCKER(is_access_hugepage).stubs().will(returnValue(true));
+    MOCKER(page_to_nid).stubs().will(returnValue(4)); // nid=4, remote NUMA (>= nr_local_numa=4)
+    MOCKER(remote_ram_snapshot_paddr_acidx_known_nid)
+        .stubs()
+        .with(any(), any(), any(), outBoundP(&acidx, sizeof(acidx)), any())
+        .will(returnValue(0));
+
+    int ret = 0;
+    struct access_pid ap = {};
+    ap.bm_len[4] = 2;
+    ap.paddr_bm[4] = (unsigned long *)calloc(2, sizeof(unsigned long));
+    struct page page = {};
+
+    ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ((size_t)1, ap.page_num[4]);
+    free(ap.paddr_bm[4]);
+}
+
+TEST_F(AccessMMUTest, AddToBmHugepageCalcFail)
+{
+    MOCKER(is_access_hugepage).stubs().will(returnValue(true));
+    MOCKER(page_to_nid).stubs().will(returnValue(0));
+    MOCKER(calc_paddr_acidx_acpi_known_nid).stubs().will(returnValue(-1));
+
     int ret = 0;
     struct access_pid ap = {};
     ap.bm_len[L1] = 2;
     ap.paddr_bm[L1] = (unsigned long *)malloc(sizeof(unsigned long) * 2);
+    struct page page = {};
 
-    MOCKER(calc_paddr_acidx).stubs().will(returnValue(1));
-    ret = add_to_bm_hugepage((u64)0x00005000, 0, &ap);
-    EXPECT_EQ(1, ret);
+    ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
+    EXPECT_EQ(-1, ret);
+    free(ap.paddr_bm[L1]);
+}
+
+TEST_F(AccessMMUTest, AddToBmHugepageNumaNoNode)
+{
+    MOCKER(is_access_hugepage).stubs().will(returnValue(true));
+    MOCKER(page_to_nid).stubs().will(returnValue(NUMA_NO_NODE));
+
+    struct access_pid ap = {};
+    struct page page = {};
+    int ret = add_to_bm_hugepage((u64)0x00005000, &page, &ap);
+    EXPECT_EQ(-EINVAL, ret);
 }
 
 extern "C" int calc_vaddr_acidx(u64 vaddr, struct vm_mapping_info *info, u64 *acidx);
 TEST_F(AccessMMUTest, CalcVaddrAcidx)
 {
+    u32 old_huge_size = g_pagesize_huge;
+    g_pagesize_huge = PMD_SIZE;
     int ret;
     u64 vaddr;
     u64 acidx;
@@ -188,6 +248,7 @@ TEST_F(AccessMMUTest, CalcVaddrAcidx)
     vaddr = info.segs[1].start + 2 * PMD_SIZE;
     ret = calc_vaddr_acidx(vaddr, &info, &acidx);
     EXPECT_EQ(-ERANGE, ret);
+    g_pagesize_huge = old_huge_size;
 }
 
 extern "C" bool is_paddr_belong_remote_node(u64 pa, int nid);
@@ -237,14 +298,14 @@ TEST_F(AccessMMUTest, HugePageReadyForMigrate)
 }
 
 extern "C" int add_to_bm(unsigned long vaddr, pagemap_entry_t *pme, struct pagemapread *pm);
-extern "C" void add_to_bm_huge(u64 vaddr, u64 paddr, struct access_pid *ap);
+extern "C" void add_to_bm_huge(u64 vaddr, struct page *page, struct access_pid *ap);
 TEST_F(AccessMMUTest, AddToBM)
 {
     MOCKER(is_access_hugepage).stubs().will(returnValue(true));
     MOCKER(add_to_bm_huge).stubs().will(ignoreReturnValue());
 
     int ret = 0;
-    pagemap_entry_t pe {
+    pagemap_entry_t pe{
         .pme = 0,
     };
 
@@ -267,7 +328,7 @@ TEST_F(AccessMMUTest, AddToBM)
 
 TEST_F(AccessMMUTest, AddToBMTwo)
 {
-    pagemap_entry_t pe {
+    pagemap_entry_t pe{
         .pme = 1,
     };
     struct access_pid ap = {};
@@ -283,13 +344,11 @@ TEST_F(AccessMMUTest, AddToBMTwo)
     EXPECT_EQ(1, ret);
 }
 
-extern "C" pagemap_entry_t pte_to_pagemap_entry(struct pagemapread *pm,
-    struct vm_area_struct *vma, unsigned long addr, pte_t pte);
+extern "C" pagemap_entry_t pte_to_pagemap_entry(struct pagemapread *pm, struct vm_area_struct *vma, unsigned long addr,
+                                                pte_t pte);
 TEST_F(AccessMMUTest, PTE2PageMapEntry)
 {
-    pte_t pte = {
-        .pte = 0x56780000
-    };
+    pte_t pte = {.pte = 0x56780000};
 
     pagemap_entry_t pe = pte_to_pagemap_entry(nullptr, nullptr, 0, pte);
 
@@ -372,7 +431,7 @@ TEST_F(AccessMMUTest, GetMMByPid)
     EXPECT_EQ(ERR_PTR(-ESRCH), mm);
 
     struct task_struct task;
-    MOCKER(get_pid_task).stubs().will(returnValue(&task));
+    MOCKER(pid_task).stubs().will(returnValue(&task));
     mm = get_mm_by_pid((pid_t)1);
     EXPECT_EQ(nullptr, mm);
 }
@@ -424,4 +483,91 @@ TEST_F(AccessMMUTest, PosToAddrWithEmptyVmaTree)
 
     pos_to_addr(&mm, 0x1, &vaddr);
     EXPECT_EQ(0UL, vaddr);
+}
+
+// ========== DT supplement: cold period accumulates once per window ==========
+
+extern "C" bool get_swap_enable(void);
+extern "C" void set_swap_enable(int enable);
+extern "C" u32 get_l3_cold_threshold(void);
+extern "C" int set_l3_cold_threshold(u32 threshold);
+
+TEST_F(AccessMMUTest, AddToBMPageColdPeriodOncePerWindow)
+{
+    u64 acidx = 1;
+    MOCKER(is_access_hugepage).stubs().will(returnValue(false));
+    MOCKER(page_to_nid).stubs().will(returnValue(0));
+    MOCKER(calc_paddr_acidx_acpi_known_nid)
+        .stubs()
+        .with(any(), any(), outBoundP(&acidx, sizeof(acidx)), any())
+        .will(returnValue(0));
+
+    struct access_pid ap = {};
+    ap.bm_len[0] = 2;
+    ap.paddr_bm[0] = (unsigned long *)calloc(2, sizeof(unsigned long));
+    ap.type = NORMAL_SCAN;
+    ap.ntimes = 1; // the only round of this window -> last scanning
+    ap.pid = 123;
+    struct page page = {};
+
+    bool old_swap = get_swap_enable();
+    u32 old_thr = get_l3_cold_threshold();
+    set_swap_enable(true);
+    // keep the threshold above the cycle seconds so smap_swap_stage() is
+    // never reached and the staging side effects stay out of this test
+    set_l3_cold_threshold(DEFAULT_L3_COLD_THRESHOLD);
+
+    int ret = add_to_bm_page((u64)0x00005000, &page, &ap);
+    EXPECT_EQ(0, ret);
+    u32 period = (page.flags >> SMAP_COLD_PERIOD_SHIFT) & SMAP_COLD_PERIOD_MASK;
+    EXPECT_EQ(1, period); // window seconds (cycle_start unrecorded -> 1)
+
+    ret = add_to_bm_page((u64)0x00005000, &page, &ap);
+    EXPECT_EQ(0, ret);
+    period = (page.flags >> SMAP_COLD_PERIOD_SHIFT) & SMAP_COLD_PERIOD_MASK;
+    // same PA already counted this window: no second accumulation no
+    // matter how many VAs map it
+    EXPECT_EQ(1, period);
+    EXPECT_EQ((size_t)1, ap.page_num[0]);
+
+    set_l3_cold_threshold(old_thr);
+    set_swap_enable(old_swap);
+    free(ap.paddr_bm[0]);
+}
+
+TEST_F(AccessMMUTest, AddToBMPageHotPageResetsOncePerWindow)
+{
+    u64 acidx = 1;
+    MOCKER(is_access_hugepage).stubs().will(returnValue(false));
+    MOCKER(page_to_nid).stubs().will(returnValue(0));
+    MOCKER(calc_paddr_acidx_acpi_known_nid)
+        .stubs()
+        .with(any(), any(), outBoundP(&acidx, sizeof(acidx)), any())
+        .will(returnValue(0));
+
+    struct access_pid ap = {};
+    ap.bm_len[0] = 2;
+    ap.paddr_bm[0] = (unsigned long *)calloc(2, sizeof(unsigned long));
+    ap.type = NORMAL_SCAN;
+    ap.ntimes = 1;
+    struct page page = {};
+
+    bool old_swap = get_swap_enable();
+    set_swap_enable(true);
+    // pre-arm a cold duration, then turn the page hot BEFORE the first
+    // hit of the window so add_to_bm_page() takes the reset branch
+    smap_page_cold_period_add(&page, 10);
+    (void)smap_page_freq_inc(&page);
+
+    int ret = add_to_bm_page((u64)0x00005000, &page, &ap);
+    EXPECT_EQ(0, ret);
+
+    ret = add_to_bm_page((u64)0x00005000, &page, &ap);
+    EXPECT_EQ(0, ret);
+    u32 period = (page.flags >> SMAP_COLD_PERIOD_SHIFT) & SMAP_COLD_PERIOD_MASK;
+    EXPECT_EQ(0, period);
+    EXPECT_EQ((size_t)1, ap.page_num[0]);
+
+    set_swap_enable(old_swap);
+    free(ap.paddr_bm[0]);
 }

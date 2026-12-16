@@ -20,6 +20,7 @@
 #include "smap_migrate_wrapper.h"
 #include "critical.h"
 #include "smap_migrate_pages.h"
+#include "smap_page_flags.h"
 
 #define MAX_MIGRATE_NUMA_RETRY_TIME 10
 
@@ -44,7 +45,7 @@ extern u32 g_pagesize_huge;
 
 static struct migrate_node {
 	int next_nid;
-	unsigned long nr[SMAP_MAX_NUMNODES];
+	unsigned long nr[MAX_NUMNODES];
 } migrate_node;
 
 #ifdef CONFIG_MIGRATE_PAGES_DMA_OFFLOADING
@@ -83,8 +84,9 @@ static int smap_check_huge_page_for_migration(struct page *page, pid_t pid)
 
 static int smap_add_page_for_migration(struct page *page, struct folio **folios,
 				       unsigned int *nr_folios, pid_t pid,
-				       bool migrate_all)
+				       bool migrate_all, bool check_recycled)
 {
+	struct folio *folio;
 	int err;
 	err = PTR_ERR(page);
 	if (IS_ERR(page)) {
@@ -103,19 +105,25 @@ static int smap_add_page_for_migration(struct page *page, struct folio **folios,
 		pr_debug("invalid page map count or null migrate all flag\n");
 		return err;
 	}
-	if (!folio_try_get(page_folio(page))) {
+	folio = smap_try_get_page_folio(page);
+	if (!folio) {
 		pr_debug("failed to add folio reference\n");
 		return -EINVAL;
+	}
+	if (check_recycled && smap_page_freq_is_recycled(page)) {
+		pr_debug("page %px freed/recycled since scan, skip\n", page);
+		folio_put(page_folio(page));
+		return -EAGAIN;
 	}
 	if (PageHuge(page)) {
 		err = smap_check_huge_page_for_migration(page, pid);
 		if (err) {
-			folio_put(page_folio(page));
+			folio_put(folio);
 			return err;
 		}
 	}
 
-	folios[*nr_folios] = page_folio(page);
+	folios[*nr_folios] = folio;
 	(*nr_folios)++;
 	return 0;
 }
@@ -181,7 +189,7 @@ unsigned int smap_migrate(struct folio **folios, unsigned int nr_folios,
 		return nr_folios;
 	}
 
-	if (to_node < 0 || to_node >= SMAP_MAX_NUMNODES) {
+	if (is_node_invalid(to_node)) {
 		put_folios(folios, nr_folios);
 		pr_debug(
 			"invalid destination node: %d passed to SMAP migrate\n",
@@ -194,7 +202,7 @@ unsigned int smap_migrate(struct folio **folios, unsigned int nr_folios,
 			folios, nr_folios, smap_alloc_new_node_page_mig_back,
 			NULL, to_node, remote_migrate_mode, &nr_succeeded);
 		if (err) {
-			pr_err("failed to migrate back, ret: %d\n", err);
+			pr_warn("failed to migrate back, ret: %d\n", err);
 		}
 	} else if (MIGRATE_TYPE_HOTNESS == type) {
 		err = isolate_and_migrate_folios(folios, nr_folios,
@@ -202,7 +210,7 @@ unsigned int smap_migrate(struct folio **folios, unsigned int nr_folios,
 						 to_node, remote_migrate_mode,
 						 &nr_succeeded);
 		if (err) {
-			pr_err("failed to migrate, ret: %d\n", err);
+			pr_warn("failed to migrate, ret: %d\n", err);
 		}
 	} else if (MIGRATE_TYPE_REMOTE == type) {
 		err = smap_isolate_and_migrate_folios(
@@ -280,6 +288,7 @@ static int smap_add_page_for_migrate_back(u64 pa,
 					  unsigned int *mig_pages_cnt,
 					  int dest_nid, bool migrate_all)
 {
+	struct folio *folio;
 	int ret;
 	int nid = NUMA_NO_NODE;
 	unsigned long pfn;
@@ -335,11 +344,12 @@ static int smap_add_page_for_migrate_back(u64 pa,
 		       nid);
 		return -EINVAL;
 	}
-	if (!folio_try_get(page_folio(page))) {
+	folio = smap_try_get_page_folio(page);
+	if (!folio) {
 		pr_debug("unable to add folio reference\n");
 		return -EINVAL;
 	}
-	migrate_folios[nid][mig_pages_cnt[nid]] = page_folio(page);
+	migrate_folios[nid][mig_pages_cnt[nid]] = folio;
 	mig_pages_cnt[nid]++;
 
 	return 0;
@@ -396,8 +406,10 @@ void smap_handle_migrate_back_subtask(struct migrate_back_subtask *task)
 	unsigned int nr_folios_min = 0;
 	unsigned int cnt = 0;
 	unsigned int j;
+	/* pa_end is inclusive; the collector loop visits every page_size
+	 * step with pa < pa_end, i.e. up to DIV_ROUND_UP(len, page_size) */
 	unsigned long max_nr_folios =
-		(task->pa_end - task->pa_start + 1) / page_size;
+		DIV_ROUND_UP(task->pa_end - task->pa_start + 1, page_size);
 	struct folio **migrate_folios =
 		vzalloc(max_nr_folios * sizeof(struct folio *));
 	if (!migrate_folios) {
@@ -406,6 +418,8 @@ void smap_handle_migrate_back_subtask(struct migrate_back_subtask *task)
 	}
 
 	for (pa = task->pa_start; pa < task->pa_end; pa += page_size) {
+		/* ranges cover up to MAX_MIG_LIST_NR pages (PREEMPT_NONE) */
+		cond_resched();
 		pfn = PHYS_PFN(pa);
 		if (!pfn_valid(pfn)) {
 			continue;
@@ -428,8 +442,28 @@ void smap_handle_migrate_back_subtask(struct migrate_back_subtask *task)
 		if (is_smap_pg_huge() && PageHuge(page) && !PageHead(page)) {
 			continue;
 		}
-		ret = smap_add_page_for_migration(
-			page, migrate_folios, &nr_folios, 0, MPOL_MF_MOVE_ALL);
+		if (is_page_hwpoison(page)) {
+			pr_err("unsupported page type: hwpoison\n");
+			continue;
+		}
+		/*
+		 * check_recycled is disabled here: migrate-back walks the whole
+		 * remote MEM interval (memid -> OBMM pa..pa+size), which cover
+		 * live pages of processes NOT tracked by SMAP. For those bit[8]
+		 * keeps the "freed" fingerprint set by page free and is never
+		 * cleared (SMAP inc/add only runs for tracked pages), so
+		 * check_recycled=true would wrongly skip them as recycled.
+		 * Note the two sets are NOT disjoint: pages demoted to the
+		 * remote by freq-scan migration stay in this interval and will
+		 * be walked here again. If such a page was freed and
+		 * re-allocated since the scan (bit[8]=1), it is migrated back
+		 * as if alive: the try_get-based isolate/migrate below is still
+		 * a safe movable-page migration. That window is the accepted
+		 * trade-off of migrate-back's range-first semantics.
+		 */
+		ret = smap_add_page_for_migration(page, migrate_folios,
+						  &nr_folios, 0,
+						  MPOL_MF_MOVE_ALL, false);
 		if (ret) {
 			nr_pre_migrate_fail++;
 		}
@@ -458,10 +492,11 @@ void smap_handle_migrate_back_subtask(struct migrate_back_subtask *task)
 		cnt++;
 	} while (nr_folios != 0);
 	/*
-	 * folio 引用在收集阶段由 smap_add_page_for_migration 获取，交给
-	 * smap_migrate 的部分由其消费；critical error 提前退出时，未移交的
-	 * folio 必须在此放回引用，否则页面泄漏。
-	 * 正常结束时 nr_folios 为 0，此循环为空。
+	 * folio references are taken at collection time by
+	 * smap_add_page_for_migration and consumed by the part handed over to
+	 * smap_migrate; on early exit due to a critical error, the references
+	 * of folios not yet handed over must be dropped here, otherwise pages
+	 * leak. On normal completion nr_folios is 0 and this loop is empty.
 	 */
 	for (j = cnt * NR_BATCHED_MIGRATION;
 	     j < cnt * NR_BATCHED_MIGRATION + nr_folios; j++) {
@@ -499,12 +534,18 @@ static void process_pages_for_migration(struct migrate_back_subtask *task,
 	*nr_pre_migrate_fail = *nr_pre_migrate = 0;
 
 	for (pa = task->pa_start; pa < task->pa_end; pa += PAGE_SIZE) {
+		/* ranges cover up to MAX_MIG_LIST_NR pages (PREEMPT_NONE) */
+		cond_resched();
 		pfn = PHYS_PFN(pa);
 		if (!pfn_valid(pfn)) {
 			continue;
 		}
 		page = pfn_to_online_page(pfn);
 		if (!page) {
+			continue;
+		}
+		if (is_page_hwpoison(page)) {
+			pr_err("unsupported page type: hwpoison\n");
 			continue;
 		}
 		if (__folio_test_movable(page_folio(page)) ||
@@ -531,17 +572,36 @@ void smap_handle_migrate_back_subtask_4k(struct migrate_back_subtask *task)
 {
 	int i, j, cnt;
 	unsigned int nr_migrate_fail, nr_fail, nr_folios_min;
-	unsigned int mig_pages_cnt[SMAP_MAX_LOCAL_NUMNODES] = { 0 };
-	struct folio **migrate_folios[SMAP_MAX_LOCAL_NUMNODES] = { NULL };
+	unsigned int *mig_pages_cnt;
+	struct folio ***migrate_folios;
 	unsigned long nr_pre_migrate_fail;
+	/* pa_end is inclusive (obmm range end = pa + size - 1), while the
+	 * collector visits every page with pa < pa_end: size the per-node
+	 * arrays for all of them, one more than (pa_end - pa_start) / 4K */
 	unsigned long max_nr_folios =
-		(task->pa_end - task->pa_start) / PAGE_SIZE;
+		DIV_ROUND_UP(task->pa_end - task->pa_start + 1, PAGE_SIZE);
 	unsigned long nr_pre_migrate = 0;
 #ifdef DEBUG
 	ktime_t start_time, end_time;
 	s64 delta_time_ms;
 #endif
-	for (i = 0; i < SMAP_MAX_LOCAL_NUMNODES; i++) {
+
+	mig_pages_cnt =
+		kcalloc(MAX_NUMNODES, sizeof(*mig_pages_cnt), GFP_KERNEL);
+	migrate_folios =
+		kcalloc(MAX_NUMNODES, sizeof(*migrate_folios), GFP_KERNEL);
+	if (!mig_pages_cnt || !migrate_folios) {
+		kfree(mig_pages_cnt);
+		kfree(migrate_folios);
+		task->status = MB_SUBTASK_ERR;
+		pr_err("unable to allocate memory for migrate back arrays\n");
+		return;
+	}
+
+	/* 目标节点只会是本地节点（smap_add_page_for_migrate_back 已保证
+	 * nid < nr_local_numa），按本地节点数分配即可，无需为全部
+	 * MAX_NUMNODES 个节点各分配一份 folio 数组 */
+	for (i = 0; i < nr_local_numa; i++) {
 		migrate_folios[i] =
 			vzalloc(max_nr_folios * sizeof(struct folio *));
 		if (!migrate_folios[i]) {
@@ -550,6 +610,8 @@ void smap_handle_migrate_back_subtask_4k(struct migrate_back_subtask *task)
 			}
 			task->status = MB_SUBTASK_ERR;
 			pr_err("unable to allocate memory for migrate folio list\n");
+			kfree(mig_pages_cnt);
+			kfree(migrate_folios);
 			return;
 		}
 	}
@@ -557,7 +619,7 @@ void smap_handle_migrate_back_subtask_4k(struct migrate_back_subtask *task)
 	nr_pre_migrate_fail = nr_migrate_fail = 0;
 	process_pages_for_migration(task, migrate_folios, mig_pages_cnt,
 				    &nr_pre_migrate_fail, &nr_pre_migrate);
-	for (i = 0; i < SMAP_MAX_LOCAL_NUMNODES; i++) {
+	for (i = 0; i < nr_local_numa; i++) {
 		if (mig_pages_cnt[i] == 0) {
 			vfree(migrate_folios[i]);
 			continue;
@@ -583,9 +645,10 @@ void smap_handle_migrate_back_subtask_4k(struct migrate_back_subtask *task)
 			cnt++;
 		} while (mig_pages_cnt[i] != 0);
 		/*
-		 * critical error 提前退出时，未移交的 folio 引用在此放回
-		 * （收集阶段由 smap_add_page_for_migrate_back 获取）。
-		 * 正常结束时 mig_pages_cnt[i] 为 0，此循环为空。
+		 * On early exit due to a critical error, drop the references of
+		 * folios not yet handed over (taken at collection time by
+		 * smap_add_page_for_migrate_back). On normal completion
+		 * mig_pages_cnt[i] is 0 and this loop is empty.
 		 */
 		for (j = cnt * NR_BATCHED_MIGRATION;
 		     j < cnt * NR_BATCHED_MIGRATION + mig_pages_cnt[i]; j++) {
@@ -608,6 +671,8 @@ void smap_handle_migrate_back_subtask_4k(struct migrate_back_subtask *task)
 	task->status = (nr_migrate_fail || nr_pre_migrate_fail)
 			       ? MB_SUBTASK_ERR
 			       : MB_SUBTASK_DONE;
+	kfree(mig_pages_cnt);
+	kfree(migrate_folios);
 }
 
 int is_filter_4k(struct page *page, int page_size)
@@ -712,7 +777,7 @@ static void collect_one_folio(int idx, struct mig_list *mig_list,
 
 	flag = smap_add_page_for_migration(p_page, batch->folios,
 					   &batch->nr_folios, mig_list[idx].pid,
-					   MPOL_MF_MOVE_ALL);
+					   MPOL_MF_MOVE_ALL, true);
 	if (!flag) {
 		stats->pre_migrate_num++;
 		batch->tmp_pre_nr++;
@@ -948,10 +1013,16 @@ static int smap_pre_migrate_range(struct folio **folios,
 	int nr_hugepage = 0;
 	int nr_normalpage = 0;
 	for (pfn = start_pfn; pfn < end_pfn; pfn++) {
+		/* ranges cover up to MAX_MIG_LIST_NR pages (PREEMPT_NONE) */
+		cond_resched();
 		struct folio *folio;
 
 		page = pfn_to_online_page(pfn);
 		if (!page) {
+			continue;
+		}
+		if (is_page_hwpoison(page)) {
+			pr_err("unsupported page type: hwpoison\n");
 			continue;
 		}
 		folio = page_folio(page);
@@ -971,7 +1042,8 @@ static int smap_pre_migrate_range(struct folio **folios,
 			    PageHuge(page)) {
 				continue;
 			}
-			if (!folio_try_get(folio)) {
+			folio = smap_try_get_page_folio(page);
+			if (!folio) {
 				pr_debug("unable to add folio reference\n");
 				continue;
 			}
@@ -1026,10 +1098,11 @@ static unsigned int smap_migrate_range(int nid, u64 start_pa, u64 end_pa)
 			       nr_folios_min, nr_migrate_fail, start_pfn,
 			       end_pfn);
 			/*
-			 * 提前退出时未移交的 folio 引用在此放回（仅 4K 模式，
-			 * 收集阶段 folio_try_get 持有引用；huge 模式收集时
-			 * 未持引用，由 isolate 流程自行获取与释放）。
-			 * 正常结束时 nr_pre_migrate_cnt 为 0。
+			 * On early exit, drop the references of folios not yet handed
+			 * over (4K mode only: collection holds a reference via
+			 * folio_try_get; huge mode holds none and the isolate path
+			 * acquires and releases it itself). On normal completion
+			 * nr_pre_migrate_cnt is 0.
 			 */
 			if (!is_smap_pg_huge()) {
 				for (j = cnt * NR_BATCHED_MIGRATION;
@@ -1097,9 +1170,10 @@ struct folio *alloc_demote_page(struct folio *folio, unsigned long node)
 	};
 
 	/*
-	 * 目标节点为远端节点(node >= nr_local_numa, 即远端内存 tier)时,
-	 * 允许跳过水线检测, 保证内存压力下换出仍能成功; 本地节点分配则
-	 * 走正常水线回收逻辑。
+	 * When the target node is a remote node (node >= nr_local_numa, i.e.
+	 * the remote memory tier), watermark checks may be skipped so that
+	 * demotion still succeeds under memory pressure; allocation on a
+	 * local node follows the normal watermark reclaim logic.
 	 */
 	if (node >= nr_local_numa)
 		mtc.gfp_mask |= __GFP_MEMALLOC;

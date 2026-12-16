@@ -7,18 +7,21 @@
 #include "mockcpp/mokc.h"
 
 #include <asm/pgtable.h>
-#include <linux/slab.h>
-#include <linux/vmalloc.h>
-#include <linux/spinlock.h>
-#include <linux/hugetlb.h>
-#include <linux/list.h>
-#include <linux/mmap_lock.h>
 #include <linux/errno.h>
-#include <linux/pid.h>
-#include <linux/mm_types.h>
+#include <linux/hugetlb.h>
 #include <linux/kvm_host.h>
+#include <linux/list.h>
+#include <linux/mm_types.h>
+#include <linux/mmap_lock.h>
+#include <linux/pid.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/swap.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
+#include "access_pid.h"
+#include "accessed_bit.h"
 #include "acpi_mem.h"
 #include "iomem.h"
 #include "scan_ioctl.h"
@@ -28,8 +31,7 @@ using namespace std;
 
 extern "C" int init_acpi_mem(void);
 extern "C" bool cancel_delayed_work_sync(struct delayed_work *dwork);
-extern "C" bool queue_delayed_work(struct workqueue_struct *wq,
-    struct delayed_work *dwork, unsigned long delay);
+extern "C" bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay);
 
 class AccessTrackingTest : public ::testing::Test {
 protected:
@@ -69,7 +71,83 @@ TEST_F(AccessTrackingTest, node_page_count)
 }
 
 extern "C" void access_work_func(struct work_struct *work);
+TEST_F(AccessTrackingTest, access_work_func)
+{
+    struct access_pid ap = {};
+
+    ap.pid = 1;
+    ap.pid_type = SMAP_PID_VM;
+    ap.cur_times = 0;
+    ap.ntimes = 10;
+    ap_slot_add(&ap);
+    MOCKER(scan_accessed_bit_forward_vm).stubs().will(returnValue(0));
+    MOCKER(queue_delayed_work).stubs().will(returnValue(true));
+    access_work_func(&ap.scan_work.work);
+    EXPECT_EQ(1, ap.cur_times);
+
+    ap.ntimes = 1;
+    ap.type = STATISTIC_SCAN;
+    access_work_func(&ap.scan_work.work);
+    EXPECT_EQ(2, ap.cur_times);
+    atomic_set(&ap.slot->state, AP_SLOT_FREE);
+    ap.slot->ap = nullptr;
+    ap.slot->pid = 0;
+    refcount_set(&ap.slot->refs, 0);
+}
+
+extern "C" int access_walk_pagemap_prepare(struct access_pid *ap);
+extern "C" int scan_accessed_bit_forward_vm(struct access_pid *ap, int page_size);
+extern "C" int scan_accessed_bit_forward_mm(struct access_pid *ap, int page_size);
+extern "C" void ap_put_slot(struct ap_slot *slot);
 extern "C" int __init scan_init(void);
+TEST_F(AccessTrackingTest, scan_prepare_failure_stops_without_retry)
+{
+    struct access_pid ap = {};
+    struct ap_slot slot = {};
+    ap.pid = 123;
+    ap.type = NORMAL_SCAN;
+    ap.ntimes = 1;
+    ap.slot = &slot;
+    ap.freq_ready = true;
+    atomic_set(&slot.state, AP_SLOT_INUSE);
+
+    MOCKER(access_walk_pagemap_prepare).expects(once()).will(returnValue(-ENOMEM));
+    MOCKER(queue_delayed_work).expects(never());
+    MOCKER(complete).expects(once()).with(&ap.work_done);
+    MOCKER(ap_put_slot).expects(once());
+    access_work_func(&ap.scan_work.work);
+
+    EXPECT_EQ(0, ap.cur_times);
+    EXPECT_FALSE(ap.freq_ready);
+}
+
+TEST_F(AccessTrackingTest, scan_failure_stops_without_retry)
+{
+    MOCKER(scan_accessed_bit_forward_vm).expects(once()).will(returnValue(-EINVAL));
+    MOCKER(scan_accessed_bit_forward_mm).expects(once()).will(returnValue(-ENOMEM));
+    MOCKER(access_walk_pagemap_prepare).expects(never());
+    MOCKER(queue_delayed_work).expects(never());
+    MOCKER(complete).expects(exactly(2));
+    MOCKER(ap_put_slot).expects(exactly(2));
+
+    for (smap_pid_type pid_type : {SMAP_PID_VM, SMAP_PID_PROCESS}) {
+        struct access_pid ap = {};
+        struct ap_slot slot = {};
+        ap.pid = 123;
+        ap.pid_type = pid_type;
+        ap.type = NORMAL_SCAN;
+        ap.ntimes = 2;
+        ap.slot = &slot;
+        ap.freq_ready = true;
+        atomic_set(&slot.state, AP_SLOT_INUSE);
+
+        access_work_func(&ap.scan_work.work);
+
+        EXPECT_EQ(0, ap.cur_times);
+        EXPECT_FALSE(ap.freq_ready);
+    }
+}
+
 TEST_F(AccessTrackingTest, scan_init)
 {
     int ret;
@@ -89,6 +167,7 @@ TEST_F(AccessTrackingTest, scan_init)
 extern "C" void release_remote_ram(void);
 extern "C" int create_scan_workqueue(void);
 extern "C" void access_print_acpi_mem(void);
+extern "C" int smap_swap_init(void);
 TEST_F(AccessTrackingTest, scan_init_two)
 {
     MOCKER(init_acpi_mem).stubs().will(returnValue(0));
@@ -107,6 +186,7 @@ TEST_F(AccessTrackingTest, scan_init_two)
     MOCKER(scan_ioctl_init).stubs().will(returnValue(0));
     MOCKER(create_scan_workqueue).stubs().will(returnValue(0));
     MOCKER(access_print_acpi_mem).stubs();
+    MOCKER(smap_swap_init).stubs().will(returnValue(0));
     int ret = scan_init();
     EXPECT_EQ(0, ret);
     list_del(&seg->node);
@@ -122,6 +202,23 @@ TEST_F(AccessTrackingTest, scan_exit)
     MOCKER(release_remote_ram).stubs();
     MOCKER(reset_acpi_mem).stubs();
     scan_exit();
+}
+
+extern "C" bool smap_swap_has_room(void);
+TEST_F(AccessTrackingTest, smap_swap_has_room)
+{
+    // swap exhaustion: nr_swap_pages goes negative or hits 0; both must
+    // be refused, a negative count must not wrap into a huge positive
+    // (u64 cast) and flip the headroom guard to true. Then plenty of
+    // room: the guard passes.
+    MOCKER(get_nr_swap_pages)
+        .stubs()
+        .will(returnValue((long)0))
+        .then(returnValue((long)-1))
+        .then(returnValue((long)TOTAL_SWAP_PAGES));
+    EXPECT_EQ(false, smap_swap_has_room());
+    EXPECT_EQ(false, smap_swap_has_room());
+    EXPECT_EQ(true, smap_swap_has_room());
 }
 
 extern "C" ktime_t calc_time_us(ktime_t start_time);

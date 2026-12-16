@@ -92,6 +92,8 @@ list(APPEND TEST_SRC ${SMAP_SRC}/src/kernel/migrate/ham_tasks_mgr.c)
 
 # access_mmu
 list(APPEND TEST_SRC ${SMAP_SRC}/src/kernel/scan/access_mmu.c)
+# smap swap staging / swap-out worker
+list(APPEND TEST_SRC ${SMAP_SRC}/src/kernel/scan/smap_swap.c)
 # scan ioctl
 list(APPEND TEST_SRC ${SMAP_SRC}/src/kernel/scan/scan_ioctl.c)
 # scan
@@ -123,6 +125,7 @@ list(APPEND TEST_SRC ${SMAP_SRC}/src/user/manage/manage_numa.c)
 list(APPEND TEST_SRC ${SMAP_SRC}/src/user/manage/manage_remote.c)
 list(APPEND TEST_SRC ${SMAP_SRC}/src/user/manage/manage_grouped.c)
 list(APPEND TEST_SRC ${SMAP_SRC}/src/user/manage/manage_scan.c)
+list(APPEND TEST_SRC ${SMAP_SRC}/src/user/manage/adaptive_period.c)
 list(APPEND TEST_SRC ${SMAP_SRC}/src/user/manage/thread.c)
 list(APPEND TEST_SRC ${SMAP_SRC}/src/user/manage/thread_pool.c)
 list(APPEND TEST_SRC ${SMAP_SRC}/src/user/manage/device.c)

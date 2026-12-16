@@ -16,6 +16,7 @@
 #include "scan_main.h"
 #include "access_tracking_wrapper.h"
 #include "access_mmu.h"
+#include "iomem.h"
 
 #define PAGEMAP_WALK_SIZE (PMD_SIZE)
 #define PAGEMAP_WALK_MASK (PMD_MASK)
@@ -52,28 +53,77 @@ static inline pagemap_entry_t make_pme(u64 frame, u64 flags)
 	return (pagemap_entry_t){ .pme = (frame & PM_PFRAME_MASK) | flags };
 }
 
-static int calc_paddr_acidx(u64 paddr, int *nid, u64 *index)
-{
-	int page_size = is_access_hugepage() ? g_pagesize_huge : PAGE_SIZE;
-	if (is_paddr_local(paddr))
-		return calc_paddr_acidx_acpi(paddr, nid, index, page_size);
-	return calc_paddr_acidx_iomem(paddr, nid, index, page_size);
-}
-
-int add_to_bm_page(u64 paddr, struct access_pid *ap)
+int add_to_bm_page(u64 paddr, struct page *page, struct access_pid *ap)
 {
 	int nid, ret;
 	u64 acidx;
+	u8 freq;
+	bool first_hit;
+	int page_size = is_access_hugepage() ? g_pagesize_huge : PAGE_SIZE;
 
-	ret = calc_paddr_acidx(paddr, &nid, &acidx);
+	nid = page_to_nid(page);
+	if (unlikely(nid == NUMA_NO_NODE))
+		return -EINVAL;
+
+	if (nid < nr_local_numa)
+		ret = calc_paddr_acidx_acpi_known_nid(paddr, nid, &acidx,
+						      page_size);
+	else
+		ret = remote_ram_snapshot_paddr_acidx_known_nid(
+			ap->remote_snapshot, paddr, nid, &acidx, page_size);
+
 	if (ret)
 		return ret;
 
 	if (BIT_WORD(acidx) >= ap->bm_len[nid])
 		return -ERANGE;
 
-	/* Multiple VAs may be mapped to the same PA. So run test_bit firstly */
-	if (!_test_bit(acidx, ap->paddr_bm[nid])) {
+	/* Multiple VAs may be mapped to the same PA. So run test_bit firstly:
+	 * the bitmap is window-scoped (wiped and reallocated by
+	 * access_walk_pagemap_prepare() at the start of the final round), so
+	 * "not yet present" is the per-window first-hit marker. Cold
+	 * accounting below must honor it: cold duration accumulates in
+	 * seconds, once per scan cycle, on the final round (see
+	 * ap_cycle_cold_secs); hot pages reset it. Without the dedup a page
+	 * hit by N VAs would accumulate N cold seconds per scan cycle
+	 * instead of one and reach smap.l3.cold.threshold N times faster.
+	 * Gated by smap.swap.enable: with the switch off no swap activity
+	 * happens at all (counting, staging, swap-out). VM anon base pages
+	 * whose accumulated cold time reaches the configured swap period
+	 * are staged for kernel swap-out. A page cannot be staged twice:
+	 * staging requires mapcount==1 (one virtual address per pid) and
+	 * each pid owns its own buffer; a stage failure leaves the page
+	 * flags untouched, so the page keeps its accumulated duration and
+	 * is probed again next window.
+	 */
+	first_hit = !_test_bit(acidx, ap->paddr_bm[nid]);
+
+	freq = smap_page_freq_get(page);
+	if (first_hit && get_swap_enable() &&
+	    access_pid_cur_last_scanning(ap)) {
+		if (freq == 0) {
+			u8 period = smap_page_cold_period_add(
+				page, ap_cycle_cold_secs(ap));
+
+			if (ap->pid_type == SMAP_PID_VM &&
+			    period >= get_l3_cold_threshold()) {
+				if (smap_swap_stage(ap, page)) {
+					smap_page_cold_periods_reset(page);
+					return 0;
+				}
+			}
+			/* Staged pages belong to the swap worker now: the
+			 * early return keeps them out of the migration
+			 * candidacy bitmap entirely; a failed stage (buffer
+			 * full / capability off) falls through to the bitmap
+			 * with no page-flags compensation needed.
+			 */
+		} else {
+			smap_page_cold_periods_reset(page);
+		}
+	}
+
+	if (first_hit) {
 		__set_bit(acidx, ap->paddr_bm[nid]);
 		ap->page_num[nid]++;
 	}
@@ -136,20 +186,75 @@ static void set_pa_prior(struct access_pid *ap, u64 vaddr)
 	ap->info.priors[va_idx] = prior;
 }
 
-int add_to_bm_hugepage(u64 vaddr, u64 paddr, struct access_pid *ap)
+int add_to_bm_hugepage(u64 vaddr, struct page *page, struct access_pid *ap)
 {
 	int nid, ret;
 	u64 acidx;
+	u64 paddr;
+	u8 freq;
+	bool first_hit;
+	int page_size = is_access_hugepage() ? g_pagesize_huge : PAGE_SIZE;
 
-	ret = calc_paddr_acidx(paddr, &nid, &acidx);
+	paddr = page_to_phys(page);
+	nid = page_to_nid(page);
+	if (unlikely(nid == NUMA_NO_NODE))
+		return -EINVAL;
+
+	if (nid < nr_local_numa)
+		ret = calc_paddr_acidx_acpi_known_nid(paddr, nid, &acidx,
+						      page_size);
+	else
+		ret = remote_ram_snapshot_paddr_acidx_known_nid(
+			ap->remote_snapshot, paddr, nid, &acidx, page_size);
+
 	if (ret)
 		return ret;
 
 	if (BIT_WORD(acidx) >= ap->bm_len[nid]) {
 		return -ERANGE;
 	}
-	/* Multiple VAs may be mapped to the same PA. So run test_bit firstly */
-	if (!test_bit(acidx, ap->paddr_bm[nid])) {
+
+	/* Multiple VAs may be mapped to the same PA. So run test_bit firstly.
+	 * The bitmap is window-scoped, so "not yet present" is the per-window
+	 * first-hit marker: run cold accounting below once per PA per window
+	 * (same rationale as add_to_bm_page()). */
+	first_hit = !test_bit(acidx, ap->paddr_bm[nid]);
+
+	freq = smap_page_freq_get(page);
+	/*
+	 * Cold duration accumulates in seconds, once per scan cycle, on the
+	 * final round of the window. Gated by smap.swap.enable: with the
+	 * switch off none of the swap-related accounting runs.
+	 *
+	 * hugetlb capability gate is explicit here (hugetlb_swap_enabled,
+	 * probed from /proc/meminfo HugePages_Swap and delivered by the swap
+	 * config ioctl): if the running kernel cannot swap hugetlb folios,
+	 * 2M pages fall straight back to the migration bitmap and smap_swap
+	 * staging is never attempted. smap_swap_stage() re-checks the
+	 * capability defensively.
+	 */
+	if (first_hit && get_swap_enable() && smap_swap_hugetlb_enabled() &&
+	    access_pid_cur_last_scanning(ap)) {
+		if (freq == 0) {
+			u8 period = smap_page_cold_period_add(
+				page, ap_cycle_cold_secs(ap));
+
+			/* staged pages belong to the swap worker: the early
+			 * return keeps them out of the migration candidacy
+			 * bitmap; a failed stage needs no page-flags
+			 * compensation */
+			if (period >= get_l3_cold_threshold()) {
+				if (smap_swap_stage(ap, page)) {
+					smap_page_cold_periods_reset(page);
+					return 0;
+				}
+			}
+		} else {
+			smap_page_cold_periods_reset(page);
+		}
+	}
+
+	if (first_hit) {
 		set_bit(acidx, ap->paddr_bm[nid]);
 		ap->page_num[nid]++;
 	}
@@ -200,9 +305,8 @@ static bool is_page_ready_for_migrate(struct page *page)
 		return false;
 	}
 	if (!PageHuge(page)) {
-		if (!folio_try_get(page_folio(page))) {
+		if (!smap_try_get_page_folio(page))
 			return false;
-		}
 	}
 	return true;
 }
@@ -218,30 +322,40 @@ static int add_to_bm(unsigned long vaddr, pagemap_entry_t *pme,
 		goto inc_pm_pos;
 	paddr = PFN_PHYS(pfn);
 
+	page = pfn_to_online_page(pfn);
+	if (!page)
+		goto inc_pm_pos;
+
 	if (pm->mig_type == REMOTE_MIGRATE) {
-		page = pfn_to_online_page(pfn);
-		if (!page) {
-			goto inc_pm_pos;
-		}
 		pm->mig_info.page_cnt++;
 		if (!is_paddr_belong_remote_node(paddr,
 						 pm->mig_info.remote_nid)) {
 			goto inc_pm_pos;
 		}
 
-		if (!is_page_ready_for_migrate(page)) {
+		/*
+		 * Check capacity and hwpoison before is_page_ready_for_migrate():
+		 * it takes a folio reference for base pages, and the previous
+		 * order skipped full-array/hwpoison pages with that reference
+		 * still held, pinning them forever.
+		 */
+		if (pm->mig_info.mig_cnt >= pm->mig_info.folios_len)
+			goto inc_pm_pos;
+
+		if (is_page_hwpoison(page)) {
+			pr_err_ratelimited("unsupported page type: hwpoison\n");
 			goto inc_pm_pos;
 		}
 
-		if (pm->mig_info.mig_cnt < pm->mig_info.folios_len) {
-			pm->mig_info.folios[pm->mig_info.mig_cnt++] =
-				page_folio(page);
+		if (!is_page_ready_for_migrate(page)) {
+			goto inc_pm_pos;
 		}
+		pm->mig_info.folios[pm->mig_info.mig_cnt++] = page_folio(page);
 	} else {
 		if (is_access_hugepage())
-			add_to_bm_huge(vaddr, paddr, pm->ap);
+			add_to_bm_huge(vaddr, page, pm->ap);
 		else
-			add_to_bm_page(paddr, pm->ap);
+			add_to_bm_page(paddr, page, pm->ap);
 	}
 
 inc_pm_pos:
@@ -363,30 +477,35 @@ static void pos_to_addr(struct mm_struct *mm, unsigned long pos,
 	*vaddr = last_vaddr;
 }
 
+/*
+ * get_mm_by_pid - get the mm of @pid with an mm_users reference held
+ *
+ * Returns the mm (caller must mmput() it), NULL if the task has no mm,
+ * or an ERR_PTR. The previous version took an extra mmgrab() that no
+ * caller ever dropped, leaking one mm_count per scan round.
+ */
 struct mm_struct *get_mm_by_pid(pid_t pid)
 {
-	struct task_struct *task = get_pid_task(find_vpid(pid), PIDTYPE_PID);
-	struct mm_struct *mm = ERR_PTR(-ESRCH);
+	struct task_struct *task;
+	struct mm_struct *mm;
 	int err;
 
-	if (task) {
-		err = down_read_killable(&task->signal->exec_update_lock);
-		if (err) {
-			put_task_struct(task);
-			return ERR_PTR(err);
-		}
+	rcu_read_lock();
+	task = pid_task(find_vpid(pid), PIDTYPE_PID);
+	if (task)
+		get_task_struct(task);
+	rcu_read_unlock();
+	if (!task)
+		return ERR_PTR(-ESRCH);
 
-		mm = get_task_mm(task);
-		up_read(&task->signal->exec_update_lock);
+	err = down_read_killable(&task->signal->exec_update_lock);
+	if (err) {
 		put_task_struct(task);
-
-		if (!IS_ERR_OR_NULL(mm)) {
-			/* ensure this mm_struct can't be freed */
-			mmgrab(mm);
-			/* but do not pin its memory */
-			mmput(mm);
-		}
+		return ERR_PTR(err);
 	}
+	mm = get_task_mm(task);
+	up_read(&task->signal->exec_update_lock);
+	put_task_struct(task);
 
 	return mm;
 }
@@ -404,9 +523,7 @@ void walk_pid_pagemap(struct pagemapread *pm)
 	}
 	/* 获取mm_struct */
 	mm = get_mm_by_pid(pm->mig_info.pid);
-	if (IS_ERR(mm))
-		return;
-	if (!mm || !mmget_not_zero(mm))
+	if (IS_ERR_OR_NULL(mm))
 		return;
 	pm->len = PM_LEN;
 
@@ -439,6 +556,10 @@ void walk_pid_pagemap(struct pagemapread *pm)
 		}
 		mmap_read_unlock(mm);
 		svpfn = evpfn;
+		/* the mmap_lock is dropped between chunks: let others run */
+		cond_resched();
+		if (fatal_signal_pending(current))
+			break;
 	}
 	pagemap_time = calc_time_us(start_time);
 	pr_debug("walk pagemap of pid: %d took %lldus\n", pm->mig_info.pid,

@@ -11,12 +11,15 @@
 #include <linux/refcount.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
+#include <linux/ktime.h>
 
 #include "check.h"
 #include "scan_ioctl.h"
 #include "common.h"
 #include "drv_common.h"
 #include "kernel_common.h"
+#include "smap_page_flags.h"
+#include "smap_swap.h"
 
 #define MAX_PATH_LENGTH 64
 #define AP_PROCFS_DIR_LEN 32
@@ -78,6 +81,8 @@ struct vm_mapping_info {
 	u8 *priors;
 };
 
+struct remote_ram_snapshot;
+
 struct access_pid {
 	pid_t pid;
 	smap_pid_type pid_type;
@@ -87,12 +92,26 @@ struct access_pid {
 	u32 cur_times;
 	struct delayed_work scan_work;
 	struct completion work_done;
-	wait_queue_head_t wq; /* per-pid scan-complete poll wait queue */
+	/* Notify readers only after scanning and bitmap construction finish. */
+	wait_queue_head_t wq;
+	/* the struct is freed RCU-delayed after POLLFREE, see destroy_access_pid() */
+	struct rcu_head rcu;
 	bool freq_ready; /* window data ready for user-space consumption */
-	u32 scan_count[SMAP_MAX_NUMNODES];
-	size_t page_num[SMAP_MAX_NUMNODES];
-	size_t bm_len[SMAP_MAX_NUMNODES];
-	unsigned long *paddr_bm[SMAP_MAX_NUMNODES];
+	struct remote_ram_snapshot *remote_snapshot;
+	/* ---- cold-page swap-out staging (VM pids only) ----
+	 * Cold pages parked with a reference and drained to the swap device
+	 * by swap_work on the dedicated swap workqueue.
+	 */
+	struct smap_swap_buf *swap_buf;
+	struct work_struct swap_work;
+	/* Start of the current scan window: origin of the cold duration in
+	 * seconds accumulated into SMAP_COLD_PERIOD.
+	 */
+	ktime_t cycle_start;
+	u32 scan_count[MAX_NUMNODES];
+	size_t page_num[MAX_NUMNODES];
+	size_t bm_len[MAX_NUMNODES];
+	unsigned long *paddr_bm[MAX_NUMNODES];
 	struct list_head
 		node; /* used only for staging lists during add, not for ap_data */
 	struct vm_mapping_info info;
@@ -115,10 +134,11 @@ void access_remove_statistic_pid(int len,
 void destroy_access_pid(struct access_pid *elem);
 int init_access_pid(struct access_add_pid_payload *payload,
 		    struct access_pid **elem);
-int access_add_ham_pid(int len, struct access_add_pid_payload *payload);
+int access_add_ham_pid(int len, struct access_add_pid_payload *payload,
+		       u32 stride);
 int access_add_statistic_pid(int len, struct access_add_pid_payload *payload,
-			     int page_size);
-int access_add_pid(int len, struct access_add_pid_payload *payload);
+			     u32 stride, int page_size);
+int access_add_pid(int len, struct access_add_pid_payload *payload, u32 stride);
 void access_remove_pid(int len, struct access_remove_pid_payload *payload);
 void access_remove_all_pid(void);
 void change_ap_type(pid_t pid);
@@ -163,10 +183,21 @@ static inline bool access_pid_cur_last_scanning(struct access_pid *ap)
 	return ap->type == NORMAL_SCAN && ap->cur_times + 1 >= ap->ntimes;
 }
 
-/* First scan round = registration (no idle fallback); subsequent rounds = evidence. */
-static inline bool access_pid_is_first_scan(struct access_pid *ap)
+/*
+ * Seconds elapsed since the start of the current scan window (ceil-rounded):
+ * the per-cycle increment written into the SMAP_COLD_PERIOD field, so cold
+ * time accumulates in seconds. Defaults to 1 when the window origin is not
+ * recorded yet.
+ */
+static inline u8 ap_cycle_cold_secs(struct access_pid *ap)
 {
-	return ap->cur_times == 0;
+	u64 ms, secs;
+
+	if (!ap->cycle_start)
+		return 1;
+	ms = ktime_to_ms(ktime_sub(ktime_get(), ap->cycle_start));
+	secs = (ms + 999) / 1000; /* ceil to seconds */
+	return (u8)max_t(u64, 1, min_t(u64, secs, MAX_L3_COLD_THRESHOLD));
 }
 
 static inline void clear_vm_mapping(u8 *priors, u32 len)

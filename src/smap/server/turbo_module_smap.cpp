@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
+#include <cstdint>
 #include <fstream>
 
 #include "client/ulog.h"
@@ -29,6 +30,10 @@ using namespace turbo::smap::ulog;
 namespace turbo::smap {
 
 const std::string FILE_NAME = "/dev/shm/ubturbo_page_type.dat";
+
+// freq查询数组长度上限: 支持 8GB 的 4K 页虚机全量查询(8GB / 4KB = 2M 页),
+// 同时防止未校验 lengthIn 造成 GB 级分配
+constexpr uint32_t SMAP_QUERY_FREQ_LENGTH_MAX = 2U * 1024 * 1024;
 
 constexpr const char *LIB_SMAP_PATH = "/usr/lib64/libsmap.so";
 
@@ -353,7 +358,7 @@ RetCode SmapQueryFreqHandler(const TurboByteBuffer &inputBuffer, TurboByteBuffer
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] SmapQueryFreqHandler DecodeRequest error " << ret;
         return TURBO_ERROR;
     }
-    if (lengthIn == 0) {
+    if (lengthIn == 0 || lengthIn > SMAP_QUERY_FREQ_LENGTH_MAX) {
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] SmapQueryFreqHandler invalid lengthIn " << lengthIn;
         return TURBO_ERROR;
     }
@@ -505,7 +510,7 @@ RetCode SmapQueryRemoteNumaFreqHandler(const TurboByteBuffer &inputBuffer, Turbo
         return TURBO_ERROR;
     }
     // len 上限与客户端 SDK 侧校验保持一致，防止超大值 VLA 导致栈溢出
-    if (len == 0 || len > REMOTE_NUMA_BITS) {
+    if (len == 0 || len > SMAP_MAX_NUMNODES) {
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] SmapQueryRemoteNumaFreqHandler invalid len " << len;
         delete[] numa;
         return TURBO_ERROR;

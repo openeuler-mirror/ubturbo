@@ -460,6 +460,7 @@ bool RmrsSmapHelper::GetMigrateOutMsgByMemSize(MigrateOutMsg &migrateOutMsg, std
         migrateOutMsg.payload[i].inner[indexOfPayloadInner].destNid = static_cast<int>(remoteNumaIdList[i]);
         migrateOutMsg.payload[i].count = 1;
         migrateOutMsg.payload[i].pid = pidList[i];
+        migrateOutMsg.payload[i].srcNid = -1; // 不指定迁出源节点，由smap自行选择
         migrateOutMsg.payload[i].inner[indexOfPayloadInner].ratio = 0;
         migrateOutMsg.payload[i].inner[indexOfPayloadInner].memSize = memSizeList[i];
         migrateOutMsg.payload[i].inner[indexOfPayloadInner].migrateMode = MIG_MEMSIZE_MODE;

@@ -22,12 +22,18 @@
 #define MAX_MIGRATION_GROUP_NUM 8
 #endif
 #ifndef MAX_GROUP_LOCAL_NUMA
-#define MAX_GROUP_LOCAL_NUMA LOCAL_NUMA_NUM
+#define MAX_GROUP_LOCAL_NUMA 8
 #endif
 #ifndef MAX_GROUP_REMOTE_NUMA
-#define MAX_GROUP_REMOTE_NUMA REMOTE_NUMA_NUM
+#define MAX_GROUP_REMOTE_NUMA 18
 #endif
-#define MAX_PAIR_TARGET_COUNT (MAX_4K_PROCESSES_CNT * LOCAL_NUMA_NUM * REMOTE_NUMA_NUM)
+/*
+ * Pair plan space is capped by the grouped client configuration (8 × 18 = 144
+ * pairs per process × MAX_4K processes).  This is a compilation cap for the
+ * calloc'd plan array; the actual number of active pairs at runtime is bounded
+ * by nrLocalNuma × g_nrRemote.
+ */
+#define MAX_PAIR_TARGET_COUNT (MAX_4K_PROCESSES_CNT * MAX_GROUP_LOCAL_NUMA * MAX_GROUP_REMOTE_NUMA)
 #define MAX_RES_LEN 4
 #define PAGE_SHIFT 12
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
@@ -56,7 +62,6 @@
 
 #define MMAP_TYPE_STRING_LEN 20
 
-#define STRATEGY_CONFIG_PATH "/opt/ubturbo/conf/smap/period.config"
 #define DEFAULT_NMEMB 1
 #define MAX_MIGRATE_BACK_WAIT_TIME 60
 #define MIGRATE_BACK_CHECK_PERIOD 1000
@@ -78,7 +83,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-extern EnvAtomic g_forbiddenNodes[MAX_NODES];
+/* 单例全局按绝对上界静态定维（内核 MAX_NUMNODES 数组同款双轨），运行期以 GetNumaCap() 为界 */
+extern EnvAtomic g_forbiddenNodes[SMAP_NODE_CAP_LIMIT];
+extern int g_remoteNids[SMAP_NODE_CAP_LIMIT];
+extern int g_nrRemote;
 
 #define NODE_FORBIDDEN_USER (1 << 0)
 #define NODE_FORBIDDEN_MIGBACK_DONE (1 << 1)
@@ -183,7 +191,7 @@ typedef struct {
 typedef struct {
     /* Runtime-only grouped policy staged while the active policy is migrating. */
     bool valid;
-    uint32_t nodeBitmap;
+    NumaBitmap nodeBitmap;
     GroupMigrationPolicy policy;
 } PendingGroupMigrationPolicy;
 
@@ -221,12 +229,12 @@ typedef struct {
 
 typedef struct {
     uint32_t nrPage; // 进程使用的page数量
-    uint32_t nrPages[MAX_NODES]; // 进程在近远端使用的page数量
+    uint32_t nrPages[SMAP_NODE_CAP_LIMIT]; // 进程在近远端使用的page数量
 } WalkPage;
 
 typedef struct {
-    uint32_t cpuMask[LOCAL_NUMA_NUM]; // CPU绑定情况
-    uint32_t numaNodes; // numa bitmap: 0-unused, 1-used
+    uint32_t cpuMask[SMAP_NODE_CAP_LIMIT]; // CPU绑定情况
+    NumaBitmap numaNodes; // numa bitmap: 0-unused, 1-used
 } NumaAttribute;
 
 /*
@@ -245,8 +253,9 @@ typedef struct {
  */
 typedef struct {
     MigrateMode migrateMode;
+    int sourceLocalNid;
     uint32_t count;
-    ProcessRemoteTarget targets[REMOTE_NUMA_NUM];
+    ProcessRemoteTarget targets[SMAP_MAX_NUMNODES];
 } ProcessTargetConfig;
 
 typedef struct {
@@ -255,7 +264,7 @@ typedef struct {
     uint32_t residentLocalMask;
     uint32_t affinityLocalMask;
     uint32_t affinityRefreshElapsedMs;
-    uint32_t accountLocalMask[REMOTE_NUMA_NUM];
+    uint32_t accountLocalMask[SMAP_NODE_CAP_LIMIT];
     bool affinityValid;
     bool affinitySampled;
 } ManagedLocalState;
@@ -277,21 +286,21 @@ typedef struct {
 typedef struct {
     int nrLocalNuma;
     uint64_t pageSizeKB;
-    uint32_t capacityLocalMask[REMOTE_NUMA_NUM];
+    uint32_t capacityLocalMask[SMAP_MAX_NUMNODES];
 } PairRequestContext;
 
 typedef struct {
     uint64_t managedTotalPages;
     /* Original aggregate request derived from ProcessTargetConfig. */
-    uint64_t requestedRemotePages[REMOTE_NUMA_NUM];
+    uint64_t requestedRemotePages[SMAP_MAX_NUMNODES];
     /* Aggregate request limited only by the process's managed pages. */
-    uint64_t effectiveRemotePages[REMOTE_NUMA_NUM];
+    uint64_t effectiveRemotePages[SMAP_MAX_NUMNODES];
     /*
      * Portion of effectiveRemotePages that cannot currently be assigned to
      * any eligible local -> remote Pair. The aggregate request remains in
      * ProcessTargetConfig and can be assigned when Pair eligibility returns.
      */
-    uint64_t unassignedRequestedPages[REMOTE_NUMA_NUM];
+    uint64_t unassignedRequestedPages[SMAP_MAX_NUMNODES];
 } PairRequestSummary;
 
 /* Runtime-only migration decision for one local-to-remote pair. */
@@ -299,7 +308,6 @@ typedef struct {
     pid_t pid;
     int localNid;
     int remoteNid;
-    int remoteIndex;
     uint32_t targetPages;
     uint32_t actualPages;
     uint32_t demotePages;
@@ -310,9 +318,9 @@ typedef struct {
 /* Per-cycle destination-node budget shared by all processes and Pairs. */
 typedef struct {
     int nrLocalNuma;
-    uint64_t freePages[MAX_NODES];
-    uint64_t safetyReservePages[MAX_NODES];
-    uint64_t plannedPages[MAX_NODES];
+    uint64_t freePages[SMAP_MAX_NUMNODES];
+    uint64_t safetyReservePages[SMAP_MAX_NUMNODES];
+    uint64_t plannedPages[SMAP_MAX_NUMNODES];
 } PairPlanContext;
 
 /* Per-cycle migration budget shared by all Pairs of one process. */
@@ -326,40 +334,73 @@ typedef struct {
     /*
      * Pair-level compatibility fields generated from ProcessTargetConfig.
      * They are runtime state, not the source of the user-requested target.
+     *
+     * 下标约定：第一维为本地 nid（[0, nrLocalNuma)）；第二维统一为远端绝对 nid
+     * （[nrLocalNuma, SMAP_MAX_NUMNODES)）。迁移量按方向拆为两个矩阵：
+     * nrMigratePages[l][r] 为 demote+swap（l→r）迁移量；nrMigrateBackPages[l][r]
+     * 为 promote+swap（r→l）迁移量；两矩阵第一维均按 nrLocalNuma 分配。
+     *
+     * 存储：以下二维数组为行主序扁平存储（T *），行跨度 = 运行期 cap（列向内存
+     * 随 cap 收敛），一律经 node_matrix.h 的 NM_AT/NM_ROW 宏访问；分配尺寸为
+     * nrLocalNuma × GetNumaCap()。
      */
-    double initRemoteMemRatio[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM];
-    uint64_t memSize[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM];
-    uint32_t allocRemoteNrPages[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM]; // 根据账本计算的，各本地numa对应的远端page的数量
-    uint32_t nrPagesPerLocalNuma[LOCAL_NUMA_NUM]; // 根据账本计算的，各本地numa可支配的内存
-    double l2RemoteMemRatio[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM];
-    double l3RemoteMemRatio[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM];
-    uint32_t nrMigratePages[MAX_NODES][MAX_NODES]; // 水线场景：消减后的迁移量；密度场景：接口设置的比例
-    uint32_t remoteNrPagesAfterMigrate[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM]; // 迁移后记录账本
-    MigrateDirection dir[MAX_NODES]; // 算法决策各numa的迁出的方向 demote/promote/swap
-    UbBwRestrictType ubBwRestrict[MAX_NODES]; // 各NUMA的UB带宽限制策略
+    double *initRemoteMemRatio;
+    uint64_t *memSize;
+    uint32_t *allocRemoteNrPages; // 根据账本计算的，各本地numa对应的远端page的数量
+    uint32_t nrPagesPerLocalNuma[SMAP_NODE_CAP_LIMIT]; // 根据账本计算的，各本地numa可支配的内存
+    double *l2RemoteMemRatio;
+    double *l3RemoteMemRatio;
+    uint32_t *nrMigratePages; // 水线场景：消减后的迁移量（demote 方向）；密度场景：接口设置的比例
+    uint32_t *nrMigrateBackPages; // 水线场景：消减后的迁移量（promote 方向）
+    uint32_t *remoteNrPagesAfterMigrate; // 迁移后记录账本
+    MigrateDirection dir[SMAP_NODE_CAP_LIMIT]; // 算法决策各numa的迁出的方向 demote/promote/swap
+    UbBwRestrictType ubBwRestrict[SMAP_NODE_CAP_LIMIT]; // 各NUMA的UB带宽限制策略
     SeparateParam separateParam;
 } StrategyAttribute;
 
 typedef struct {
     uint32_t scanTime;
     ScanType scanType; // 标识添加进程组件 HAM/普通冷热
-    uint64_t actcLen[MAX_NODES];
-    ActcData *actcData[MAX_NODES]; // actc数据，按nid偏移指向同一连续缓冲区，第一个非空即缓冲区起始
-    ActCount actCount[MAX_NODES]; // 统计数据
-    uint32_t selectedBuckets[MAX_NODES][FREQ_BUCKETS_SIZE]; // 已选频次为freq的页面数
+    uint64_t actcLen[SMAP_NODE_CAP_LIMIT];
+    ActcData *actcData[SMAP_NODE_CAP_LIMIT]; // actc数据，按nid偏移指向同一连续缓冲区，第一个非空即缓冲区起始
+    ActCount *actCount; // 统计数据，行数=运行期cap（InitProcessAttrArrays 堆分配，[nid] 绝对nid下标）
+    uint32_t (*selectedBuckets)[FREQ_BUCKETS_SIZE]; // 已选频次为freq的页面数
 } ScanAttribute;
 
 typedef struct {
     MmapType mmapType; // 内存映射模式SHARED/PRIVATE
 } VMPidAttribute;
 
+/* Aggregates use the existing user-space freq, including its existing prior/hardware semantics. */
+typedef struct {
+    uint64_t localHotPages;
+    uint64_t remoteHotPages;
+    uint64_t localFreq;
+    uint64_t remoteFreq;
+    double remoteHotRatio;
+    double remoteFreqRatio;
+} PeriodFeedback;
+
+typedef struct {
+    uint32_t appliedScan;
+    uint32_t appliedMigrate;
+    double previousRatio;
+    bool previousValid;
+    bool appliedAdaptive;
+    bool slow;
+} AdaptivePeriod;
+
 struct ProcessAttribute {
     PidType type; // VM/PID
     pid_t pid;
     enum ProcessState state;
     uint32_t scanTime;
-    uint32_t duration; // scanType为统计模式时记录统计时长
+    uint32_t duration; // HAM_SCAN和STATISTIC_SCAN模式下的扫描时长，单位秒
+    uint32_t migPeriod; // 仅NORMAL_SCAN模式生效，进程迁移周期，单位毫秒
     ScanType scanType; // 标识添加进程组件
+    AdaptivePeriod adaptivePeriod;
+    PeriodFeedback periodFeedback;
+    bool periodFeedbackReady; // Only a freshly read complete window may drive adaptation.
     time_t scanStart;
     SceneInfo sceneInfo; // 场景：轻载/重载/稳态/非稳态，扫描周期等
     MigrateMode migrateMode; // 内存迁移模式，按照比例或是大小
@@ -377,7 +418,7 @@ struct ProcessAttribute {
     struct { // 迁移相关参数
         int nid;
         uint64_t memSize; // 迁移内存大小,单位为KB
-    } migrateParam[REMOTE_NUMA_NUM];
+    } migrateParam[SMAP_MAX_NUMNODES];
     ProcessTargetConfig targetConfig;
     ProcessTargetConfig pendingTargetConfig;
     bool pendingTargetConfigValid;
@@ -414,6 +455,9 @@ enum {
  * - add: CAS FREE->RESERVED 抢槽，填元数据后发布 INUSE
  * - remove: CAS INUSE->REMOVING 摘除，释放自身引用；引用归零由最后使用者回收
  * - 读路径无锁扫描槽位，命中后取引用 + 加本 pid attrLock 读写
+ * - freq_query 等待语义：IPC 线程注册 FreqWaiter 到 freqWaiters 链表后 sem_wait；
+ *   scan worker 在 BuildPidData 填充完成后持 attrLock 遍历链表 copy+post。
+ *   actcData 全程由 scan worker 单线程访问，IPC 线程不碰，无 UAF 无锁。
  * aligned(64) 避免多槽位假共享。
  */
 struct PidSlot {
@@ -422,6 +466,7 @@ struct PidSlot {
     ProcessAttr *attr;
     EnvAtomic refs;
     EnvMutex attrLock;
+    struct FreqWaiter *freqWaiters; /* freq_query 等待者链表，attrLock 保护 */
     int memFreqFd; /* epoll 监听的 /proc/smap/<pid>/mem_freq fd，-1 未注册 */
     EnvAtomic eventEnqueued; /* 事件驱动的同pid去重：派发中置1，worker完成复位 */
 } __attribute__((aligned(64)));
@@ -509,14 +554,16 @@ struct RemoteNumaUsedInfo {
 
 struct RemoteNumaInfo {
     EnvMutex lock;
-    uint64_t privateSize[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM];
-    uint64_t sharedSize[REMOTE_NUMA_NUM];
-    struct RemoteNumaUsedInfo usedInfo[REMOTE_NUMA_NUM];
-    struct RemoteNumaUsedInfo privateUsedInfo[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM];
-    /* 事件驱动流水的在途预扣账本（页，per local→remote 对）：规划时预扣、
+    /* privateSize/privateUsedInfo/privateInFlight：第一维为本地 nid（[0, nrLocalNuma)），
+     * 第二维为远端绝对 nid。行主序扁平存储（T *），行跨度 = 运行期 cap，经 NM_AT/NM_ROW 宏访问 */
+    uint64_t *privateSize;
+    uint64_t sharedSize[SMAP_NODE_CAP_LIMIT];
+    struct RemoteNumaUsedInfo usedInfo[SMAP_NODE_CAP_LIMIT];
+    struct RemoteNumaUsedInfo *privateUsedInfo;
+    /* 事件驱动流水的在途预扣账本（页，per local→远端绝对 nid 对）：规划时预扣、
      * 结算释放；重建函数 Clear/CalRemoteMemUsed 不触碰，由 acquire/settle
      * 成对维护；每远端合计在快照内按列汇总计算 */
-    uint64_t privateInFlight[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM];
+    uint64_t *privateInFlight;
 };
 
 struct UbBwMonitor {
@@ -573,8 +620,8 @@ struct ProcessManager {
 
 struct ProcessMemBitmap {
     pid_t pid;
-    size_t nrPages[MAX_NODES];
-}; /* 同时作为SMAP_ACCESS_WALK_PAGEMAP的传输结构，须与内核struct smap_pid_page_num布局对齐 */
+    size_t nrPages[SMAP_MAX_NUMNODES];
+}; /* 同时作为SMAP_ACCESS_WALK_PAGEMAP的传输结构，按 ABI 定宽 SMAP_MAX_NUMNODES 与内核布局对齐 */
 
 typedef struct {
     pid_t pid;
@@ -587,7 +634,7 @@ typedef struct {
         int ratio;
         uint64_t memSize;
         MigrateMode migrateMode;
-    } numaParam[REMOTE_NUMA_NUM];
+    } numaParam[SMAP_MAX_NUMNODES];
     bool targetConfigValid;
     bool ignoreRemoteCapacity;
     ProcessTargetConfig targetConfig;
@@ -606,8 +653,31 @@ int CopyProcessTargetConfig(ProcessTargetConfig *dest, const ProcessTargetConfig
 bool RemoveProcessRemoteTarget(ProcessTargetConfig *config, int remoteNid);
 int MoveProcessRemoteTarget(ProcessTargetConfig *config, int srcNid, int destNid, uint64_t memSizeKB, int ratio);
 const ProcessRemoteTarget *FindProcessRemoteTarget(const ProcessTargetConfig *config, int remoteNid);
-int RemoteNidToIndex(int remoteNid, int nrLocalNuma, int *remoteIndex);
 void InitProcessMigrationTargetState(ProcessAttr *attr);
+
+/*
+ * ProcessAttr 内嵌二维指针成员的生命周期管理：
+ * - InitProcessAttrArrays: 在 ProcessAttr 创建后分配 strategyAttr/scanAttr 二维数组
+ *   （strategyAttr 的 [local][remote] 数组第一维按 nrLocalNuma 分配；scanAttr 的
+ *   selectedBuckets 以绝对 nid 为下标，第一维按 SMAP_MAX_NUMNODES 分配）
+ * - FreeProcessAttrArrays: 释放上述数组（幂等，重复调用安全）
+ * - CloneProcessAttrArrays: 浅拷贝出的 ProcessAttr 共享源数组指针，调用本函数
+ *   替换为独立深拷贝，避免候选配置写入污染 active 状态；失败时回收已克隆数组
+ *   并将 dst 数组指针全部置空，调用方直接丢弃 dst 即可
+ * - CopyProcessAttrArrays: 将 src 的配置类数组内容拷贝到 dst 已分配的数组
+ *   （指针相同则跳过）；运行期账本/计划矩阵不拷贝，避免候选陈旧副本覆盖 active
+ */
+int InitProcessAttrArrays(ProcessAttr *attr);
+void FreeProcessAttrArrays(ProcessAttr *attr);
+int CloneProcessAttrArrays(ProcessAttr *dst, const ProcessAttr *src);
+void CopyProcessAttrArrays(ProcessAttr *dst, const ProcessAttr *src);
+
+/*
+ * 分配 remoteNumaInfo 的 privateSize/privateUsedInfo 二维数组（第一维按
+ * nrLocalNuma）。必须在 InitTrackingDev 探测到 nrLocalNuma 之后调用。
+ */
+int InitRemoteNumaInfoArrays(void);
+
 int ProcessManagerInit(uint32_t pageType);
 
 int DestroyProcessManager(void);
@@ -634,7 +704,7 @@ int ReadCmdlineByPid(pid_t pid, char *buf, int len);
 
 int VMPreprocess(pid_t pid, ProcessAttr *attr);
 
-int SetProcessLocalNuma(pid_t pid, uint32_t *nodeBitmap, bool hugeFlag);
+int SetProcessLocalNuma(pid_t pid, NumaBitmap *nodeBitmap, bool hugeFlag);
 int SetLocalNumaByCpu(pid_t pid, uint32_t *nodeBitmap);
 
 int PrepareProcessManageCandidate(ProcessParam *param, PidType type, ProcessManageCandidate *candidate);
@@ -644,8 +714,8 @@ int ProcessAddManage(ProcessParam *param);
 int UpdateManagedProcessTrackingMode(ProcessAttr *attr, ScanType scanType, uint32_t scanTime, uint32_t duration);
 int ConfigureMigrationTargets(ProcessAttr *attr, const ProcessTargetConfig *config);
 int ApplyPendingMigrationTargets(ProcessAttr *attr);
-int ProcessAddGroupedManage(pid_t pid, uint32_t nodeBitmap, const GroupMigrationPolicy *policy);
-int ProcessSetPendingGroupedManage(pid_t pid, uint32_t nodeBitmap, const GroupMigrationPolicy *policy);
+int ProcessAddGroupedManage(pid_t pid, const NumaBitmap *nodeBitmap, const GroupMigrationPolicy *policy);
+int ProcessSetPendingGroupedManage(pid_t pid, const NumaBitmap *nodeBitmap, const GroupMigrationPolicy *policy);
 int ApplyPendingGroupedPolicy(ProcessAttr *attr);
 
 void CheckAndRemoveInvalidProcess(void);
@@ -667,9 +737,11 @@ int BuildPairRequestedTargets(const ProcessAttr *attr, const PairRequestContext 
                               size_t targetCap, size_t *targetCnt, PairRequestSummary *summary);
 
 /* 为 per-pid 流水构建 PairRequestContext 的容量 mask。 */
-void BuildPairCapacityLocalMasks(struct ProcessManager *manager, const ProcessAttr *attr,
-                                 PairRequestContext *context);
+void BuildPairCapacityLocalMasks(struct ProcessManager *manager, const ProcessAttr *attr, PairRequestContext *context);
 int BuildAllPairTargets(struct ProcessManager *manager, PairTarget targets[], size_t targetCap, size_t *targetCnt);
+/* 调用方持有 remoteNumaInfo.lock；仲裁所有 PID，仅返回指定 PID 的目标。 */
+int BuildPidArbitratedTargetsLocked(struct ProcessManager *manager, pid_t pid, PairTarget targets[], size_t targetCap,
+                                    size_t *targetCnt);
 int BuildAllPairPlanInputs(struct ProcessManager *manager, PairPlan plans[], size_t planCap, size_t *planCnt,
                            PairPidBudget pidBudgets[], size_t pidBudgetCap, size_t *pidBudgetCnt);
 int BuildAllPairPlanInputsForState(struct ProcessManager *manager, PairPlan plans[], size_t planCap, size_t *planCnt,
@@ -679,6 +751,18 @@ int BuildAllPairPlanInputsForState(struct ProcessManager *manager, PairPlan plan
 int SetRemoteNumaInfo(int srcNid, int destNid, uint64_t size);
 
 struct ProcessManager *GetProcessManager(void);
+
+/* 内核节点空间上限（cap）：初始化链路经 Mems_allowed 打印宽度解析写入后只读，
+ * 缺省 SMAP_MAX_NUMNODES；节点维度一律引用 GetNumaCap()，禁止新增编译期定维。
+ * GetNumaCap() 为 numa_nodes.h 中的 inline 访问器（读 g_numaCap） */
+void SetNumaCap(uint32_t cap);
+
+/* 解析 /proc/self/status 中 Mems_allowed 位图行的打印宽度获取内核编译期上限
+ * MAX_NUMNODES（内核经 %*pb 按 MAX_NUMNODES 零填充输出，宽度即编译期宽度）。
+ * 只取宽度不取值：值是 cpuset 允许集，与上限语义无关；不得 trim 前导零。
+ * 解析失败时 *cap 置为 SMAP_NODE_CAP_LIMIT 供调用方保守回退（安全不拒启） */
+int32_t ParseNodeCapFromLine(const char *line, uint32_t *cap);
+int32_t GetNodeCapFromStatus(uint32_t *cap);
 
 unsigned long GetPidNrPages(pid_t pid);
 
@@ -697,6 +781,8 @@ bool CheckReadyMigrateBack(int destNid);
 RunMode GetRunMode(void);
 void SetRunMode(RunMode runMode);
 
+/* NORMAL_SCAN: enabled file configuration > PID attributes > fixed defaults. */
+void GetProcessPeriods(const ProcessAttr *attr, uint32_t *scanTime, uint32_t *migPeriod);
 void PidSlotInit(struct ProcessManager *manager);
 void PidSlotDestroy(struct ProcessManager *manager);
 int PidSlotAdd(struct ProcessManager *manager, ProcessAttr *attr);
@@ -715,7 +801,7 @@ static inline ProcessAttr *PidSlotAttr(struct PidSlot *s)
 
 static inline bool IsNodeInvalid(int nid)
 {
-    return nid < 0 || nid >= MAX_NODES;
+    return nid < 0 || nid >= (int)GetNumaCap();
 }
 
 static inline bool IsDestNodeInvalid(int nid)
@@ -801,10 +887,10 @@ int ChangePidRemoteByPid(struct MigPidRemoteNumaIoctlMsg *msg);
 
 bool MigOutIsDone(ProcessAttr *attr, bool *isMultiNumaPid);
 FILE *OpenNumaMaps(pid_t pid);
-int GetPidNumaPagesFromNumaMaps(pid_t pid, uint64_t numaPages[MAX_NODES], bool onlyHuge);
+int GetPidNumaPagesFromNumaMaps(pid_t pid, uint64_t numaPages[SMAP_MAX_NUMNODES], bool onlyHuge);
 /* 返回 1 表示使用大页，0 表示未使用大页，-ESRCH 表示进程不存在（numa_maps 打开为 ENOENT/ESRCH，或读取结束时已无法再次打开） */
 int IsPidUsingHugePages(pid_t pid);
-int InitGroupedUsedPages(pid_t pid, GroupMigrationPolicy *policy, const uint64_t numaPages[MAX_NODES]);
+int InitGroupedUsedPages(pid_t pid, GroupMigrationPolicy *policy, const uint64_t numaPages[SMAP_MAX_NUMNODES]);
 
 void UpdateRemoteNumaCriticalErr(void);
 bool IsRemoteNumaCriticalErr(int nid);
@@ -862,17 +948,18 @@ static inline int GetCurrentMaxNrPid(void)
 /* L1 numaNodes helper functions */
 static inline int GetAttrL1(ProcessAttr *attr)
 {
-    return GetL1(attr->numaAttr.numaNodes);
+    return NumaGetFirstL1(&attr->numaAttr.numaNodes, GetNrLocalNuma());
 }
 
 static inline bool EqualToAttrL1(ProcessAttr *attr, int nid)
 {
-    return EqualToL1(attr->numaAttr.numaNodes, nid);
+    int nrLocal = GetNrLocalNuma();
+    return NumaInL1(&attr->numaAttr.numaNodes, nid, nrLocal) && NumaGetL1Count(&attr->numaAttr.numaNodes, nrLocal) == 1;
 }
 
 static inline bool InAttrL1(ProcessAttr *attr, int nid)
 {
-    return InL1(attr->numaAttr.numaNodes, nid);
+    return NumaInL1(&attr->numaAttr.numaNodes, nid, GetNrLocalNuma());
 }
 
 static inline bool NotInAttrL1(ProcessAttr *attr, int nid)
@@ -901,38 +988,35 @@ static inline ActcData *GetL1ActcData(ProcessAttr *attr)
 /* L2 numaNodes helper functions */
 static inline int GetAttrL2(ProcessAttr *attr)
 {
-    int offset = LOCAL_NUMA_BITS - GetNrLocalNuma();
-    return GetL2(attr->numaAttr.numaNodes) - offset;
+    return NumaGetFirstL2(&attr->numaAttr.numaNodes, GetNrLocalNuma());
 }
 
 static inline void SetAttrL2(ProcessAttr *attr, int nid)
 {
-    int offset = LOCAL_NUMA_BITS - GetNrLocalNuma();
-    SetL2(&attr->numaAttr.numaNodes, nid + offset);
+    NumaClearL2(&attr->numaAttr.numaNodes, GetNrLocalNuma());
+    NumaBitmapSet(&attr->numaAttr.numaNodes, nid);
 }
 
 static inline void AddAttrL2(ProcessAttr *attr, int nid)
 {
-    int offset = LOCAL_NUMA_BITS - GetNrLocalNuma();
-    AddL2(&attr->numaAttr.numaNodes, nid + offset);
+    NumaBitmapSet(&attr->numaAttr.numaNodes, nid);
 }
 
-static inline void SetL2ByNid(uint32_t *nodes, int nid)
+static inline void SetL2ByNid(NumaBitmap *nodes, int nid)
 {
-    int offset = LOCAL_NUMA_BITS - GetNrLocalNuma();
-    SetL2(nodes, nid + offset);
+    NumaClearL2(nodes, GetNrLocalNuma());
+    NumaBitmapSet(nodes, nid);
 }
 
-static inline void AddL2ByNid(uint32_t *nodes, int nid)
+static inline void AddL2ByNid(NumaBitmap *nodes, int nid)
 {
-    int offset = LOCAL_NUMA_BITS - GetNrLocalNuma();
-    AddL2(nodes, nid + offset);
+    NumaBitmapSet(nodes, nid);
 }
 
 static inline bool EqualToAttrL2(ProcessAttr *attr, int nid)
 {
-    int offset = LOCAL_NUMA_BITS - GetNrLocalNuma();
-    return EqualToL2(attr->numaAttr.numaNodes, nid + offset);
+    int nrLocal = GetNrLocalNuma();
+    return NumaInL2(&attr->numaAttr.numaNodes, nid, nrLocal) && NumaGetL2Count(&attr->numaAttr.numaNodes, nrLocal) == 1;
 }
 
 static inline bool NotEqualToAttrL2(ProcessAttr *attr, int nid)
@@ -942,8 +1026,7 @@ static inline bool NotEqualToAttrL2(ProcessAttr *attr, int nid)
 
 static inline bool InAttrL2(ProcessAttr *attr, int nid)
 {
-    int offset = LOCAL_NUMA_BITS - GetNrLocalNuma();
-    return InL2(attr->numaAttr.numaNodes, nid + offset);
+    return NumaInL2(&attr->numaAttr.numaNodes, nid, GetNrLocalNuma());
 }
 
 static inline bool NotInAttrL2(ProcessAttr *attr, int nid)
@@ -977,7 +1060,8 @@ static inline bool IsNumaMapLineHuge(char *line)
 
 static inline bool IsMultiNumaVm(ProcessAttr *process)
 {
-    return process->type == VM_TYPE && (process->remoteNumaCnt > 1 || GetL1Count(process->numaAttr.numaNodes) > 1);
+    return process->type == VM_TYPE &&
+           (process->remoteNumaCnt > 1 || NumaGetL1Count(&process->numaAttr.numaNodes, GetNrLocalNuma()) > 1);
 }
 
 bool IsMemoryLow(pid_t pid);

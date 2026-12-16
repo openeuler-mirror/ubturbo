@@ -33,8 +33,8 @@ static int dup_task(unsigned long long task_id, struct list_head *head)
 	return NORMAL_ID;
 }
 
-static struct migrate_back_task *find_task_by_id_locked(
-	unsigned long long task_id)
+static struct migrate_back_task *
+find_task_by_id_locked(unsigned long long task_id)
 {
 	struct migrate_back_task *t;
 
@@ -66,7 +66,8 @@ static int wait_migrate_back_result(unsigned long long task_id)
 	left = wait_for_completion_timeout(
 		&t->done, msecs_to_jiffies(MIGBACK_SYNC_WAIT_MS));
 	spin_lock(&migrate_back_task_lock);
-	status = find_task_by_id_locked(task_id) == t ? (int)t->status : MB_TASK_DONE;
+	status = find_task_by_id_locked(task_id) == t ? (int)t->status
+						      : MB_TASK_DONE;
 	spin_unlock(&migrate_back_task_lock);
 	kref_put(&t->ref, migrate_back_task_release);
 
@@ -175,14 +176,14 @@ static int check_migrate_back_msg(struct migrate_back_msg *mb_msg)
 	for (i = 0; i < mb_msg->count; i++) {
 		struct migrate_back_payload *p = &(mb_msg->payload[i]);
 		if (is_node_invalid(p->src_nid)) {
-			pr_err("invalid source node: %d of %dth message\n", i,
-			       p->src_nid);
+			pr_err("invalid source node: %d of %dth message\n",
+			       p->src_nid, i);
 			return -EINVAL;
 		}
 		if (p->dest_nid != NUMA_NO_NODE &&
 		    is_node_invalid(p->dest_nid)) {
 			pr_err("invalid destination node: %d of %dth message\n",
-			       i, p->dest_nid);
+			       p->dest_nid, i);
 			return -EINVAL;
 		}
 	}

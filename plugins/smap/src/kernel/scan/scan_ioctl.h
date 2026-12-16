@@ -27,7 +27,7 @@ struct actc_data {
 #define ACTC_WHITE_LIST_BIT BIT(0)
 #define ACTC_SELECT_BIT BIT(1)
 #define ACTC_PRIOR_GET(f) (((f) >> 2) & 0x3F)
-#define ACTC_PRIOR_SET(p) (((p) & 0x3F) << 2)
+#define ACTC_PRIOR_SET(p) (((p)&0x3F) << 2)
 
 typedef enum {
 	NO_SCAN = -1,
@@ -43,20 +43,37 @@ typedef enum {
 	SMAP_PID_VM,
 } smap_pid_type;
 
+/*
+ * 定长头 + 尾部柔性位图：numa_nodes 字数由运行期 cap 折算（见用户态 NumaWordsForCap），
+ * 不再按 SMAP_MAX_NUMNODES 定长。单条记录字节数由 access_add_pid_msg.stride 给出，
+ * 数组内不得用 payload[i] 下标，须经 access_add_pid_payload_at 按 stride 寻址。
+ * 布局须与用户态 struct AccessAddPidWirePayload 逐字节同构（offsetof(numa_nodes)=32）。
+ */
 struct access_add_pid_payload {
 	pid_t pid;
-	u32 numa_nodes;
 	u32 scan_time;
+	u32 nr_words; /* 尾部 numa_nodes 字数 */
 	u32 duration;
 	scan_type type;
 	u32 ntimes;
 	smap_pid_type pid_type;
+	unsigned long numa_nodes[]; /* 柔性数组，长度 nr_words */
 };
 
 struct access_add_pid_msg {
 	int count;
+	u32 stride; /* 单条 payload 字节数 = offsetof(numa_nodes) + nr_words * sizeof(unsigned long) */
 	struct access_add_pid_payload *payload;
 };
+
+/* 按 stride 定位第 i 条记录（柔性数组无法用下标） */
+static inline struct access_add_pid_payload *
+access_add_pid_payload_at(struct access_add_pid_payload *base, int i,
+			  u32 stride)
+{
+	return (struct access_add_pid_payload *)((char *)base +
+						 (size_t)i * stride);
+}
 
 struct access_remove_pid_payload {
 	pid_t pid;
@@ -66,6 +83,12 @@ struct access_remove_pid_msg {
 	int count;
 	struct access_remove_pid_payload *payload;
 };
+
+/*
+ * Max entries per GET_TRACKING request; keep aligned with
+ * user-space SMAP_QUERY_FREQ_LENGTH_MAX.
+ */
+#define SMAP_TRACKING_LENGTH_MAX (2U * 1024 * 1024)
 
 struct tracking_info_payload {
 	pid_t pid;
@@ -115,7 +138,9 @@ struct smap_pid_page_num {
 #define SMAP_ACCESS_SET_SCAN_CPU \
 	_IOW(SMAP_ACCESS_MAGIC, 9, struct smap_scan_cpu_range)
 
-#define SMAP_IOCTL_TRACKING_CMD _IOW(SMAP_ACCESS_MAGIC, 0, unsigned long)/* arg = pid: restart that pid's next scan window */
+#define SMAP_IOCTL_TRACKING_CMD    \
+	_IOW(SMAP_ACCESS_MAGIC, 0, \
+	     unsigned long) /* arg = pid: restart that pid's next scan window */
 #define SMAP_IOCTL_PAGE_SIZE_SET_CMD _IOW(SMAP_ACCESS_MAGIC, 10, unsigned long)
 #define SMAP_IOCTL_UB_WATCH_CMD \
 	_IOR(SMAP_ACCESS_MAGIC, 11, struct ub_flux_mb_statistic)
@@ -128,6 +153,21 @@ struct ub_watch_config {
 	_IOW(SMAP_ACCESS_MAGIC, 12, struct ub_watch_config)
 
 #define SMAP_IOCTL_SCAN_MODE_SET_CMD _IOW(SMAP_ACCESS_MAGIC, 13, unsigned long)
+
+/*
+ * Single-ioctl swap configuration: user space reads smap_strategy.conf
+ * (plus /proc/meminfo hugetlb-swap capability) and delivers both values
+ * in one command; the kernel applies them atomically.
+ * Keep this layout aligned with user-space struct SmapSwapCfg.
+ */
+struct smap_swap_cfg {
+	u32 enable; /* start/stop the swap activity */
+	u32 l3_cold_threshold; /* cold waiting period, in seconds */
+	u32 hugetlb_swap; /* kernel supports hugetlb page swap out */
+};
+
+#define SMAP_IOCTL_SWAP_CONFIG_CMD \
+	_IOW(SMAP_ACCESS_MAGIC, 16, struct smap_swap_cfg)
 
 void scan_ioctl_exit(void);
 int scan_ioctl_init(void);

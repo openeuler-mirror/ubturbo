@@ -41,7 +41,7 @@ replace_string() {
             return 0
         fi
     fi
-    
+
     sed -i "s/\b$search_string\b/$replace_string/g" "$filename"
 }
 
@@ -146,13 +146,13 @@ then
     git apply mockcpp_support_arm64.patch
 fi
 cd $CURRENT_PATH/build
- 
+
 N_CPUS=$(grep processor /proc/cpuinfo | wc -l)
 echo "$N_CPUS processors detected."
- 
+
 CMAKE_CMD="cmake -DCMAKE_BUILD_TYPE=Debug $CURRENT_PATH"
 BUILD_CMD="make -j $((N_CPUS-2))"
- 
+
 echo $CMAKE_CMD
 $CMAKE_CMD || {
     echo "Failed to configure smap_dt build!"
@@ -172,18 +172,16 @@ echo Success
 # mockcpp 依赖 4K 内存页对齐（mprotect 修改代码段页属性实现打桩），
 # 非 4K 页环境（如鲲鹏 64K 页）下 mprotect 失败会导致测试进程崩溃。
 # 此处检测页大小，不兼容时跳过 UT 执行，保证整体流程正常完成，
-# 详见 doc/3rdparty_open_source_components.md（2.2 mockcpp 兼容性限制）。
+# 详见仓库根目录 docs/third_party_components.md（mockcpp 兼容性限制）。
 UT_PAGE_SIZE="${MOCKCPP_PAGE_SIZE_OVERRIDE:-$(getconf PAGESIZE 2>/dev/null || echo 4096)}"
 if [ "${UT_PAGE_SIZE}" != "4096" ]; then
-    echo "[SKIP] 当前系统内存页大小为 ${UT_PAGE_SIZE}（非 4K），mockcpp 不兼容，跳过 UT 执行，不影响整体流程；详见 doc/3rdparty_open_source_components.md"
+    echo "[SKIP] 当前系统内存页大小为 ${UT_PAGE_SIZE}（非 4K），mockcpp 不兼容，跳过 UT 执行，不影响整体流程；详见仓库根目录 docs/third_party_components.md"
     exit 0
 fi
 
 ./smap_dt
 
 mkdir -p build/gcovr_report
-# transform 源文件的 gcda 存在行区间不一致（如 DumpInfoTest 构造函数），
-# lcov/genhtml 按严格模式解析会中断覆盖率报告生成，放宽这两类解析错误
-lcov --d ./ --c --output-file test.info --rc branch_coverage=1 --ignore-errors inconsistent
-lcov -e test.info "*/dt_src/src/*" -output-file coverage.info --rc branch_coverage=1 --ignore-errors inconsistent
-genhtml -o gcovr_report coverage.info --show-details --legend --rc branch_coverage=1 --ignore-errors inconsistent --ignore-errors corrupt
+lcov --d ./ --c --output-file test.info --rc branch_coverage=1 --ignore-errors inconsistent,unused,empty
+lcov -e test.info "*/dt_src/src/*" -output-file coverage.info --rc branch_coverage=1 --ignore-errors inconsistent,unused,empty
+genhtml --ignore-errors inconsistent,corrupt -o gcovr_report coverage.info --show-details --legend --rc branch_coverage=1
