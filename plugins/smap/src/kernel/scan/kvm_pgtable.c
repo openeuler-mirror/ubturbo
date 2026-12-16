@@ -235,6 +235,15 @@ int kvm_pgtable_walk(struct kvm_pgtable *pgt, u64 addr, u64 size,
 	};
 	int r;
 
+	/*
+	 * Defense in depth: the stage-2 page table may have been torn down
+	 * while the scan locks were dropped, and a NULL pgt is dereferenced
+	 * in _kvm_pgtable_walk(). Return before walk_begin() so that the
+	 * begin/end pair stays balanced.
+	 */
+	if (!pgt)
+		return -EINVAL;
+
 	r = kvm_pgtable_walk_begin(walker);
 	if (r) {
 		return r;

@@ -850,16 +850,30 @@ static bool memslot_is_mem(struct kvm_memory_slot *memslot)
 
 /*
  * Briefly drop the per-scan locks taken by pre_scan_kvm_memslots(). The
- * SRCU read side stays held, so the memslots being walked stay valid; the
- * stage-2 page table lives as long as the kvm reference held by the scan.
+ * SRCU read side stays held, so the memslots being walked stay valid.
+ *
+ * A vCPU exit may tear the stage-2 MMU down while the locks are dropped and
+ * set kvm->arch.mmu.pgt to NULL, so the page table must be re-validated
+ * once the locks are retaken: handing a NULL pgt to kvm_pgtable_walk()
+ * dereferences it and panics the kernel.
+ *
+ * Returns 0 when the scan may go on, -EINVAL when the stage-2 page table is
+ * gone and the scan round has to be aborted.
  */
-static void smap_kvm_scan_yield(struct kvm *kvm)
+static int smap_kvm_scan_yield(struct kvm *kvm)
 {
 	read_unlock(&kvm->mmu_lock);
 	mmap_read_unlock(kvm->mm);
 	cond_resched();
 	mmap_read_lock(kvm->mm);
 	read_lock(&kvm->mmu_lock);
+
+	if (!kvm->arch.mmu.pgt) {
+		pr_err("stage-2 page table is gone during scan, abort round\n");
+		return -EINVAL;
+	}
+
+	return 0;
 }
 
 static int collect_statistic_vaddr(struct kvm *kvm,
@@ -870,6 +884,7 @@ static int collect_statistic_vaddr(struct kvm *kvm,
 	gpa_t gpa;
 	unsigned long hva;
 	bool is_young;
+	int ret;
 
 	/*
 	 * The buffer is sized before the locks are retaken for the scan, so
@@ -884,8 +899,11 @@ static int collect_statistic_vaddr(struct kvm *kvm,
 	     gpa += (gpa_t)page_size) {
 		/* do not hold mmu_lock across the whole memslot */
 		if (gpa != (memslot->base_gfn << PAGE_SHIFT) &&
-		    IS_ALIGNED(gpa, SMAP_KVM_SCAN_CHUNK))
-			smap_kvm_scan_yield(kvm);
+		    IS_ALIGNED(gpa, SMAP_KVM_SCAN_CHUNK)) {
+			ret = smap_kvm_scan_yield(kvm);
+			if (ret)
+				return ret;
+		}
 		is_young =
 			smap_kvm_pgtable_stage2_mkold(kvm->arch.mmu.pgt, gpa);
 		if (!is_young && !access_pid_cur_last_scanning(ap))
@@ -977,8 +995,11 @@ static int process_memslot_pages(struct kvm *kvm,
 							  start, len, &data);
 		if (ret)
 			break;
-		if (start + len < memslot_end)
-			smap_kvm_scan_yield(kvm);
+		if (start + len < memslot_end) {
+			ret = smap_kvm_scan_yield(kvm);
+			if (ret)
+				break;
+		}
 	}
 	return ret;
 }
@@ -1073,20 +1094,27 @@ static int collect_statistic_2m(struct kvm *kvm, struct access_pid *ap,
 	struct kvm_memory_slot *ordered[STATISTIC_MEMSLOT_SORT_MAX];
 	struct kvm_memory_slot *memslot;
 	u64 collected = 0;
-	int nr, bkt, i;
+	int nr, bkt, i, ret;
 
 	nr = collect_statistic_memslots(slots, ordered, ARRAY_SIZE(ordered));
 	if (nr < 0) {
 		kvm_for_each_memslot(memslot, bkt, slots) {
 			if (!memslot_is_mem(memslot))
 				continue;
-			collect_statistic_vaddr(kvm, memslot, ap, page_size,
-						vaddr, cap, &collected);
+			ret = collect_statistic_vaddr(kvm, memslot, ap,
+						      page_size, vaddr, cap,
+						      &collected);
+			if (ret)
+				return ret;
 		}
 	} else {
-		for (i = 0; i < nr; i++)
-			collect_statistic_vaddr(kvm, ordered[i], ap, page_size,
-						vaddr, cap, &collected);
+		for (i = 0; i < nr; i++) {
+			ret = collect_statistic_vaddr(kvm, ordered[i], ap,
+						      page_size, vaddr, cap,
+						      &collected);
+			if (ret)
+				return ret;
+		}
 	}
 	*count = collected;
 	return 0;
@@ -1119,12 +1147,18 @@ static int scan_kvm_memslots(struct kvm *kvm, struct access_pid *ap,
 		return -EINVAL;
 
 	if (ap->type != STATISTIC_SCAN) {
+		ret = 0;
 		kvm_for_each_memslot(memslot, bkt, slots) {
 			if (!memslot_is_mem(memslot))
 				continue;
-			process_memslot_pages(kvm, memslot, ap, page_size,
-					      NULL);
+			ret = process_memslot_pages(kvm, memslot, ap, page_size,
+						    NULL);
+			if (ret)
+				break;
 		}
+		/* an aborted round must not flush a torn-down MMU */
+		if (ret)
+			return ret;
 		kvm_flush_remote_tlbs(kvm);
 		return 0;
 	}
