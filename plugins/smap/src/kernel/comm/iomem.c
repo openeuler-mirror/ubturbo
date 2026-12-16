@@ -9,6 +9,7 @@
 #include <linux/errno.h>
 #include <linux/ioport.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/mmzone.h>
 #include <linux/memory.h>
 #include <linux/spinlock.h>
@@ -85,7 +86,7 @@ static int insert_remote_ram(u64 pa_start, u64 pa_end, struct list_head *head)
 		if (nid == NUMA_NO_NODE)
 			return -EINVAL;
 		end = start + MIN_MEMORY_BLOCK_SIZE - 1;
-		if (nid >= SMAP_MAX_NUMNODES) {
+		if (nid >= MAX_NUMNODES) {
 			start = end + 1;
 			continue;
 		}
@@ -165,6 +166,165 @@ int refresh_remote_ram(void)
 	return 0;
 }
 
+struct remote_ram_snapshot *remote_ram_snapshot_create(void)
+{
+	struct remote_ram_snapshot *snapshot;
+	struct ram_segment *seg;
+	u32 capacity = 0;
+	u32 i = 0;
+
+	read_lock(&rem_ram_list_lock);
+	list_for_each_entry(seg, &remote_ram_list, node)
+		capacity++;
+	read_unlock(&rem_ram_list_lock);
+
+	snapshot =
+		kvzalloc(sizeof(*snapshot) +
+				 (size_t)capacity * sizeof(snapshot->ranges[0]),
+			 GFP_KERNEL);
+	if (!snapshot) {
+		pr_err("failed to allocate remote RAM snapshot, capacity: %u\n",
+		       capacity);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	/* Copy the whole list under one read lock. Allocation stays outside it. */
+	read_lock(&rem_ram_list_lock);
+	list_for_each_entry(seg, &remote_ram_list, node) {
+		/* The list may grow while the allocation is in progress. */
+		if (i >= capacity) {
+			read_unlock(&rem_ram_list_lock);
+			pr_err("remote RAM list exceeded snapshot capacity: %u\n",
+			       capacity);
+			kvfree(snapshot);
+			return ERR_PTR(-EAGAIN);
+		}
+		snapshot->ranges[i].start = seg->start;
+		snapshot->ranges[i].end = seg->end;
+		snapshot->ranges[i].numa_node = seg->numa_node;
+		i++;
+	}
+	read_unlock(&rem_ram_list_lock);
+
+	snapshot->nr_ranges = i;
+	for (i = 0; i < snapshot->nr_ranges; i++) {
+		const struct remote_ram_range *range = &snapshot->ranges[i];
+		u64 size = range->end - range->start + 1;
+		int nid = range->numa_node;
+
+		if (unlikely(nid < 0 || nid >= MAX_NUMNODES)) {
+			pr_err("invalid remote RAM snapshot node: %d, range: %u\n",
+			       nid, i);
+			kvfree(snapshot);
+			return ERR_PTR(-ERANGE);
+		}
+		snapshot->page_count_4k[nid] += calc_normal_count(size);
+		snapshot->page_count_2m[nid] += calc_huge_count(size);
+	}
+	return snapshot;
+}
+
+void remote_ram_snapshot_free(struct remote_ram_snapshot *snapshot)
+{
+	kvfree(snapshot);
+}
+
+u64 remote_ram_snapshot_page_count(const struct remote_ram_snapshot *snapshot,
+				   int nid, int page_size)
+{
+	if (!snapshot || nid < 0 || nid >= MAX_NUMNODES)
+		return 0;
+	return page_size == g_pagesize_huge ? snapshot->page_count_2m[nid]
+					    : snapshot->page_count_4k[nid];
+}
+
+int remote_ram_snapshot_paddr_acidx(const struct remote_ram_snapshot *snapshot,
+				    u64 pa, int *nid, u64 *index, int page_size)
+{
+	u64 *offsets;
+	u32 i;
+	int shift = __builtin_ctz(page_size);
+
+	if (!snapshot || !nid || !index)
+		return -EINVAL;
+	/* per-node 定维用内核编译期 MAX_NUMNODES 并改为堆分配：
+	 * 按 ABI 定宽 SMAP_MAX_NUMNODES 放栈上会超出单栈帧上限 */
+	offsets = kcalloc(MAX_NUMNODES, sizeof(*offsets), GFP_KERNEL);
+	if (!offsets)
+		return -ENOMEM;
+	for (i = 0; i < snapshot->nr_ranges; i++) {
+		const struct remote_ram_range *range = &snapshot->ranges[i];
+		int node = range->numa_node;
+
+		if (unlikely(node < 0 || node >= MAX_NUMNODES)) {
+			kfree(offsets);
+			return -ERANGE;
+		}
+		if (pa < range->start)
+			break;
+		if (pa <= range->end) {
+			*nid = node;
+			*index = offsets[node] + ((pa - range->start) >> shift);
+			kfree(offsets);
+			return 0;
+		}
+		offsets[node] += (range->end - range->start + 1) >> shift;
+	}
+	kfree(offsets);
+	return -ERANGE;
+}
+
+int remote_ram_snapshot_paddr_acidx_known_nid(
+	const struct remote_ram_snapshot *snapshot, u64 pa, int nid, u64 *index,
+	int page_size)
+{
+	u64 offset = 0;
+	u32 i;
+	int shift = __builtin_ctz(page_size);
+
+	if (!snapshot || !index)
+		return -EINVAL;
+	for (i = 0; i < snapshot->nr_ranges; i++) {
+		const struct remote_ram_range *range = &snapshot->ranges[i];
+
+		if (range->numa_node != nid)
+			continue;
+		if (pa < range->start)
+			break;
+		if (pa <= range->end) {
+			*index = offset + ((pa - range->start) >> shift);
+			return 0;
+		}
+		offset += (range->end - range->start + 1) >> shift;
+	}
+	return -ERANGE;
+}
+
+int remote_ram_snapshot_acidx_paddr(const struct remote_ram_snapshot *snapshot,
+				    int nid, u64 acidx, u64 *paddr,
+				    int page_size)
+{
+	u64 offset = acidx << __builtin_ctz(page_size);
+	u32 i;
+
+	if (!snapshot || !paddr)
+		return -EINVAL;
+	for (i = 0; i < snapshot->nr_ranges; i++) {
+		const struct remote_ram_range *range = &snapshot->ranges[i];
+		u64 size;
+
+		if (range->numa_node != nid)
+			continue;
+		size = range->end - range->start + 1;
+		if (offset < size) {
+			*paddr = range->start + offset;
+			return 0;
+		}
+		offset -= size;
+	}
+	return -ERANGE;
+}
+
 int get_numa_by_pfn(unsigned long pfn)
 {
 	struct ram_segment *seg;
@@ -209,13 +369,14 @@ EXPORT_SYMBOL(get_node_page_cnt_iomem);
 int calc_paddr_acidx_iomem(u64 pa, int *nid, u64 *index, int page_size)
 {
 	struct ram_segment *seg;
+	struct ram_segment *cur;
 	int shift = __builtin_ctz(page_size);
 	int numa = NUMA_NO_NODE;
-	u64 idx[SMAP_MAX_NUMNODES] = { 0 };
+	u64 idx = 0;
 
 	read_lock(&rem_ram_list_lock);
 	list_for_each_entry(seg, &remote_ram_list, node) {
-		if (seg->numa_node >= SMAP_MAX_NUMNODES) {
+		if (seg->numa_node >= MAX_NUMNODES) {
 			pr_err("numa %d is invalid\n", seg->numa_node);
 			read_unlock(&rem_ram_list_lock);
 			return -ERANGE;
@@ -224,21 +385,54 @@ int calc_paddr_acidx_iomem(u64 pa, int *nid, u64 *index, int page_size)
 			break;
 		if (pa <= seg->end) {
 			numa = seg->numa_node;
-			idx[numa] += ((pa - seg->start) >> shift);
 			break;
 		}
-		idx[seg->numa_node] += ((seg->end - seg->start + 1) >> shift);
 	}
-
-	if (unlikely(list_entry_is_head(seg, &remote_ram_list, node))) {
+	if (unlikely(numa == NUMA_NO_NODE)) {
 		read_unlock(&rem_ram_list_lock);
 		return -ERANGE;
+	}
+	/* 第二遍仅累计匹配节点在匹配段之前的页数：该函数处于扫描热路径，
+	 * 不再为整个节点空间做一次堆分配 */
+	list_for_each_entry(cur, &remote_ram_list, node) {
+		if (cur->numa_node != numa)
+			continue;
+		if (cur == seg) {
+			idx += (pa - cur->start) >> shift;
+			break;
+		}
+		idx += (cur->end - cur->start + 1) >> shift;
+	}
+	read_unlock(&rem_ram_list_lock);
+	*nid = numa;
+	*index = idx;
+	return 0;
+}
+
+/* 仅求 nid：单次遍历、无临时存储，供逐页扫描热路径使用 */
+int calc_paddr_nid_iomem(u64 pa, int *nid, int page_size)
+{
+	struct ram_segment *seg;
+	int numa = NUMA_NO_NODE;
+
+	read_lock(&rem_ram_list_lock);
+	list_for_each_entry(seg, &remote_ram_list, node) {
+		if (seg->numa_node >= MAX_NUMNODES) {
+			pr_err("numa %d is invalid\n", seg->numa_node);
+			read_unlock(&rem_ram_list_lock);
+			return -ERANGE;
+		}
+		if (pa < seg->start)
+			break;
+		if (pa <= seg->end) {
+			numa = seg->numa_node;
+			break;
+		}
 	}
 	read_unlock(&rem_ram_list_lock);
 	if (unlikely(numa == NUMA_NO_NODE))
 		return -ERANGE;
 	*nid = numa;
-	*index = idx[numa];
 	return 0;
 }
 

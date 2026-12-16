@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Description: SMAP Tiering Memory Solution: get accessed bit模块
+ * Description: SMAP Tiering Memory Solution: get accessed bit module
  */
 
 #ifndef _SRC_ACCESSED_BIT_H
@@ -24,14 +24,12 @@ extern struct access_pid_struct ap_data;
 
 struct statistics_tracking_info {
 	pid_t pid;
-	int l1_node;
-	int l2_node;
-	u64 page_num[NR_LEVEL]; // 近远端页面数
-	u64 *vaddr[NR_LEVEL]; // 虚地址数组, 顺序排序
-	u32 scan_num; // 已扫描次数，次数 % 窗口个数 = 待更新窗口
-	u8 **sliding_windows; // 统计时长除以单次周期 = 窗口个数， 单个窗口大小 = Pagenum(l1) + Pagenum(l2)
+	u64 page_num[NR_LEVEL]; // page count of local/remote levels
+	u64 *vaddr[NR_LEVEL]; // virtual address array, sorted
+	u32 scan_num; // number of scans done; scan_num % window_num = window to update
+	u8 **sliding_windows; // windows = statistics duration / scan period; size = Pagenum(l1) + Pagenum(l2)
 	struct list_head node;
-	u64 window_num; // 窗口个数
+	u64 window_num; // number of windows
 };
 
 struct ham_tracking_info {
@@ -73,10 +71,12 @@ struct pte_walk {
 	bool group_hot;
 	u64 group_hot_skip_cnt;
 	struct scan_result_entry *scan_results;
-	u64 scan_result_cnt; /* 当前缓冲区计数 */
+	u64 scan_result_cnt; /* current buffer count */
 };
 
 int smap_create_tracking_info_file(struct ham_tracking_info *info);
+/* Serializes HAM tracking readers against removal, which frees the entry. */
+extern struct mutex ham_tracking_lock;
 int get_ham_pages_freqs(pid_t pid, struct freq_info **freq_info_array,
 			uint64_t *freq_info_num);
 struct file *get_kvm_file_from_task(struct task_struct *task);
@@ -84,6 +84,7 @@ int scan_accessed_bit_forward_vm(struct access_pid *ap, int page_size);
 int scan_accessed_bit_forward_mm(struct access_pid *ap, int page_size);
 int scan_hva_info(pid_t pid_nr, u64 *l1_page_num, u64 *l2_page_num,
 		  u64 **l1_vaddr, u64 **l2_vaddr);
-int scan_hva_info_4k(pid_t pid, u64 *l1_page_num, u64 *l2_page_num,
-		     u64 **l1_vaddr, u64 **l2_vaddr);
+/* page_num and vaddr are indexed by L1 (local) and L2 (remote) */
+int scan_hva_info_4k(pid_t pid, u64 *page_num, u64 **vaddr);
+int scan_hva_info_4k_vm(pid_t pid, u64 *page_num, u64 **vaddr);
 #endif /* _SRC_ACCESSED_BIT_H */

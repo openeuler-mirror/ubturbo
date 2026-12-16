@@ -14,12 +14,14 @@
 #include <linux/pid.h>
 #include <linux/namei.h>
 #include <linux/sizes.h>
+#include <linux/workqueue.h>
 
 #include "check.h"
 #include "accessed_bit.h"
 #include "scan_ioctl.h"
 #include "scan_main.h"
 #include "access_mmu.h"
+#include "iomem.h"
 #include "smap_page_flags.h"
 #include "access_pid.h"
 
@@ -41,7 +43,8 @@ struct access_pid_struct ap_data = {
  * ap_data.lock rw_semaphore with a fixed-length (AP_MAX_SLOTS) table of
  * ap_slot, each carrying its own refcount and ap_lock. Readers are lock-free
  * (atomic state read + refcount_inc_not_zero + double-check state); the last
- * releaser reclaims the access_pid. See 内核态ap_data锁保护设计.md.
+ * releaser reclaims the access_pid. See the ap_data lock protection design
+ * document.
  *
  * Reclaim mirrors the user-space PidSlotTryReclaim scheme (!364): the last
  * releaser only decrements refs and, on transition to 0, hands off to
@@ -52,7 +55,7 @@ struct access_pid_struct ap_data = {
  * the slot and overwrite s->ap mid-destroy.
  */
 
-/* 引用归零后唯一清理者：释放 ap 并把槽位恢复为 FREE */
+/* Sole reclaimer once refs drop to zero: free ap and restore the slot to FREE */
 static void ap_slot_try_reclaim(int i)
 {
 	struct ap_slot *s = &ap_data.slots[i];
@@ -245,9 +248,11 @@ void destroy_access_pid(struct access_pid *elem)
 	if (!elem) {
 		return;
 	}
+	smap_swap_buf_free(elem->swap_buf);
+	elem->swap_buf = NULL;
 	if (elem->proc_root)
 		proc_remove(elem->proc_root);
-	for (i = 0; i < SMAP_MAX_NUMNODES; i++) {
+	for (i = 0; i < MAX_NUMNODES; i++) {
 		vfree(elem->paddr_bm[i]);
 		elem->paddr_bm[i] = NULL;
 		elem->bm_len[i] = 0;
@@ -258,7 +263,20 @@ void destroy_access_pid(struct access_pid *elem)
 		vfree(elem->info.priors);
 		elem->info.priors = NULL;
 	}
-	kfree(elem);
+	remote_ram_snapshot_free(elem->remote_snapshot);
+	/*
+	 * /proc/smap/<pid>/mem_freq supports poll() and the daemon keeps it in
+	 * an epoll set. proc_remove() only blocks new callbacks, it does not
+	 * detach epoll entries queued on elem->wq, so a later EPOLL_CTL_DEL or
+	 * close() would unlink them from freed memory. Detach them with
+	 * POLLFREE (what wake_up_pollfree() does; that helper is not exported)
+	 * and, as it requires, free the wait queue only after an RCU grace
+	 * period.
+	 */
+	if (waitqueue_active(&elem->wq))
+		__wake_up(&elem->wq, TASK_NORMAL, 0,
+			  poll_to_key(EPOLLHUP | POLLFREE));
+	kfree_rcu(elem, rcu);
 	return;
 }
 
@@ -418,7 +436,7 @@ static int init_vm_mapping_info(pid_t pid, struct vm_mapping_info *info)
 
 	ret = scan_kvm_gfn(kvm, info);
 	if (ret) {
-		pr_err("failed to scan kvm of pid %d\n", pid);
+		pr_err("failed to scan kvm of pid %d, ret %d\n", pid, ret);
 	}
 	post_scan_kvm_gfn(kvm, srcu_idx);
 	fput(filp);
@@ -467,7 +485,10 @@ static void fill_actc_data_by_bitmap(struct access_pid *ap, int nid,
 		return;
 	}
 
-	page_count = get_node_page_count(nid);
+	page_count = nid < nr_local_numa
+			     ? get_node_page_count(nid)
+			     : remote_ram_snapshot_page_count(
+				       ap->remote_snapshot, nid, page_size);
 	if (!page_count) {
 		*actc_len = 0;
 		return;
@@ -496,8 +517,9 @@ static void fill_actc_data_by_bitmap(struct access_pid *ap, int nid,
 			ret = calc_acidx_paddr_acpi(nid, acidx, &paddr,
 						    page_size);
 		else
-			ret = calc_acidx_paddr_iomem(nid, acidx, &paddr,
-						     page_size);
+			ret = remote_ram_snapshot_acidx_paddr(
+				ap->remote_snapshot, nid, acidx, &paddr,
+				page_size);
 		if (ret) {
 			pr_warn_ratelimited(
 				"acidx %zu to paddr failed on node %d\n", acidx,
@@ -512,10 +534,11 @@ static void fill_actc_data_by_bitmap(struct access_pid *ap, int nid,
 			continue;
 		}
 
-		/* VM 场景 guest RAM 经 memfd/hugetlbfs 后端分配，天然非匿名，
-		 * is_file_or_shared_page() 会误判全部白名单；VM 暂不标记白名单。 */
-		if (ap->pid_type != SMAP_PID_VM &&
-		    is_file_or_shared_page(page))
+		/* VM guest RAM is backed by memfd/hugetlbfs and is therefore
+		 * inherently non-anonymous, so is_file_or_shared_page() would
+		 * mark every page as white-listed. Skip the whitelist for VMs.
+		 */
+		if (ap->pid_type != SMAP_PID_VM && is_file_or_shared_page(page))
 			flags |= ACTC_WHITE_LIST_BIT;
 
 		if (is_shared_file_page(page) && nid >= nr_local_numa) {
@@ -544,33 +567,42 @@ static void fill_actc_data_by_bitmap(struct access_pid *ap, int nid,
 }
 
 /**
- * fill_pid_actc_data - 为整个pid生成actc_data数组（遍历所有node）
- * @ap: access_pid结构体指针
- * @actc: actc_data数组指针（连续存储各node数据）
- * @actc_len: 各node的actc_len数组（输出）
+ * fill_pid_actc_data - build the actc_data array for a whole pid (all nodes)
+ * @ap: access_pid pointer
+ * @actc: actc_data array (per-node data stored contiguously)
+ * @actc_len: per-node actc_len array (output)
  *
- * 对每个node调用fill_actc_data_by_bitmap生成actc_data。
+ * Calls fill_actc_data_by_bitmap for each node to build the actc_data.
+ * actc_len is dimensioned by the node count (~4KB), which exceeds the kernel
+ * stack limit, so it is allocated on the heap.
  */
-static void fill_pid_actc_data(struct access_pid *ap, struct actc_data *actc,
-			       u32 actc_len[SMAP_MAX_NUMNODES])
+static int fill_pid_actc_data(struct access_pid *ap, struct actc_data *actc)
 {
 	int nid;
 	u32 mapping_offset = 0;
 	size_t actc_offset = 0;
+	u32 *actc_len;
 
-	for (nid = 0; nid < SMAP_MAX_NUMNODES; nid++) {
+	actc_len = kcalloc(MAX_NUMNODES, sizeof(*actc_len), GFP_KERNEL);
+	if (!actc_len)
+		return -ENOMEM;
+
+	for (nid = 0; nid < MAX_NUMNODES; nid++) {
 		fill_actc_data_by_bitmap(ap, nid, actc + actc_offset,
 					 &actc_len[nid], mapping_offset);
 		mapping_offset += actc_len[nid];
 		actc_offset += ap->page_num[nid];
 	}
+
+	kfree(actc_len);
+	return 0;
 }
 
 static inline size_t calc_process_page_number(struct access_pid *ap)
 {
 	int i;
 	size_t ret_len = 0;
-	for (i = 0; i < SMAP_MAX_NUMNODES; i++) {
+	for (i = 0; i < MAX_NUMNODES; i++) {
 		ret_len += ap->page_num[i];
 	}
 	return ret_len;
@@ -584,7 +616,6 @@ static ssize_t mem_freq_read(struct file *file, char __user *buf, size_t cnt,
 	struct ap_slot *slot;
 	ssize_t len;
 	size_t total_len;
-	u32 actc_len[SMAP_MAX_NUMNODES];
 
 	pr_debug("enter mem_freq_read\n");
 	slot = ap_get_slot(ap->pid);
@@ -618,7 +649,10 @@ static ssize_t mem_freq_read(struct file *file, char __user *buf, size_t cnt,
 	else
 		len = cnt;
 
-	fill_pid_actc_data(ap, actc, actc_len);
+	if (fill_pid_actc_data(ap, actc)) {
+		len = -ENOMEM;
+		goto out_free;
+	}
 	if (copy_to_user(buf, actc + (*ppos / sizeof(struct actc_data)), len)) {
 		len = -EFAULT;
 		goto out_free;
@@ -735,7 +769,8 @@ int init_access_pid(struct access_add_pid_payload *payload,
 	ap->type = payload->type;
 	init_completion(&ap->work_done);
 	init_waitqueue_head(&ap->wq);
-	for (int i = 0; i < SMAP_MAX_NUMNODES; i++) {
+	INIT_WORK(&ap->swap_work, smap_swap_work_fn);
+	for (int i = 0; i < MAX_NUMNODES; i++) {
 		ap->scan_count[i] = 0;
 		ap->page_num[i] = 0;
 		ap->bm_len[i] = 0;
@@ -747,14 +782,44 @@ int init_access_pid(struct access_add_pid_payload *payload,
 			return -EINVAL;
 		}
 	}
+	ap->remote_snapshot = remote_ram_snapshot_create();
+	if (IS_ERR(ap->remote_snapshot)) {
+		ret = PTR_ERR(ap->remote_snapshot);
+		ap->remote_snapshot = NULL;
+		vfree(ap->info.priors);
+		kfree(ap);
+		return ret;
+	}
 	ret = access_walk_pagemap_prepare(ap);
 	if (ret) {
 		if (ap->info.priors) {
 			vfree(ap->info.priors);
 			ap->info.priors = NULL;
 		}
+		remote_ram_snapshot_free(ap->remote_snapshot);
 		kfree(ap);
 		return ret;
+	}
+	/*
+	 * Only VM pids control a staged cold-page buffer for the kernel
+	 * swap-out worker; all other pid types must not stage.
+	 */
+	if (ap->pid_type == SMAP_PID_VM && get_swap_enable()) {
+		/* Only VM pids with swap enabled control a staged cold-page
+		 * buffer; with smap.swap.enable off no staging runs, so the
+		 * buffer would be dead weight. Pids added before enabling
+		 * swap simply stage nothing until re-added. */
+		ap->swap_buf = smap_swap_buf_create();
+		if (!ap->swap_buf) {
+			/* clean_last_ap_data() also vfree()s ap->info.priors,
+			 * plus the paddr_bm bitmaps that
+			 * access_walk_pagemap_prepare() allocated just above.
+			 */
+			clean_last_ap_data(ap);
+			remote_ram_snapshot_free(ap->remote_snapshot);
+			kfree(ap);
+			return -ENOMEM;
+		}
 	}
 	ret = create_procfs(ap);
 	if (ret) {
@@ -813,51 +878,41 @@ static int init_ham_pid_len(struct ham_tracking_info *tmp)
 	return 0;
 }
 
-static inline int find_first_local_numa(unsigned long *nodes)
+static inline int find_first_local_numa(unsigned long *nodes, u32 nr_words)
 {
 	unsigned long pos;
-	unsigned long size;
-
-	if (!nodes || nr_local_numa < 0) {
+	if (!nodes || nr_local_numa < 0 || nr_words == 0) {
 		return NUMA_NO_NODE;
 	}
-	size = BITS_PER_BYTE * sizeof(unsigned long);
-	pos = find_first_bit(nodes, size);
-	return pos >= 0 && pos < (u32)nr_local_numa ? pos : NUMA_NO_NODE;
+	pos = find_first_bit(nodes, (unsigned long)nr_words * BITS_PER_LONG);
+	return pos < (unsigned long)nr_local_numa ? (int)pos : NUMA_NO_NODE;
 }
 
-static int find_first_remote_numa(unsigned long *nodes)
+static int find_first_remote_numa(unsigned long *nodes, u32 nr_words)
 {
-	unsigned long pos;
-	int nid;
-	unsigned long size;
-
-	if (!nodes || nr_local_numa < 0) {
+	unsigned long pos, nr_bits;
+	if (!nodes || nr_local_numa < 0 || nr_words == 0) {
 		return NUMA_NO_NODE;
 	}
-	size = BITS_PER_BYTE * sizeof(unsigned long);
-	pos = find_next_bit(nodes, size, nr_local_numa);
-	nid = convert_pos_to_nid(pos);
-	if ((nid >= nr_local_numa) &&
-	    (nid < nr_local_numa + SMAP_MAX_REMOTE_NUMNODES)) {
-		return nid;
-	} else {
-		return NUMA_NO_NODE;
+	nr_bits = (unsigned long)nr_words * BITS_PER_LONG;
+	pos = find_next_bit(nodes, nr_bits, nr_local_numa);
+	if (pos < nr_bits) {
+		return (int)pos;
 	}
+	return NUMA_NO_NODE;
 }
 
 static int init_access_ham_pid(struct access_add_pid_payload *payload)
 {
 	struct ham_tracking_info *tmp;
 	int l1_node, l2_node;
-	unsigned long numa_nodes;
 
 	if (!payload) {
 		return -EINVAL;
 	}
-	numa_nodes = (unsigned long)payload->numa_nodes;
-	l1_node = find_first_local_numa(&numa_nodes);
-	l2_node = find_first_remote_numa(&numa_nodes);
+	l1_node = find_first_local_numa(payload->numa_nodes, payload->nr_words);
+	l2_node =
+		find_first_remote_numa(payload->numa_nodes, payload->nr_words);
 	if (l1_node == NUMA_NO_NODE) {
 		pr_err("invalid local node: %d passed to init access HAM pid\n",
 		       l1_node);
@@ -904,17 +959,19 @@ static int init_access_ham_pid(struct access_add_pid_payload *payload)
 	return 0;
 }
 
-int access_add_ham_pid(int len, struct access_add_pid_payload *payload)
+int access_add_ham_pid(int len, struct access_add_pid_payload *payload,
+		       u32 stride)
 {
 	int ret = 0;
 	for (int i = 0; i < len; i++) {
-		if (payload[i].type == HAM_SCAN) {
-			pr_debug("init access ham pid %d\n", payload[i].pid);
-			ret = init_access_ham_pid(&payload[i]);
+		struct access_add_pid_payload *p =
+			access_add_pid_payload_at(payload, i, stride);
+		if (p->type == HAM_SCAN) {
+			pr_debug("init access ham pid %d\n", p->pid);
+			ret = init_access_ham_pid(p);
 		}
 		if (ret) {
-			pr_err("unable to init HAM access pid: %d\n",
-			       payload[i].pid);
+			pr_err("unable to init HAM access pid: %d\n", p->pid);
 			return ret;
 		}
 	}
@@ -950,35 +1007,52 @@ static int init_statistic_window(u8 ***sliding_windows, u32 duration,
 	return 0;
 }
 
-static int init_access_statistic_pid_2m(struct access_add_pid_payload *payload)
+/* drop stale statistic records of the same pid before tracking */
+static void remove_statistic_pid(pid_t pid)
 {
 	struct statistics_tracking_info *tmp, *ap;
-	int l1_node, l2_node, ret;
-	unsigned long numa_nodes;
-
-	if (!payload)
-		return -EINVAL;
-
-	numa_nodes = (unsigned long)payload->numa_nodes;
-	l1_node = find_first_local_numa(&numa_nodes);
-	l2_node = find_first_remote_numa(&numa_nodes);
-	if (l1_node == NUMA_NO_NODE) {
-		pr_err("invalid local node passed to init statistic access of pid: %d\n",
-		       payload->pid);
-		return -EINVAL;
-	}
 
 	down_write(&statistic_lock);
 	list_for_each_entry_safe(ap, tmp, &statistic_pid_list, node) {
-		if (ap->pid == payload->pid) {
-			pr_info("statistic access pid: %d already exists, update info\n",
-				payload->pid);
-			list_del(&ap->node);
-			destroy_access_statistic_pid(ap);
-			break;
-		}
+		if (ap->pid != pid)
+			continue;
+		pr_info("statistic access pid: %d already exists, update info\n",
+			pid);
+		list_del(&ap->node);
+		destroy_access_statistic_pid(ap);
+		break;
 	}
 	up_write(&statistic_lock);
+}
+
+/*
+ * Build sliding windows from page count and scan interval, freeing the
+ * vaddrs already scanned on failure.
+ */
+static int init_statistic_windows(struct statistics_tracking_info *tmp,
+				  struct access_add_pid_payload *payload)
+{
+	int ret = init_statistic_window(&tmp->sliding_windows,
+					payload->duration, payload->scan_time,
+					tmp->page_num[L1] + tmp->page_num[L2],
+					&tmp->window_num);
+
+	if (ret) {
+		pr_err("failed to init statistic tracking windows\n");
+		vfree(tmp->vaddr[L1]);
+		tmp->vaddr[L1] = NULL;
+	}
+	return ret;
+}
+
+static int init_access_statistic_pid_2m(struct access_add_pid_payload *payload)
+{
+	struct statistics_tracking_info *tmp;
+	int ret;
+
+	if (!payload)
+		return -EINVAL;
+	remove_statistic_pid(payload->pid);
 
 	tmp = kzalloc(sizeof(struct statistics_tracking_info), GFP_KERNEL);
 	if (!tmp) {
@@ -986,8 +1060,6 @@ static int init_access_statistic_pid_2m(struct access_add_pid_payload *payload)
 		return -ENOMEM;
 	}
 	tmp->pid = payload->pid;
-	tmp->l1_node = l1_node;
-	tmp->l2_node = l2_node;
 	tmp->scan_num = 0;
 	ret = scan_hva_info(payload->pid, &tmp->page_num[L1],
 			    &tmp->page_num[L2], &tmp->vaddr[L1],
@@ -998,14 +1070,8 @@ static int init_access_statistic_pid_2m(struct access_add_pid_payload *payload)
 		return ret;
 	}
 
-	ret = init_statistic_window(&tmp->sliding_windows, payload->duration,
-				    payload->scan_time,
-				    tmp->page_num[L1] + tmp->page_num[L2],
-				    &tmp->window_num);
+	ret = init_statistic_windows(tmp, payload);
 	if (ret) {
-		pr_err("failed to init statistic tracking windows\n");
-		vfree(tmp->vaddr[L1]);
-		tmp->vaddr[L1] = NULL;
 		kfree(tmp);
 		return ret;
 	}
@@ -1021,34 +1087,13 @@ static int init_access_statistic_pid_2m(struct access_add_pid_payload *payload)
 
 static int init_access_statistic_pid_4k(struct access_add_pid_payload *payload)
 {
-	struct statistics_tracking_info *tmp, *ap;
-	int l1_node, l2_node, ret;
+	struct statistics_tracking_info *tmp;
 	u64 total_pages, total_size_gb, suggested_scan_time;
-	unsigned long numa_nodes;
+	int ret;
 
 	if (!payload)
 		return -EINVAL;
-
-	numa_nodes = (unsigned long)payload->numa_nodes;
-	l1_node = find_first_local_numa(&numa_nodes);
-	l2_node = find_first_remote_numa(&numa_nodes);
-	if (l1_node == NUMA_NO_NODE) {
-		pr_err("invalid local node passed to init statistic access of pid: %d\n",
-		       payload->pid);
-		return -EINVAL;
-	}
-
-	down_write(&statistic_lock);
-	list_for_each_entry_safe(ap, tmp, &statistic_pid_list, node) {
-		if (ap->pid == payload->pid) {
-			pr_info("statistic access pid: %d already exists, update info\n",
-				payload->pid);
-			list_del(&ap->node);
-			destroy_access_statistic_pid(ap);
-			break;
-		}
-	}
-	up_write(&statistic_lock);
+	remove_statistic_pid(payload->pid);
 
 	tmp = kzalloc(sizeof(struct statistics_tracking_info), GFP_KERNEL);
 	if (!tmp) {
@@ -1056,26 +1101,20 @@ static int init_access_statistic_pid_4k(struct access_add_pid_payload *payload)
 		return -ENOMEM;
 	}
 	tmp->pid = payload->pid;
-	tmp->l1_node = l1_node;
-	tmp->l2_node = l2_node;
 	tmp->scan_num = 0;
-	ret = scan_hva_info_4k(payload->pid, &tmp->page_num[L1],
-			       &tmp->page_num[L2], &tmp->vaddr[L1],
-			       &tmp->vaddr[L2]);
+	if (payload->pid_type == SMAP_PID_VM)
+		ret = scan_hva_info_4k_vm(payload->pid, tmp->page_num,
+					  tmp->vaddr);
+	else
+		ret = scan_hva_info_4k(payload->pid, tmp->page_num, tmp->vaddr);
 	if (ret) {
 		pr_err("failed to scan hva info for statistic tracking\n");
 		kfree(tmp);
 		return ret;
 	}
 
-	ret = init_statistic_window(&tmp->sliding_windows, payload->duration,
-				    payload->scan_time,
-				    tmp->page_num[L1] + tmp->page_num[L2],
-				    &tmp->window_num);
+	ret = init_statistic_windows(tmp, payload);
 	if (ret) {
-		pr_err("failed to init statistic tracking windows\n");
-		vfree(tmp->vaddr[L1]);
-		tmp->vaddr[L1] = NULL;
 		kfree(tmp);
 		return ret;
 	}
@@ -1098,32 +1137,41 @@ static int init_access_statistic_pid_4k(struct access_add_pid_payload *payload)
 static int init_access_statistic_pid(struct access_add_pid_payload *payload,
 				     int page_size)
 {
-	if (page_size == g_pagesize_huge)
+	if (page_size == g_pagesize_huge) {
+		if (payload->pid_type != SMAP_PID_VM) {
+			pr_err("statistic scan of pid: %d only supports VM in 2M mode\n",
+			       payload->pid);
+			return -EINVAL;
+		}
 		return init_access_statistic_pid_2m(payload);
-	else if (page_size == PAGE_SIZE)
+	}
+	if (page_size == PAGE_SIZE)
 		return init_access_statistic_pid_4k(payload);
-	else
-		return -EINVAL;
+	pr_err("unsupported page size: %d of pid: %d for statistic scan\n",
+	       page_size, payload->pid);
+	return -EINVAL;
 }
 
 int access_add_statistic_pid(int len, struct access_add_pid_payload *payload,
-			     int page_size)
+			     u32 stride, int page_size)
 {
 	int ret = 0;
 	int i;
 	for (i = 0; i < len; i++) {
-		if (payload[i].type != STATISTIC_SCAN)
+		struct access_add_pid_payload *p =
+			access_add_pid_payload_at(payload, i, stride);
+		if (p->type != STATISTIC_SCAN)
 			continue;
-		if (payload[i].duration > MAX_SCAN_DURATION_SEC) {
+		if (p->duration > MAX_SCAN_DURATION_SEC) {
 			pr_err("invalid scan duration: %u of pid: %d passed to add statistic access tracking\n",
-			       payload[i].duration, payload[i].pid);
+			       p->duration, p->pid);
 			return -EINVAL;
 		}
-		pr_debug("init access statistic pid %d\n", payload[i].pid);
-		ret = init_access_statistic_pid(&payload[i], page_size);
+		pr_debug("init access statistic pid %d\n", p->pid);
+		ret = init_access_statistic_pid(p, page_size);
 		if (ret) {
 			pr_err("failed to add statistic access pid: %d\n",
-			       payload[i].pid);
+			       p->pid);
 			return ret;
 		}
 	}
@@ -1155,10 +1203,11 @@ static void move_to_ap_data_list(struct list_head *tmp_head)
 }
 
 /*
- * 已占用 slot 的配置更新：逐字段比较，仅更新不一致项。字段集与
- * init_access_pid 的拷贝集一致(scan_time/ntimes/type/pid_type)，避免
- * 对已存在 pid 走 init_access_pid 的无谓
- * alloc/bitmap-prep/procfs/kvm-scan 开销。
+ * Config update for an already occupied slot: compare field by field and
+ * update only the mismatching ones. The field set matches the copy set of
+ * init_access_pid (scan_time/ntimes/type/pid_type), avoiding the needless
+ * alloc/bitmap-prep/procfs/kvm-scan cost of init_access_pid for an existing
+ * pid.
  */
 static void ap_slot_update_config(struct ap_slot *s,
 				  struct access_add_pid_payload *payload)
@@ -1190,7 +1239,7 @@ static void ap_slot_update_config(struct ap_slot *s,
 	up_write(&s->ap_lock);
 }
 
-int access_add_pid(int len, struct access_add_pid_payload *payload)
+int access_add_pid(int len, struct access_add_pid_payload *payload, u32 stride)
 {
 	int i, ret;
 	struct access_pid *ap, *tmp;
@@ -1198,28 +1247,31 @@ int access_add_pid(int len, struct access_add_pid_payload *payload)
 
 	for (i = 0; i < len; i++) {
 		struct ap_slot *existing;
+		struct access_add_pid_payload *p =
+			access_add_pid_payload_at(payload, i, stride);
 
-		if (payload[i].pid < 0)
+		if (p->pid < 0)
 			continue;
 		/* check if payload has duplicate pid */
 		list_for_each_entry(tmp, &tmp_head, node) {
-			if (unlikely(payload[i].pid == tmp->pid)) {
+			if (unlikely(p->pid == tmp->pid)) {
 				ret = -EINVAL;
 				goto err;
 			}
 		}
 		/*
-		 * pid 已占用 slot：原位更新配置，跳过 init_access_pid，
-		 * 无需重新 alloc/bitmap-prep/procfs/kvm-scan
+		 * pid already occupies a slot: update config in place and skip
+		 * init_access_pid, so no re-allocation/bitmap-prep/procfs/
+		 * kvm-scan is needed
 		 */
-		existing = ap_get_slot(payload[i].pid);
+		existing = ap_get_slot(p->pid);
 		if (existing) {
-			ap_slot_update_config(existing, &payload[i]);
+			ap_slot_update_config(existing, p);
 			ap_put_slot(existing);
 			continue;
 		}
 		/* allocate memory for pid */
-		ret = init_access_pid(&payload[i], &ap);
+		ret = init_access_pid(p, &ap);
 		if (ret)
 			goto err;
 		list_add_tail(&ap->node, &tmp_head);
@@ -1238,29 +1290,34 @@ err:
 
 void access_remove_ham_pid(int len, struct access_remove_pid_payload *payload)
 {
-	int i, ret;
-	struct ham_tracking_info *ap, *tmp;
+	int i;
+	struct ham_tracking_info *ap;
 	char path[MAX_PATH_LENGTH];
+	bool found;
 
-	spin_lock(&ham_lock);
 	for (i = 0; i < len; i++) {
-		list_for_each_entry_safe(ap, tmp, &ham_pid_list, node) {
-			if (ap->pid != payload[i].pid) {
-				continue;
-			}
-			ret = scnprintf(path, sizeof(path), "%d_t", ap->pid);
-			if (!ret) {
-				pr_err("write pid to path of pid: %d failed\n",
-				       ap->pid);
+		found = false;
+		spin_lock(&ham_lock);
+		list_for_each_entry(ap, &ham_pid_list, node) {
+			if (ap->pid == payload[i].pid) {
+				list_del(&ap->node);
+				found = true;
 				break;
 			}
-			remove_proc_entry("tracking_info", ap->pde);
-			remove_proc_entry(path, NULL);
-			list_del(&ap->node);
-			destroy_access_ham_pid(ap);
 		}
+		spin_unlock(&ham_lock);
+		if (!found)
+			continue;
+
+		scnprintf(path, sizeof(path), "%d_t", ap->pid);
+		/* Drop proc entries outside the lock. */
+		remove_proc_entry("tracking_info", ap->pde);
+		remove_proc_entry(path, NULL);
+		/* Wait for an in-flight reader before freeing the arrays. */
+		mutex_lock(&ham_tracking_lock);
+		destroy_access_ham_pid(ap);
+		mutex_unlock(&ham_tracking_lock);
 	}
-	spin_unlock(&ham_lock);
 }
 
 void access_remove_statistic_pid(int len,
@@ -1292,11 +1349,16 @@ void access_remove_pid(int len, struct access_remove_pid_payload *payload)
 		slot = ap_get_slot(payload[i].pid);
 		if (!slot)
 			continue;
-		/* cancel any pending/running scan work (drops work-ref if
-		 * it deactivates a pending timer); the running instance, if
-		 * any, will observe REMOVING and drop its own work-ref.
+		/* cancel any pending/running scan and swap work (each drops
+		 * its orphaned work-ref if it deactivated a pending item);
+		 * the running instance, if any, will observe REMOVING (scan)
+		 * or simply finish and drop its own work-ref (swap). Doing
+		 * this here, while holding a transient ref, guarantees neither
+		 * work is pending or running when ap_slot_remove drops the
+		 * initial ref — so reclaim cannot trigger inside a worker.
 		 */
 		cancel_ap_scan_work(slot->ap);
+		cancel_ap_swap_work(slot->ap);
 		ap_slot_remove(payload[i].pid);
 		ap_put_slot(slot); /* drop the ref taken by ap_get_slot */
 	}
@@ -1306,15 +1368,16 @@ void access_remove_all_pid(void)
 {
 	struct ham_tracking_info *ap_ham, *tmp_ham;
 	struct statistics_tracking_info *ap_statistic, *tmp_statistic;
+	LIST_HEAD(ham_removed);
 	char path[MAX_PATH_LENGTH];
-	int i, ret;
+	int i;
 
 	pr_info("remove all pid\n");
 	/* Iterate the slot table and remove each INUSE pid. ap_slot_remove
 	 * sets REMOVING and drops the initial ref; the slot is skipped by
 	 * subsequent iterations (state != INUSE), so inline iteration is safe.
 	 * Grab a transient ref per slot so the ap stays alive across
-	 * cancel_ap_scan_work + ap_slot_remove.
+	 * cancel_ap_scan_work + cancel_ap_swap_work + ap_slot_remove.
 	 */
 	for (i = 0; i < AP_MAX_SLOTS; i++) {
 		struct ap_slot *s = ap_get_slot_at(i);
@@ -1324,21 +1387,25 @@ void access_remove_all_pid(void)
 			continue;
 		pid = s->pid;
 		cancel_ap_scan_work(s->ap);
+		cancel_ap_swap_work(s->ap);
 		ap_slot_remove(pid);
 		ap_put_slot(s); /* drop the transient ref */
 	}
 
 	spin_lock(&ham_lock);
-	list_for_each_entry_safe(ap_ham, tmp_ham, &ham_pid_list, node) {
-		ret = scnprintf(path, sizeof(path), "%d_t", ap_ham->pid);
-		if (!ret)
-			continue;
+	list_splice_init(&ham_pid_list, &ham_removed);
+	spin_unlock(&ham_lock);
+
+	list_for_each_entry_safe(ap_ham, tmp_ham, &ham_removed, node) {
+		scnprintf(path, sizeof(path), "%d_t", ap_ham->pid);
 		remove_proc_entry("tracking_info", ap_ham->pde);
 		remove_proc_entry(path, NULL);
 		list_del(&ap_ham->node);
+		/* Wait for an in-flight reader before freeing the arrays. */
+		mutex_lock(&ham_tracking_lock);
 		destroy_access_ham_pid(ap_ham);
+		mutex_unlock(&ham_tracking_lock);
 	}
-	spin_unlock(&ham_lock);
 
 	down_write(&statistic_lock);
 	list_for_each_entry_safe(ap_statistic, tmp_statistic,
@@ -1355,7 +1422,7 @@ static inline void free_ap_bm(struct access_pid *ap)
 	if (!ap) {
 		return;
 	}
-	for (i = 0; i < SMAP_MAX_NUMNODES; i++) {
+	for (i = 0; i < MAX_NUMNODES; i++) {
 		vfree(ap->paddr_bm[i]);
 		ap->paddr_bm[i] = NULL;
 		ap->bm_len[i] = 0;
@@ -1367,7 +1434,7 @@ int init_ap_bm(int node_len, u64 *node_page_count, struct access_pid *ap)
 	size_t nr_bytes = sizeof(unsigned long);
 	int i;
 
-	for (i = 0; i < SMAP_MAX_NUMNODES; i++) {
+	for (i = 0; i < MAX_NUMNODES; i++) {
 		ap->page_num[i] = 0;
 		ap->bm_len[i] = BITS_TO_LONGS(node_page_count[i]);
 		if (ap->bm_len[i] == 0)
@@ -1400,7 +1467,7 @@ void change_ap_type(pid_t pid)
 void clean_last_ap_data(struct access_pid *ap)
 {
 	int i;
-	for (i = 0; i < SMAP_MAX_NUMNODES; i++) {
+	for (i = 0; i < MAX_NUMNODES; i++) {
 		vfree(ap->paddr_bm[i]);
 		ap->paddr_bm[i] = NULL;
 		ap->bm_len[i] = 0;
@@ -1415,26 +1482,41 @@ void clean_last_ap_data(struct access_pid *ap)
 int access_walk_pagemap_prepare(struct access_pid *ap)
 {
 	int ret;
-	u64 nodes_page_count[SMAP_MAX_NUMNODES] = { 0 };
+	u64 *nodes_page_count;
+
 	if (!ap) {
 		return -EINVAL;
 	}
 	if (ap->type != NORMAL_SCAN) {
 		return 0;
 	}
+
+	nodes_page_count =
+		kcalloc(MAX_NUMNODES, sizeof(*nodes_page_count), GFP_KERNEL);
+	if (!nodes_page_count) {
+		return -ENOMEM;
+	}
+
 	copy_node_page_count(nodes_page_count);
+	for (int i = nr_local_numa; i < MAX_NUMNODES; i++) {
+		nodes_page_count[i] = remote_ram_snapshot_page_count(
+			ap->remote_snapshot, i, get_scan_page_size());
+	}
 	clean_last_ap_data(ap);
-	ret = init_ap_bm(SMAP_MAX_NUMNODES, nodes_page_count, ap);
+	ret = init_ap_bm(MAX_NUMNODES, nodes_page_count, ap);
 	if (ret) {
+		kfree(nodes_page_count);
 		pr_err("unable to init access bitmap for pid: %d\n", ap->pid);
 		return ret;
 	}
 	ret = init_vm_mapping(&ap->info);
 	if (ret) {
+		kfree(nodes_page_count);
 		pr_err("unable to init vm mapping for pid: %d\n", ap->pid);
 		free_ap_bm(ap);
 		return ret;
 	}
+	kfree(nodes_page_count);
 	return 0;
 }
 
@@ -1482,8 +1564,13 @@ static int calc_absolute_pos(unsigned long *paddr_bm, size_t bm_len,
 #define INITIAL_POS ULONG_MAX
 #define INITIAL_POS_INDEX (-1)
 
-static int check_migrate_params(u64 len, u64 *addr)
+static int check_migrate_params(int nid, u64 len, u64 *addr)
 {
+	if (nid < 0 || nid >= MAX_NUMNODES) {
+		pr_err("invalid node %d passed to convert position to PA\n",
+		       nid);
+		return -EINVAL;
+	}
 	if (len == 0 || !addr) {
 		pr_err("invalid length or address passed to check\n");
 		return -EINVAL;
@@ -1501,8 +1588,8 @@ static void convert_single_address(struct access_pid *ap, int nid,
 	abs_pos->index = *addr;
 	ret = calc_absolute_pos(ap->paddr_bm[nid], ap->bm_len[nid], abs_pos);
 	if (ret < 0) {
-		pr_err("calculate pid %d %lluth page pos failed\n", ap->pid,
-		       *addr);
+		pr_err_ratelimited("calculate pid %d %lluth page pos failed\n",
+				   ap->pid, *addr);
 		*addr = INVALID_PADDR;
 		return;
 	}
@@ -1515,12 +1602,14 @@ static void convert_single_address(struct access_pid *ap, int nid,
 	if (nid < nr_local_numa) {
 		ret = calc_acidx_paddr_acpi(nid, abs_pos->pos, addr, page_size);
 	} else {
-		ret = calc_acidx_paddr_iomem(nid, abs_pos->pos, addr,
-					     page_size);
+		ret = remote_ram_snapshot_acidx_paddr(ap->remote_snapshot, nid,
+						      abs_pos->pos, addr,
+						      page_size);
 	}
 
 	if (ret) {
-		pr_err("calculate acidx %lx paddr failed\n", abs_pos->index);
+		pr_err_ratelimited("calculate acidx %lx paddr failed\n",
+				   abs_pos->index);
 		*addr = INVALID_PADDR;
 	}
 }
@@ -1538,7 +1627,7 @@ int convert_pos_to_paddr_sorted(pid_t pid, int nid, u64 len, u64 *addr)
 	int page_size = is_access_hugepage() ? g_pagesize_huge : PAGE_SIZE;
 	int ret;
 
-	ret = check_migrate_params(len, addr);
+	ret = check_migrate_params(nid, len, addr);
 	if (ret) {
 		return ret;
 	}
@@ -1556,6 +1645,9 @@ int convert_pos_to_paddr_sorted(pid_t pid, int nid, u64 len, u64 *addr)
 		 len, pid, nid);
 	for (i = 0; i < len; i++) {
 		convert_single_address(ap, nid, page_size, &addr[i], &abs_pos);
+		/* up to MAX_MIG_LIST_NR (2^28) entries; ap_lock is an rwsem */
+		if (!(i % 4096))
+			cond_resched();
 	}
 	up_read(&slot->ap_lock);
 

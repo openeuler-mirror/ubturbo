@@ -13,6 +13,7 @@
 #include "manage/access_ioctl.h"
 #include "manage/device.h"
 #include "manage/manage.h"
+#include "manage/node_matrix.h"
 #include "manage/smap_config.h"
 #include "manage/thread.h"
 #include "securec.h"
@@ -20,6 +21,17 @@
 #include "smap_interface.h"
 #include "smap_user_log.h"
 #include "strategy/migration.h"
+#include "strategy/strategy_config.h"
+
+static inline NumaBitmap BmFromWord(unsigned long w)
+{
+    NumaBitmap bm = {};
+    (void)NumaBitmapAlloc(&bm);
+    if (bm.bits != NULL) {
+        bm.bits[0] = w;
+    }
+    return bm;
+}
 
 using namespace std;
 
@@ -145,7 +157,9 @@ TEST_F(InterfaceTest, TestCheckPidtypeTwo)
     uint32_t pageType;
 
     pageType = PAGETYPE_NORMAL;
-    MOCKER((int (*)(char *, unsigned long, unsigned long, char const *, void *))snprintf_s).stubs().will(returnValue(0));
+    MOCKER((int (*)(char *, unsigned long, unsigned long, char const *, void *))snprintf_s)
+        .stubs()
+        .will(returnValue(0));
     MOCKER(reinterpret_cast<int (*)(const char *, int)>(open)).stubs().will(returnValue(-1));
     ret = CheckPidtype(pageType);
     EXPECT_EQ(-ENODEV, ret);
@@ -157,7 +171,9 @@ TEST_F(InterfaceTest, TestCheckPidtypeThree)
     uint32_t pageType;
 
     pageType = PAGETYPE_NORMAL;
-    MOCKER((int (*)(char *, unsigned long, unsigned long, char const *, void *))snprintf_s).stubs().will(returnValue(0));
+    MOCKER((int (*)(char *, unsigned long, unsigned long, char const *, void *))snprintf_s)
+        .stubs()
+        .will(returnValue(0));
 
     MOCKER(reinterpret_cast<int (*)(const char *, int)>(open)).stubs().will(returnValue(0));
     MOCKER(reinterpret_cast<int (*)(int, unsigned long, void *)>(ioctl)).stubs().will(returnValue(0));
@@ -171,7 +187,9 @@ TEST_F(InterfaceTest, TestCheckPidtypeFour)
     uint32_t pageType;
 
     pageType = PAGETYPE_NORMAL;
-    MOCKER((int (*)(char *, unsigned long, unsigned long, char const *, void *))snprintf_s).stubs().will(returnValue(0));
+    MOCKER((int (*)(char *, unsigned long, unsigned long, char const *, void *))snprintf_s)
+        .stubs()
+        .will(returnValue(0));
 
     MOCKER(reinterpret_cast<int (*)(const char *, int)>(open)).stubs().will(returnValue(0));
     MOCKER(reinterpret_cast<int (*)(int, unsigned long, void *)>(ioctl)).stubs().will(returnValue(-1));
@@ -267,7 +285,6 @@ TEST_F(InterfaceTest, TestInitAllThreads)
 }
 
 extern "C" bool GetFileConfSwitchConfig(void);
-extern "C" uint32_t GetMigratePeriodConfig(void);
 TEST_F(InterfaceTest, TestInitAllThreadsHugeMode)
 {
     int ret;
@@ -278,7 +295,10 @@ TEST_F(InterfaceTest, TestInitAllThreadsHugeMode)
     MOCKER(GetFileConfSwitchConfig).stubs().will(returnValue(false));
     MOCKER(ThreadPoolInit).stubs().will(returnValue(0));
     MOCKER(InitEventLoop).stubs().will(returnValue(0));
-    MOCKER(InitScanMigrateThread).stubs().will(returnValue(0));
+    MOCKER(InitScanMigrateThread)
+        .expects(once())
+        .with(any(), eq(uint32_t(LIGHT_STABLE_MIGRATE_CYCLE)))
+        .will(returnValue(0));
     ret = InitAllThreads(&pm);
     EXPECT_EQ(0, ret);
 }
@@ -293,7 +313,10 @@ TEST_F(InterfaceTest, TestInitAllThreadsProcessMode)
     MOCKER(GetFileConfSwitchConfig).stubs().will(returnValue(false));
     MOCKER(ThreadPoolInit).stubs().will(returnValue(0));
     MOCKER(InitEventLoop).stubs().will(returnValue(0));
-    MOCKER(InitScanMigrateThread).stubs().will(returnValue(0));
+    MOCKER(InitScanMigrateThread)
+        .expects(once())
+        .with(any(), eq(uint32_t(PROCESS_LIGHT_STABLE_MIGRATE_CYCLE)))
+        .will(returnValue(0));
     ret = InitAllThreads(&pm);
     EXPECT_EQ(0, ret);
 }
@@ -304,7 +327,9 @@ extern "C" bool IsOnlineRemoteNidValid(int nid);
 TEST_F(InterfaceTest, IsRemoteNidValid)
 {
     int nid = -1;
-    struct ProcessManager pm; memset(&pm, 0, sizeof(pm)); pm.nrLocalNuma = 2;
+    struct ProcessManager pm;
+    memset(&pm, 0, sizeof(pm));
+    pm.nrLocalNuma = 2;
     MOCKER(GetProcessManager).stubs().will(returnValue(&pm));
     bool ret = IsRemoteNidValid(nid);
     EXPECT_EQ(false, ret);
@@ -313,7 +338,9 @@ TEST_F(InterfaceTest, IsRemoteNidValid)
 TEST_F(InterfaceTest, IsRemoteNidValidOne)
 {
     int nid = 3;
-    struct ProcessManager pm; memset(&pm, 0, sizeof(pm)); pm.nrLocalNuma = 2;
+    struct ProcessManager pm;
+    memset(&pm, 0, sizeof(pm));
+    pm.nrLocalNuma = 2;
     MOCKER(GetProcessManager).stubs().will(returnValue(&pm));
     bool ret = IsRemoteNidValid(nid);
     EXPECT_EQ(true, ret);
@@ -322,7 +349,9 @@ TEST_F(InterfaceTest, IsRemoteNidValidOne)
 TEST_F(InterfaceTest, IsRemoteNidValidTwo)
 {
     int nid = 4;
-    struct ProcessManager pm; memset(&pm, 0, sizeof(pm)); pm.nrLocalNuma = 2;
+    struct ProcessManager pm;
+    memset(&pm, 0, sizeof(pm));
+    pm.nrLocalNuma = 2;
     MOCKER(GetProcessManager).stubs().will(returnValue(&pm));
     int ret = IsRemoteNidValid(nid);
     EXPECT_EQ(true, ret);
@@ -382,6 +411,7 @@ extern "C" bool IsDestNidVaild(int nid, pid_t pid);
 TEST_F(InterfaceTest, IsMigParaValid)
 {
     struct MigrateOutPayload payload = {
+        .srcNid = NUMA_NO_NODE,
         .pid = 123,
         .count = 1,
     };
@@ -399,6 +429,7 @@ TEST_F(InterfaceTest, IsMigParaValid)
 TEST_F(InterfaceTest, IsMigParaValidGreaterThanMigrateMode)
 {
     struct MigrateOutPayload payload = {
+        .srcNid = NUMA_NO_NODE,
         .pid = 123,
         .count = 1,
     };
@@ -427,6 +458,7 @@ TEST_F(InterfaceTest, IsMigParaValidLessThanMigrateMode)
 {
     bool ret;
     struct MigrateOutPayload payload = {
+        .srcNid = NUMA_NO_NODE,
         .pid = 123,
         .count = 1,
     };
@@ -444,6 +476,7 @@ TEST_F(InterfaceTest, IsMigParaValidWaterlineModeAndMigMemsizeMode)
 {
     bool ret;
     struct MigrateOutPayload payload = {
+        .srcNid = NUMA_NO_NODE,
         .pid = 123,
         .count = 1,
     };
@@ -462,6 +495,7 @@ TEST_F(InterfaceTest, IsMigParaValidMemPoolModeAndMigRatioMode)
 {
     bool ret;
     struct MigrateOutPayload payload = {
+        .srcNid = NUMA_NO_NODE,
         .pid = 123,
         .count = 1,
     };
@@ -480,6 +514,7 @@ TEST_F(InterfaceTest, IsMigParaValidMigRatioModeWithInvalidRatio)
 {
     bool ret;
     struct MigrateOutPayload payload = {
+        .srcNid = NUMA_NO_NODE,
         .pid = 123,
         .count = 1,
     };
@@ -498,6 +533,7 @@ TEST_F(InterfaceTest, IsMigParaValidInvalidMemSize)
 {
     bool ret;
     struct MigrateOutPayload payload = {
+        .srcNid = NUMA_NO_NODE,
         .pid = 123,
         .count = 1,
     };
@@ -513,11 +549,29 @@ TEST_F(InterfaceTest, IsMigParaValidInvalidMemSize)
     EXPECT_EQ(false, ret);
 }
 
+TEST_F(InterfaceTest, TestIsMigParaValidSourceLocalNid)
+{
+    struct MigrateOutPayload payload = {
+        .srcNid = NUMA_NO_NODE,
+        .pid = 123,
+        .count = 0,
+    };
+    g_processManager.nrLocalNuma = 4;
+
+    EXPECT_TRUE(IsMigParaValid(&payload));
+    payload.srcNid = 3;
+    EXPECT_TRUE(IsMigParaValid(&payload));
+    payload.srcNid = 4;
+    EXPECT_FALSE(IsMigParaValid(&payload));
+    payload.srcNid = NUMA_NO_NODE - 1;
+    EXPECT_FALSE(IsMigParaValid(&payload));
+}
+
 TEST_F(InterfaceTest, TestIsDestNidVaild)
 {
     ProcessAttr attr = {};
     attr.pid = 1;
-    attr.numaAttr.numaNodes = 0b00010001;
+    attr.numaAttr.numaNodes = BmFromWord(0b00010001);
     MOCKER(GetProcessAttr).stubs().will(returnValue((ProcessAttr *)nullptr));
     bool ret = IsDestNidVaild(1, 1);
     EXPECT_EQ(true, ret);
@@ -620,7 +674,8 @@ TEST_F(InterfaceTest, TestCheckMigrateOutMsgMigOutCount)
      * scanType 须显式置为 NORMAL_SCAN：零初始化时为 HAM_SCAN，会被
      * CheckMigrateOutMsg 的跟踪模式校验拒绝。 */
     ProcessAttr processes = {.pid = msg.payload[0].pid, .scanType = NORMAL_SCAN, .next = nullptr};
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &processes);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &processes);
     MOCKER(GetPidTypeFromComm).stubs().will(returnValue((int)VM_TYPE));
     MOCKER(IsPidUsingHugePages).stubs().will(returnValue((int)true));
     MOCKER(IsMigParaValid).stubs().will(returnValue(true));
@@ -668,7 +723,7 @@ TEST_F(InterfaceTest, TestCheckMigrateOutMsgInvalidDestNid)
 
     // nid not match numaNodes bitmap
     ProcessAttr processes = {.pid = msg.payload[0].pid, .next = nullptr};
-    processes.numaAttr.numaNodes = 0x20;
+    processes.numaAttr.numaNodes = BmFromWord(0x20);
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &processes);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&processes));
     MOCKER(IsMigParaValid).stubs().will(returnValue(false));
@@ -688,7 +743,7 @@ TEST_F(InterfaceTest, TestCheckMigrateOutMsgInvalidMigrateMode)
     g_processManager.nr[VM_TYPE] = 1;
     g_processManager.nrLocalNuma = 4;
     ProcessAttr processes = {.pid = msg.payload[0].pid, .next = nullptr};
-    processes.numaAttr.numaNodes = 0x10;
+    processes.numaAttr.numaNodes = BmFromWord(0x10);
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &processes);
 
     MOCKER(IsNidInNumastat).stubs().will(returnValue(true));
@@ -802,7 +857,7 @@ static int CheckPreparedCandidateTrackingPayload(int len, struct AccessAddPidPay
     EXPECT_EQ(NORMAL_SCAN, payload[0].type);
     EXPECT_EQ(200U, payload[0].scanTime);
     EXPECT_EQ(60U, payload[0].duration);
-    EXPECT_EQ(0x35U, payload[0].numaNodes);
+    EXPECT_EQ(0x35U, payload[0].numaNodes.bits[0]);
     return 0;
 }
 
@@ -813,7 +868,7 @@ TEST_F(InterfaceTest, TestTrackMigrateOutCandidatesUsesPreparedState)
     prepared.scanType = NORMAL_SCAN;
     prepared.scanTime = 200;
     prepared.duration = 60;
-    prepared.numaAttr.numaNodes = 0x35;
+    prepared.numaAttr.numaNodes = BmFromWord(0x35);
     ProcessManageCandidate candidates[2] = {};
     candidates[0].prepared = &prepared;
     candidates[1].prepared = &prepared;
@@ -825,9 +880,25 @@ TEST_F(InterfaceTest, TestTrackMigrateOutCandidatesUsesPreparedState)
 }
 
 extern "C" int BuildMigrateOutProcessParamWithCapacityPolicy(const struct MigrateOutPayload *payload,
-                                                              ProcessParam *param, bool ignoreRemoteCapacity);
+                                                             ProcessParam *param, bool ignoreRemoteCapacity);
 extern "C" int PrepareProcessManageCandidate(ProcessParam *param, PidType type, ProcessManageCandidate *candidate);
 extern "C" void DiscardMigrateOutCandidates(ProcessManageCandidate *candidates, int count);
+TEST_F(InterfaceTest, TestBuildMigrateOutProcessParamKeepsSourceLocalNid)
+{
+    struct MigrateOutPayload payload = {
+        .srcNid = 2,
+        .pid = 1234,
+        .count = 1,
+        .inner = {{.destNid = 4, .ratio = 25, .migrateMode = MIG_RATIO_MODE}},
+    };
+    ProcessParam param = {};
+
+    ASSERT_EQ(0, BuildMigrateOutProcessParamWithCapacityPolicy(&payload, &param, false));
+    EXPECT_TRUE(param.targetConfigValid);
+    EXPECT_EQ(2, param.targetConfig.sourceLocalNid);
+    EXPECT_FALSE(param.ignoreRemoteCapacity);
+}
+
 TEST_F(InterfaceTest, TestSmapMigrateOut)
 {
     int ret;
@@ -924,13 +995,13 @@ TEST_F(InterfaceTest, TestSmapMigrateOutPartialPidNotExist)
     EXPECT_TRUE(EnvMutexIsRelease(&g_processManager.threadLock));
 }
 
-extern "C" int BuildGroupPolicy(const struct GroupedMigrateOutPayload *payload, const uint64_t numaPages[MAX_NODES],
+extern "C" int BuildGroupPolicy(const struct GroupedMigrateOutPayload *payload, const uint64_t numaPages[SMAP_MAX_NUMNODES],
                                 GroupMigrationPolicy *policy);
 TEST_F(InterfaceTest, TestBuildGroupPolicyInitSharedTargetUsedPages)
 {
     struct GroupedMigrateOutPayload payload = {};
     GroupMigrationPolicy policy = {};
-    uint64_t numaPages[MAX_NODES] = {0};
+    uint64_t numaPages[SMAP_MAX_NUMNODES] = {0};
 
     g_pageSizeHuge = PAGESIZE_2M;
     g_processManager.nrLocalNuma = 4;
@@ -949,18 +1020,22 @@ TEST_F(InterfaceTest, TestBuildGroupPolicyInitSharedTargetUsedPages)
     payload.groups[1].targets[0].nid = 4;
     payload.groups[1].targets[0].size = 8192;
     numaPages[4] = 3;
+    /* InitGroupedUsedPages 按 g_remoteNids 迭代，需注册远端节点 4 */
+    g_remoteNids[0] = 4;
+    g_nrRemote = 1;
 
     int ret = BuildGroupPolicy(&payload, numaPages, &policy);
     EXPECT_EQ(0, ret);
     EXPECT_EQ((uint64_t)1, policy.groups[0].targets[0].usedPages);
     EXPECT_EQ((uint64_t)2, policy.groups[1].targets[0].usedPages);
+    g_nrRemote = 0;
 }
 
 TEST_F(InterfaceTest, TestBuildGroupPolicyRejectUnmanagedRemotePages)
 {
     struct GroupedMigrateOutPayload payload = {};
     GroupMigrationPolicy policy = {};
-    uint64_t numaPages[MAX_NODES] = { 0 };
+    uint64_t numaPages[SMAP_MAX_NUMNODES] = { 0 };
 
     g_pageSizeHuge = PAGESIZE_2M;
     g_processManager.nrLocalNuma = 4;
@@ -973,16 +1048,20 @@ TEST_F(InterfaceTest, TestBuildGroupPolicyRejectUnmanagedRemotePages)
     payload.groups[0].targets[0].nid = 4;
     payload.groups[0].targets[0].size = 4096;
     numaPages[5] = 1;
+    g_remoteNids[0] = 4;
+    g_remoteNids[1] = 5;
+    g_nrRemote = 2;
 
     int ret = BuildGroupPolicy(&payload, numaPages, &policy);
     EXPECT_EQ(-EINVAL, ret);
+    g_nrRemote = 0;
 }
 
 TEST_F(InterfaceTest, TestBuildGroupPolicyRejectRemotePagesExceedQuota)
 {
     struct GroupedMigrateOutPayload payload = {};
     GroupMigrationPolicy policy = {};
-    uint64_t numaPages[MAX_NODES] = { 0 };
+    uint64_t numaPages[SMAP_MAX_NUMNODES] = { 0 };
 
     g_pageSizeHuge = PAGESIZE_2M;
     g_processManager.nrLocalNuma = 4;
@@ -995,9 +1074,12 @@ TEST_F(InterfaceTest, TestBuildGroupPolicyRejectRemotePagesExceedQuota)
     payload.groups[0].targets[0].nid = 4;
     payload.groups[0].targets[0].size = 2048;
     numaPages[4] = 2;
+    g_remoteNids[0] = 4;
+    g_nrRemote = 1;
 
     int ret = BuildGroupPolicy(&payload, numaPages, &policy);
     EXPECT_EQ(-EINVAL, ret);
+    g_nrRemote = 0;
 }
 
 extern "C" int CheckGroupedTarget(const struct MigrationGroup *group, int payloadIdx, int groupIdx);
@@ -1116,7 +1198,8 @@ TEST_F(InterfaceTest, TestCheckGroupedPayloadAllowsMigratePendingUpdate)
     current.state = PROC_MIGRATE;
     current.groupPolicy.enabled = true;
     current.next = nullptr;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &current);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &current);
     g_processManager.nrLocalNuma = 4;
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
     MOCKER(IsNodeForbidden).stubs().will(returnValue(false));
@@ -1134,11 +1217,11 @@ TEST_F(InterfaceTest, TestCheckGroupedPayloadAllowsMigratePendingUpdate)
 extern "C" int CheckGroupedMigrateOutMsg(struct GroupedMigrateOutMsg *msg, int pidType);
 extern "C" int BuildGroupedPolicies(struct GroupedMigrateOutMsg *msg,
                                     GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT]);
-extern "C" int ProcessAddGroupedTrackingManage(struct GroupedMigrateOutMsg *msg, uint32_t *nodeBitmap);
-extern "C" int AddGroupedProcessesToGlobalManager(struct GroupedMigrateOutMsg *msg, uint32_t *nodeBitmap,
+extern "C" int ProcessAddGroupedTrackingManage(struct GroupedMigrateOutMsg *msg, NumaBitmap *nodeBitmap);
+extern "C" int AddGroupedProcessesToGlobalManager(struct GroupedMigrateOutMsg *msg, NumaBitmap *nodeBitmap,
                                                   GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT],
                                                   bool keepTracking[MAX_NR_GROUPED_MIGOUT]);
-extern "C" int AddGroupedProcessesToGlobalManagerFiltered(struct GroupedMigrateOutMsg *msg, uint32_t *nodeBitmap,
+extern "C" int AddGroupedProcessesToGlobalManagerFiltered(struct GroupedMigrateOutMsg *msg, NumaBitmap *nodeBitmap,
                                                           GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT],
                                                           bool keepTracking[MAX_NR_GROUPED_MIGOUT],
                                                           const bool *pendingUpdate);
@@ -1230,16 +1313,18 @@ static int CheckGroupedAccessAddPidPayload(int len, struct AccessAddPidPayload *
     EXPECT_EQ(1234, payload[0].pid);
     EXPECT_EQ(NORMAL_SCAN, payload[0].type);
     EXPECT_EQ(SCAN_TIME_2M, payload[0].scanTime);
-    EXPECT_EQ((uint32_t)0x11, payload[0].numaNodes);
+    EXPECT_EQ(0x11UL, payload[0].numaNodes.bits[0]);
     EXPECT_EQ(NON_EXIST_PID, payload[1].pid);
-    EXPECT_EQ((uint32_t)0x22, payload[1].numaNodes);
+    EXPECT_EQ(0x22UL, payload[1].numaNodes.bits[0]);
     return 0;
 }
 
 TEST_F(InterfaceTest, TestProcessAddGroupedTrackingManageBuildsPayload)
 {
     struct GroupedMigrateOutMsg msg = {};
-    uint32_t nodeBitmap[MAX_NR_GROUPED_MIGOUT] = {0x11, 0x22};
+    NumaBitmap nodeBitmap[MAX_NR_GROUPED_MIGOUT] = {};
+    nodeBitmap[0] = BmFromWord(0x11);
+    nodeBitmap[1] = BmFromWord(0x22);
 
     msg.count = 2;
     msg.payload[0].pid = 1234;
@@ -1274,7 +1359,7 @@ TEST_F(InterfaceTest, TestGroupedMigrateOutRollsBackTrackingWhenManageFailed)
 TEST_F(InterfaceTest, TestGroupedManageFailureKeepsExistingPidTracking)
 {
     struct GroupedMigrateOutMsg msg = {};
-    uint32_t nodeBitmap[MAX_NR_GROUPED_MIGOUT] = {0};
+    NumaBitmap nodeBitmap[MAX_NR_GROUPED_MIGOUT] = {};
     GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT] = {};
     bool keepTracking[MAX_NR_GROUPED_MIGOUT] = {0};
     ProcessAttr existing = {};
@@ -1294,7 +1379,7 @@ TEST_F(InterfaceTest, TestGroupedManageFailureKeepsExistingPidTracking)
 TEST_F(InterfaceTest, TestGroupedManageFailureKeepsPendingPidTracking)
 {
     struct GroupedMigrateOutMsg msg = {};
-    uint32_t nodeBitmap[MAX_NR_GROUPED_MIGOUT] = {0};
+    NumaBitmap nodeBitmap[MAX_NR_GROUPED_MIGOUT] = {};
     GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT] = {};
     bool keepTracking[MAX_NR_GROUPED_MIGOUT] = {0};
     bool pendingUpdate[MAX_NR_GROUPED_MIGOUT] = {true, false};
@@ -1322,7 +1407,7 @@ static int CheckGroupedRollbackRemovePayload(int len, struct AccessRemovePidPayl
 TEST_F(InterfaceTest, TestGroupedTrackingRollbackSkipsKeptPid)
 {
     struct GroupedMigrateOutMsg msg = {};
-    bool keepTracking[MAX_NR_GROUPED_MIGOUT] = { 0 };
+    bool keepTracking[MAX_NR_GROUPED_MIGOUT] = {0};
 
     msg.count = 2;
     msg.payload[0].pid = 1234;
@@ -1399,7 +1484,7 @@ TEST_F(InterfaceTest, TestSmapMigrateBackWithProcessIdleCheckFailed)
 TEST_F(InterfaceTest, TestSmapMigrateBackSuccess)
 {
     int ret;
-    struct MigrateBackMsg msgc = { .taskID = 1, .count = 1, .payload = { { 4, 5, 1 } } };
+    struct MigrateBackMsg msgc = {.taskID = 1, .count = 1, .payload = {{4, 5, 1}}};
 
     EnvAtomicSet(&g_status, 1);
     EnvAtomicSet(&g_forbiddenNodes[4], 0);
@@ -1416,7 +1501,7 @@ TEST_F(InterfaceTest, TestSmapMigrateBackSuccess)
 
 TEST_F(InterfaceTest, TestSmapMigrateBackReadyFailedClearBusyOnly)
 {
-    struct MigrateBackMsg msg = { .taskID = 1, .count = 1, .payload = { { 4, 5, 1 } } };
+    struct MigrateBackMsg msg = {.taskID = 1, .count = 1, .payload = {{4, 5, 1}}};
 
     EnvAtomicSet(&g_status, 1);
     EnvAtomicSet(&g_forbiddenNodes[4], NODE_FORBIDDEN_USER);
@@ -1431,7 +1516,7 @@ TEST_F(InterfaceTest, TestSmapMigrateBackReadyFailedClearBusyOnly)
 
 TEST_F(InterfaceTest, TestSmapMigrateBackIoctlFailedClearBusyOnly)
 {
-    struct MigrateBackMsg msg = { .taskID = 1, .count = 1, .payload = { { 4, 5, 1 } } };
+    struct MigrateBackMsg msg = {.taskID = 1, .count = 1, .payload = {{4, 5, 1}}};
 
     EnvAtomicSet(&g_status, 1);
     EnvAtomicSet(&g_forbiddenNodes[4], NODE_FORBIDDEN_USER);
@@ -1448,7 +1533,7 @@ TEST_F(InterfaceTest, TestSmapMigrateBackIoctlFailedClearBusyOnly)
 
 TEST_F(InterfaceTest, TestSmapMigrateBackRejectBusyNode)
 {
-    struct MigrateBackMsg msg = { .taskID = 1, .count = 1, .payload = { { 4, 5, 1 } } };
+    struct MigrateBackMsg msg = {.taskID = 1, .count = 1, .payload = {{4, 5, 1}}};
 
     EnvAtomicSet(&g_status, 1);
     EnvAtomicSet(&g_forbiddenNodes[4], NODE_FORBIDDEN_MIGBACK_BUSY);
@@ -1474,12 +1559,12 @@ TEST_F(InterfaceTest, TestCheckSmapRemoveMsgWithIsCountValidFailed)
 
 TEST_F(InterfaceTest, TestCheckSmapRemoveMsgWithPageTypeMismatch)
 {
+    struct RemoveMsg msg = {.count = 1};
+    int pageType = PAGETYPE_HUGE;
     int ret;
-    struct RemoveMsg msg;
-    int pidType = VM_TYPE;
     MOCKER(IsCountValid).stubs().will(returnValue(true));
     MOCKER(IsPageTypeConsistent).stubs().will(returnValue(false));
-    ret = CheckSmapRemoveMsg(&msg, pidType);
+    ret = CheckSmapRemoveMsg(&msg, pageType);
     EXPECT_EQ(-EINVAL, ret);
 }
 
@@ -1504,7 +1589,8 @@ TEST_F(InterfaceTest, TestCheckSmapRemoveMsgIgnoresNidFields)
 TEST_F(InterfaceTest, TestCheckSmapRemoveMsgAcceptsPartialRemoteRemove)
 {
     struct RemoveMsg msg = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.nrLocalNuma = 4;
     msg.count = 1;
     msg.payload[0].pid = 1024;
@@ -1526,7 +1612,8 @@ TEST_F(InterfaceTest, TestCheckSmapRemoveMsgAcceptsPartialRemoteRemove)
 TEST_F(InterfaceTest, TestCheckSmapRemoveMsgRejectsInvalidPartialRemoteNid)
 {
     struct RemoveMsg msg = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.nrLocalNuma = 4;
     msg.count = 1;
     msg.payload[0].pid = 1024;
@@ -1545,7 +1632,8 @@ TEST_F(InterfaceTest, TestCheckSmapRemoveMsgRejectsInvalidPartialRemoteNid)
 TEST_F(InterfaceTest, TestCheckSmapRemoveMsgRejectsDuplicatePartialRemoteNid)
 {
     struct RemoveMsg msg = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.nrLocalNuma = 4;
     msg.count = 1;
     msg.payload[0].pid = 1024;
@@ -1589,7 +1677,8 @@ TEST_F(InterfaceTest, TestCheckSmapRemoveGroupedPidLockedRejectsPartialRemove)
     msg.payload[0].nid[0] = 4;
     attr.pid = 1024;
     attr.groupPolicy.enabled = true;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     int ret = CheckSmapRemoveGroupedPidLocked(&msg);
     EXPECT_EQ(-EINVAL, ret);
@@ -1671,7 +1760,7 @@ TEST_F(InterfaceTest, TestSmapEnableNodeWithInvalidNid)
 {
     int ret;
     struct EnableNodeMsg msg = {};
-    msg.nid = MAX_NODES;
+    msg.nid = SMAP_MAX_NUMNODES;
     EnvAtomicSet(&g_status, 1);
     ret = ubturbo_smap_node_enable(&msg);
     EXPECT_EQ(-EINVAL, ret);
@@ -1748,7 +1837,10 @@ extern "C" void RecoverRemoveInvalidProcess(void);
 TEST_F(InterfaceTest, TestRecoverRemoveInvalidProcess)
 {
     int ret;
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager)); manager.nr[0] = 0; manager.nr[1] = 2;
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
+    manager.nr[0] = 0;
+    manager.nr[1] = 2;
     ProcessAttr *attr;
     ProcessAttr *attr1;
     ProcessAttr *attr2;
@@ -1788,7 +1880,8 @@ TEST_F(InterfaceTest, TestRecoverAllMMapType)
     ProcessAttr attr = {};
     attr.pid = 1234;
     attr.next = nullptr;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     MOCKER(VMPreprocess).stubs().will(returnValue(-1));
 
@@ -1801,6 +1894,12 @@ extern "C" int SyncProcessToKernel(void);
 TEST_F(InterfaceTest, TestRecover)
 {
     int ret;
+
+    /* 模拟未 start 时的 Recover 直调：此时 nrLocalNuma 尚未上报且远端账本
+     * 数组未分配。前序用例可能给 g_processManager.nrLocalNuma 留下非零残
+     * 留值，导致真实执行的 SyncAllProcessConfig 解引用未分配的 privateSize，
+     * 这里显式归零对齐生产前置状态。 */
+    g_processManager.nrLocalNuma = 0;
 
     MOCKER(RecoverFromConfig).stubs().will(returnValue(-EPERM));
     ret = Recover();
@@ -1886,6 +1985,9 @@ TEST_F(InterfaceTest, TestSmapInitWithRecoverFailed)
     MOCKER(ProcessManagerInit).stubs().will(returnValue(0));
     MOCKER(DestroyProcessManager).stubs().will(ignoreReturnValue());
     MOCKER(InitTrackingDev).stubs().will(returnValue(0));
+    /* start 链上 InitTrackingDev 之后会分配远端账本数组，本用例只关注
+     * Recover 失败路径，直接 mock 分配成功 */
+    MOCKER(InitRemoteNumaInfoArrays).stubs().will(returnValue(0));
     MOCKER(AccessIoctlRemoveAllPid).stubs().will(returnValue(0));
     MOCKER(IsHugeMode).stubs().will(returnValue(false));
     MOCKER(Recover).stubs().will(returnValue(-EINVAL));
@@ -1903,6 +2005,7 @@ TEST_F(InterfaceTest, TestSmapInitWithInitAllThreadsFailed)
     MOCKER(ProcessManagerInit).stubs().will(returnValue(0));
     MOCKER(DestroyProcessManager).stubs().will(ignoreReturnValue());
     MOCKER(InitTrackingDev).stubs().will(returnValue(0));
+    MOCKER(InitRemoteNumaInfoArrays).stubs().will(returnValue(0));
     MOCKER(AccessIoctlRemoveAllPid).stubs().will(returnValue(0));
     MOCKER(IsHugeMode).stubs().will(returnValue(false));
     MOCKER(Recover).stubs().will(returnValue(0));
@@ -1925,6 +2028,7 @@ TEST_F(InterfaceTest, TestSmapInit)
     MOCKER(ProcessManagerInit).stubs().will(returnValue(0));
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     MOCKER(InitTrackingDev).stubs().will(returnValue(0));
+    MOCKER(InitRemoteNumaInfoArrays).stubs().will(returnValue(0));
     MOCKER(IsHugeMode).stubs().will(returnValue(false));
     MOCKER(Recover).stubs().will(returnValue(0));
     MOCKER(InitAllThreads).stubs().will(returnValue(0));
@@ -2042,11 +2146,12 @@ TEST_F(InterfaceTest, TestSyncProcessToKernel)
 {
     ProcessAttr attr = {};
     attr.pid = 123;
-    attr.numaAttr.numaNodes = 0b00010001;
+    attr.numaAttr.numaNodes = BmFromWord(0b00010001);
     attr.scanTime = 1000;
     attr.scanType = NORMAL_SCAN;
     attr.next = nullptr;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     MOCKER(GetCurrentMaxNrPid).stubs().will(returnValue(1));
     MOCKER(GetProcessManager).stubs().will(returnValue(&g_processManager));
@@ -2141,11 +2246,10 @@ TEST_F(InterfaceTest, TestSetSmapRemoteNumaInfoMsgSizeInvalid)
     EXPECT_EQ(-EINVAL, ret);
 }
 
-extern "C" int CheckQueryVMFreqMsgValid(int pid, uint16_t *data, uint16_t lengthIn, uint16_t *lengthOut,
+extern "C" int CheckQueryVMFreqMsgValid(int pid, uint16_t *data, uint32_t lengthIn, uint32_t *lengthOut,
                                         int dataSource);
-extern "C" int QueryVMFreqFromKernel(int pid, uint16_t *data, uint16_t lengthIn, uint16_t *lengthOut);
-extern "C" int QueryVMFreqFromUser(int pid, uint16_t *data, uint16_t lengthIn, uint16_t *lengthOut);
-extern "C" int ubturbo_smap_freq_query(int pid, uint16_t *data, uint32_t lengthIn, uint32_t *lengthOut, int dataSource);
+extern "C" int QueryVMFreqFromKernel(int pid, uint16_t *data, uint32_t lengthIn, uint32_t *lengthOut);
+extern "C" int QueryVMFreqFromUser(int pid, uint16_t *data, uint32_t lengthIn, uint32_t *lengthOut);
 TEST_F(InterfaceTest, TestSmapQueryVmFreqAbnormalOne)
 {
     int ret;
@@ -2165,7 +2269,7 @@ TEST_F(InterfaceTest, TestSmapQueryVmFreqAbnormalTwo)
 {
     int ret;
     uint32_t lengthOut;
-    uint16_t data[3] = { 0 };
+    uint16_t data[3] = {0};
     struct ProcessManager manager;
     EnvAtomicSet(&g_status, 1);
     MOCKER(CheckQueryVMFreqMsgValid).stubs().will(returnValue(0));
@@ -2181,7 +2285,7 @@ TEST_F(InterfaceTest, TestSmapQueryVmFreqAbnormalTwo)
 TEST_F(InterfaceTest, TestQueryVMFreqFromKernel)
 {
     uint16_t data;
-    uint16_t lengthOut;
+    uint32_t lengthOut;
 
     MOCKER(reinterpret_cast<int (*)(int, unsigned long, void *)>(ioctl)).stubs().will(returnValue(-1));
     int ret = QueryVMFreqFromKernel(0, nullptr, 0, nullptr);
@@ -2194,149 +2298,326 @@ TEST_F(InterfaceTest, TestQueryVMFreqFromKernel)
     EXPECT_EQ(1, lengthOut);
 }
 
+extern "C" void PidSlotInit(struct ProcessManager *manager);
+extern "C" void PidSlotDestroy(struct ProcessManager *manager);
+extern "C" void InvokeFreqCallbacks(ProcessAttr *attr);
+
+/* 等待回调模式的 stub 预填数据：各用例在起线程前写入，子线程填进 attr 后 InvokeFreqCallbacks */
+struct StubFreqSnapshot {
+    ActcData node0[5];
+    ActcData node1[5];
+    int len0;
+    int len1;
+};
+static StubFreqSnapshot g_stubFreq;
+
+/* 模拟 scan worker 线程：轮询等待 freq_query 注册完 waiter（消除固定 sleep 竞态），
+ * 再预填 actcData 并 InvokeFreqCallbacks（不依赖 mockcpp） */
+static void *StubScanFillAndInvoke(void *arg)
+{
+    ProcessAttr *attr = (ProcessAttr *)arg;
+    for (int i = 0; i < 5000 && g_processManager.slots[0].freqWaiters == nullptr; i++) {
+        usleep(1000); /* 最多自旋 5s 等 waiter 注册；未注册前 Invoke 会空转 post 无人收 */
+    }
+    attr->scanAttr.actcData[0] = g_stubFreq.len0 > 0 ? g_stubFreq.node0 : nullptr;
+    attr->scanAttr.actcLen[0] = g_stubFreq.len0;
+    attr->scanAttr.actcData[1] = g_stubFreq.len1 > 0 ? g_stubFreq.node1 : nullptr;
+    attr->scanAttr.actcLen[1] = g_stubFreq.len1;
+    InvokeFreqCallbacks(attr);
+    attr->scanAttr.actcData[0] = nullptr;
+    attr->scanAttr.actcLen[0] = 0;
+    attr->scanAttr.actcData[1] = nullptr;
+    attr->scanAttr.actcLen[1] = 0;
+    return nullptr;
+}
+
 TEST_F(InterfaceTest, TestQueryVMFreqFromUser)
 {
     int ret;
     int pid = 1;
-    uint16_t lengthOut;
-    uint16_t data[5] = { 0 };
+    uint32_t lengthOut;
+    uint16_t data[5] = {0};
     size_t dataLen = sizeof(data) / sizeof(uint16_t);
-    struct ProcessManager manager;
-    ProcessAttr attr = { .pid = 1, .next = nullptr };
-    ActcData actcData1[2] = { 0 };
-    ActcData actcData2[4] = { 0 };
-    int len1 = sizeof(actcData1) / sizeof(ActcData);
-    int len2 = sizeof(actcData2) / sizeof(ActcData);
     EnvAtomicSet(&g_status, 1);
-    attr.scanAttr.actcData[0] = actcData1;
-    attr.scanAttr.actcData[1] = actcData2;
-    attr.scanAttr.actcLen[0] = len1;
-    attr.scanAttr.actcLen[1] = len2;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
-    manager.tracking.pageSize = PAGESIZE_2M;
-    EnvMutexInit(&manager.threadLock);
-    MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
-    MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotInit(&g_processManager);
+    ProcessAttr attr = {.pid = 1, .next = nullptr};
+    attr.scanType = NORMAL_SCAN;
+    ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
+    g_processManager.tracking.pageSize = PAGESIZE_2M;
+    EnvMutexInit(&g_processManager.threadLock);
+    memset(&g_stubFreq, 0, sizeof(g_stubFreq));
+    int len1 = 2;
+    int len2 = 4;
+    for (int i = 0; i < len1; i++) {
+        g_stubFreq.node0[i].freq = (uint16_t)(i + 10);
+    }
+    g_stubFreq.len0 = len1;
+    for (int i = 0; i < len2; i++) {
+        g_stubFreq.node1[i].freq = (uint16_t)(len1 + i + 10);
+    }
+    g_stubFreq.len1 = len2;
+    /* 等待回调模式：子线程 InvokeFreqCallbacks 填充跨 node 两段 freq，接口等待后取数 */
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, StubScanFillAndInvoke, &attr));
     ret = QueryVMFreqFromUser(pid, data, dataLen, &lengthOut);
+    pthread_join(tid, nullptr);
     EXPECT_EQ(0, ret);
+    EXPECT_EQ(5U, lengthOut);
+    EXPECT_EQ(10, data[0]);
+    EXPECT_EQ(14, data[4]);
+    PidSlotDestroy(&g_processManager);
 }
 
 TEST_F(InterfaceTest, TestQueryVMFreqFromUserActcLenZero)
 {
     int ret;
     int pid = 1;
-    uint16_t lengthOut;
-    uint16_t data[5] = { 0 };
+    uint32_t lengthOut;
+    uint16_t data[5] = {0};
     size_t dataLen = sizeof(data) / sizeof(uint16_t);
-    struct ProcessManager manager;
-    ProcessAttr attr = { .pid = 1, .next = nullptr };
-    ActcData *actcData1 = nullptr;
-    ActcData *actcData2 = nullptr;
-    int len1 = 0;
-    int len2 = 0;
     EnvAtomicSet(&g_status, 1);
-    attr.scanAttr.actcData[0] = actcData1;
-    attr.scanAttr.actcData[1] = actcData2;
-    attr.scanAttr.actcLen[0] = len1;
-    attr.scanAttr.actcLen[1] = len2;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
-    manager.tracking.pageSize = PAGESIZE_2M;
-    EnvMutexInit(&manager.threadLock);
-    MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
-    MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotInit(&g_processManager);
+    ProcessAttr attr = {.pid = 1, .next = nullptr};
+    attr.scanType = NORMAL_SCAN;
+    ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
+    g_processManager.tracking.pageSize = PAGESIZE_2M;
+    EnvMutexInit(&g_processManager.threadLock);
+    /* 迁移周期/扫描周期直写最小字段值，等待上限为 5000ms 回调余量 + 2ms，用例约 5s 返回 */
+    attr.scanTime = 1;
+    attr.migPeriod = 1;
+    /* 无 scan worker 触发 InvokeFreqCallbacks → freq_query 超时返回 -ETIMEDOUT */
     ret = QueryVMFreqFromUser(pid, data, dataLen, &lengthOut);
-    EXPECT_EQ(-EINVAL, ret);
+    EXPECT_EQ(-ETIMEDOUT, ret);
+    PidSlotDestroy(&g_processManager);
+}
+
+/* 模拟长迁移周期的 scan worker：等 waiter 注册后再延迟 500ms 才回调 */
+static void *StubScanFillAndInvokeAfterDelay(void *arg)
+{
+    ProcessAttr *attr = (ProcessAttr *)arg;
+    for (int i = 0; i < 5000 && g_processManager.slots[0].freqWaiters == nullptr; i++) {
+        usleep(1000);
+    }
+    usleep(500 * 1000);
+    attr->scanAttr.actcData[0] = g_stubFreq.len0 > 0 ? g_stubFreq.node0 : nullptr;
+    attr->scanAttr.actcLen[0] = g_stubFreq.len0;
+    attr->scanAttr.actcData[1] = g_stubFreq.len1 > 0 ? g_stubFreq.node1 : nullptr;
+    attr->scanAttr.actcLen[1] = g_stubFreq.len1;
+    InvokeFreqCallbacks(attr);
+    attr->scanAttr.actcData[0] = nullptr;
+    attr->scanAttr.actcLen[0] = 0;
+    attr->scanAttr.actcData[1] = nullptr;
+    attr->scanAttr.actcLen[1] = 0;
+    return nullptr;
+}
+
+/* 等待上限按迁移周期放大：迁移周期 3000ms + 扫描周期 1000ms + 余量，回调 500ms 后才到仍应成功 */
+TEST_F(InterfaceTest, TestQueryVMFreqFromUserWaitsForLongMigratePeriod)
+{
+    int pid = 1;
+    uint32_t lengthOut = 0;
+    uint16_t data[5] = {0};
+    EnvAtomicSet(&g_status, 1);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotInit(&g_processManager);
+    ProcessAttr attr = {.pid = 1, .next = nullptr};
+    attr.scanType = NORMAL_SCAN;
+    attr.scanTime = 1000;
+    attr.migPeriod = 3000;
+    ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
+    g_processManager.tracking.pageSize = PAGESIZE_2M;
+    EnvMutexInit(&g_processManager.threadLock);
+    memset(&g_stubFreq, 0, sizeof(g_stubFreq));
+    g_stubFreq.node0[0].freq = 9;
+    g_stubFreq.node0[1].freq = 11;
+    g_stubFreq.len0 = 2;
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, StubScanFillAndInvokeAfterDelay, &attr));
+    int ret = QueryVMFreqFromUser(pid, data, sizeof(data) / sizeof(uint16_t), &lengthOut);
+    pthread_join(tid, nullptr);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(2U, lengthOut);
+    EXPECT_EQ(9, data[0]);
+    EXPECT_EQ(11, data[1]);
+    PidSlotDestroy(&g_processManager);
+}
+
+TEST_F(InterfaceTest, TestQueryVMFreqFromUserFallbackFill)
+{
+    int pid = 1;
+    uint32_t lengthOut;
+    uint16_t data[5] = {0};
+    size_t dataLen = sizeof(data) / sizeof(uint16_t);
+    EnvAtomicSet(&g_status, 1);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotInit(&g_processManager);
+    ProcessAttr attr = {.pid = 1, .next = nullptr};
+    attr.scanType = NORMAL_SCAN;
+    ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
+    g_processManager.tracking.pageSize = PAGESIZE_2M;
+    EnvMutexInit(&g_processManager.threadLock);
+    /* 子线程延迟 InvokeFreqCallbacks：freq_query 注册 waiter 后 sem 等待，被回调唤醒取数 */
+    memset(&g_stubFreq, 0, sizeof(g_stubFreq));
+    g_stubFreq.node0[0].freq = 7;
+    g_stubFreq.node0[1].freq = 8;
+    g_stubFreq.len0 = 2;
+    g_stubFreq.len1 = 0;
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, StubScanFillAndInvoke, &attr));
+    int ret = QueryVMFreqFromUser(pid, data, dataLen, &lengthOut);
+    pthread_join(tid, nullptr);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(2U, lengthOut);
+    EXPECT_EQ(7, data[0]);
+    EXPECT_EQ(8, data[1]);
+    PidSlotDestroy(&g_processManager);
 }
 
 TEST_F(InterfaceTest, TestQueryVMFreqFromUserNormalOne)
 {
     int pid = 1;
-    uint16_t lengthOut;
-    uint16_t data[5] = { 0 };
+    uint32_t lengthOut;
+    uint16_t data[5] = {0};
     size_t dataLen = sizeof(data) / sizeof(uint16_t);
-    struct ProcessManager manager;
-    ProcessAttr attr = { .pid = 1, .next = nullptr };
     EnvAtomicSet(&g_status, 1);
-    ActcData actcData1[3] = { { .freq = 0 }, { .freq = 1 }, { .freq = 2 } };
-    ActcData actcData2[2] = { { .freq = 3 }, { .freq = 4 } };
-    int len1 = sizeof(actcData1) / sizeof(ActcData);
-    int len2 = sizeof(actcData2) / sizeof(ActcData);
-    attr.scanAttr.actcData[0] = actcData1;
-    attr.scanAttr.actcData[1] = actcData2;
-    attr.scanAttr.actcLen[0] = len1;
-    attr.scanAttr.actcLen[1] = len2;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
-    manager.tracking.pageSize = PAGESIZE_2M;
-    EnvMutexInit(&manager.threadLock);
-    MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
-    MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotInit(&g_processManager);
+    ProcessAttr attr = {.pid = 1, .next = nullptr};
+    attr.scanType = NORMAL_SCAN;
+    ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
+    g_processManager.tracking.pageSize = PAGESIZE_2M;
+    EnvMutexInit(&g_processManager.threadLock);
+    /* 跨 node 两段（3+2 页）freq 顺序 0..4，等待回调模式取数 */
+    memset(&g_stubFreq, 0, sizeof(g_stubFreq));
+    int len1 = 3;
+    int len2 = 2;
+    for (int i = 0; i < len1; i++) {
+        g_stubFreq.node0[i].freq = (uint16_t)i;
+    }
+    g_stubFreq.len0 = len1;
+    for (int i = 0; i < len2; i++) {
+        g_stubFreq.node1[i].freq = (uint16_t)(len1 + i);
+    }
+    g_stubFreq.len1 = len2;
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, StubScanFillAndInvoke, &attr));
     int ret = QueryVMFreqFromUser(pid, data, dataLen, &lengthOut);
+    pthread_join(tid, nullptr);
     for (int i = 0; i < dataLen; i++) {
         EXPECT_EQ(i, data[i]);
     }
     EXPECT_EQ(0, ret);
+    PidSlotDestroy(&g_processManager);
 }
 
 TEST_F(InterfaceTest, TestQueryVMFreqFromUserNormalTwo)
 {
     int pid = 1;
-    uint16_t lengthOut;
-    uint16_t data[5] = { 0 };
+    uint32_t lengthOut;
+    uint16_t data[5] = {0};
     size_t dataLen = sizeof(data) / sizeof(uint16_t);
-    struct ProcessManager manager;
-    ProcessAttr attr = { .pid = 1, .next = nullptr };
-    ActcData actcData1[5] = { { .freq = 0 },
-                              { .freq = 1 },
-                              { .freq = 2 },
-                              { .freq = 3 },
-                              { .freq = 4 } };
-    int len1 = sizeof(actcData1) / sizeof(ActcData);
     EnvAtomicSet(&g_status, 1);
-    attr.scanAttr.actcData[0] = actcData1;
-    attr.scanAttr.actcData[1] = nullptr;
-    attr.scanAttr.actcLen[0] = len1;
-    attr.scanAttr.actcLen[1] = 0;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
-    manager.tracking.pageSize = PAGESIZE_2M;
-    EnvMutexInit(&manager.threadLock);
-    MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
-    MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotInit(&g_processManager);
+    ProcessAttr attr = {.pid = 1, .next = nullptr};
+    attr.scanType = NORMAL_SCAN;
+    ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
+    g_processManager.tracking.pageSize = PAGESIZE_2M;
+    EnvMutexInit(&g_processManager.threadLock);
+    /* 单 node 5 页 freq 顺序 0..4，node1 为空段不影响拼接 */
+    memset(&g_stubFreq, 0, sizeof(g_stubFreq));
+    int len1 = 5;
+    for (int i = 0; i < len1; i++) {
+        g_stubFreq.node0[i].freq = (uint16_t)i;
+    }
+    g_stubFreq.len0 = len1;
+    g_stubFreq.len1 = 0;
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, StubScanFillAndInvoke, &attr));
     int ret = QueryVMFreqFromUser(pid, data, dataLen, &lengthOut);
+    pthread_join(tid, nullptr);
     for (int i = 0; i < dataLen; i++) {
         EXPECT_EQ(i, data[i]);
     }
     EXPECT_EQ(0, ret);
+    PidSlotDestroy(&g_processManager);
 }
 
 TEST_F(InterfaceTest, TestQueryVMFreqFromUserNormalThree)
 {
     int ret;
     int pid = 1;
-    uint16_t lengthOut;
-    uint16_t data[5] = { 0 };
+    uint32_t lengthOut;
+    uint16_t data[5] = {0};
     size_t dataLen = sizeof(data) / sizeof(uint16_t);
-    struct ProcessManager manager;
-    ProcessAttr attr = { .pid = 1, .next = nullptr };
-    ActcData actcData1[2] = { { .freq = 0 }, { .freq = 1 } };
-    ActcData actcData2[2] = { { .freq = 2 }, { .freq = 3 } };
-    int len1 = sizeof(actcData1) / sizeof(ActcData);
-    int len2 = sizeof(actcData2) / sizeof(ActcData);
     EnvAtomicSet(&g_status, 1);
-    attr.scanAttr.actcData[0] = actcData1;
-    attr.scanAttr.actcData[1] = actcData2;
-    attr.scanAttr.actcLen[0] = len1;
-    attr.scanAttr.actcLen[1] = len2;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
-    manager.tracking.pageSize = PAGESIZE_2M;
-    EnvMutexInit(&manager.threadLock);
-    MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
-    MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotInit(&g_processManager);
+    ProcessAttr attr = {.pid = 1, .next = nullptr};
+    attr.scanType = NORMAL_SCAN;
+    ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
+    g_processManager.tracking.pageSize = PAGESIZE_2M;
+    EnvMutexInit(&g_processManager.threadLock);
+    /* 跨 node 两段共 4 页，lengthIn=5 → lengthOut 截断为实际 4，freq 顺序 0..3 */
+    memset(&g_stubFreq, 0, sizeof(g_stubFreq));
+    int len1 = 2;
+    int len2 = 2;
+    for (int i = 0; i < len1; i++) {
+        g_stubFreq.node0[i].freq = (uint16_t)i;
+    }
+    g_stubFreq.len0 = len1;
+    for (int i = 0; i < len2; i++) {
+        g_stubFreq.node1[i].freq = (uint16_t)(len1 + i);
+    }
+    g_stubFreq.len1 = len2;
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, StubScanFillAndInvoke, &attr));
     ret = QueryVMFreqFromUser(pid, data, dataLen, &lengthOut);
-    EXPECT_EQ(4, lengthOut);
+    pthread_join(tid, nullptr);
+    EXPECT_EQ(4U, lengthOut);
     for (int i = 0; i < lengthOut; i++) {
         EXPECT_EQ(i, data[i]);
     }
     EXPECT_EQ(0, ret);
+    PidSlotDestroy(&g_processManager);
+}
+
+TEST_F(InterfaceTest, TestQueryVMFreqFromUserPreservesWindowFreq)
+{
+    int pid = 1;
+    uint32_t lengthOut;
+    uint16_t data[3] = {0};
+    size_t dataLen = sizeof(data) / sizeof(uint16_t);
+    EnvAtomicSet(&g_status, 1);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotInit(&g_processManager);
+    ProcessAttr attr = {.pid = 1, .next = nullptr};
+    attr.scanType = NORMAL_SCAN;
+    ASSERT_EQ(0, PidSlotAdd(&g_processManager, &attr));
+    g_processManager.tracking.pageSize = PAGESIZE_2M;
+    EnvMutexInit(&g_processManager.threadLock);
+    /* 回调直接返回窗口频次，不扣除 prior。 */
+    memset(&g_stubFreq, 0, sizeof(g_stubFreq));
+    g_stubFreq.node0[0].freq = 5;
+    g_stubFreq.node0[0].prior = 5;
+    g_stubFreq.node0[1].freq = 7;
+    g_stubFreq.node0[1].prior = 2;
+    g_stubFreq.node0[2].freq = 2;
+    g_stubFreq.node0[2].prior = 0;
+    g_stubFreq.len0 = 3;
+    g_stubFreq.len1 = 0;
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, StubScanFillAndInvoke, &attr));
+    int ret = QueryVMFreqFromUser(pid, data, dataLen, &lengthOut);
+    pthread_join(tid, nullptr);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(3U, lengthOut);
+    EXPECT_EQ(5, data[0]);
+    EXPECT_EQ(7, data[1]);
+    EXPECT_EQ(2, data[2]);
+    PidSlotDestroy(&g_processManager);
 }
 
 TEST_F(InterfaceTest, DataNull)
@@ -2344,7 +2625,7 @@ TEST_F(InterfaceTest, DataNull)
     int pid = 123;
     uint16_t *data = nullptr;
     uint16_t lengthIn = 5;
-    uint16_t *lengthOut = nullptr;
+    uint32_t *lengthOut = nullptr;
     int dataSource = STATISTIC_DATA_SOURCE;
     struct ProcessManager manager;
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -2355,9 +2636,9 @@ TEST_F(InterfaceTest, DataNull)
 TEST_F(InterfaceTest, LengthInZero)
 {
     int pid = 123;
-    uint16_t data[10] = { 0 };
+    uint16_t data[10] = {0};
     uint16_t lengthIn = 0;
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     int dataSource = STATISTIC_DATA_SOURCE;
     struct ProcessManager manager;
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -2368,9 +2649,9 @@ TEST_F(InterfaceTest, LengthInZero)
 TEST_F(InterfaceTest, DataSourceInvalid)
 {
     int pid = 123;
-    uint16_t data[10] = { 0 };
+    uint16_t data[10] = {0};
     uint16_t lengthIn = 5;
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     int dataSource = MAX_SOURCE;
     struct ProcessManager manager;
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -2381,9 +2662,9 @@ TEST_F(InterfaceTest, DataSourceInvalid)
 TEST_F(InterfaceTest, PidNotManaged)
 {
     int pid = 123;
-    uint16_t data[10] = { 0 };
+    uint16_t data[10] = {0};
     uint16_t lengthIn = 5;
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     int dataSource = STATISTIC_DATA_SOURCE;
     struct ProcessManager manager;
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -2397,9 +2678,9 @@ TEST_F(InterfaceTest, PidNotManaged)
 TEST_F(InterfaceTest, DataSourceMismatch)
 {
     int pid = 123;
-    uint16_t data[10] = { 0 };
+    uint16_t data[10] = {0};
     uint16_t lengthIn = 5;
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     int dataSource = STATISTIC_DATA_SOURCE;
     struct ProcessManager manager;
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -2416,16 +2697,16 @@ TEST_F(InterfaceTest, DataSourceMismatch)
 TEST_F(InterfaceTest, TimeCheckFailed)
 {
     int pid = 123;
-    uint16_t data[10] = { 0 };
+    uint16_t data[10] = {0};
     uint16_t lengthIn = 5;
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     int dataSource = STATISTIC_DATA_SOURCE;
     struct ProcessManager manager;
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     ProcessAttr attr;
     attr.scanType = STATISTIC_SCAN;
     attr.scanStart = time(nullptr) - 10; // 设置scanStart为10秒前
-    attr.duration = 15; // 持续时间为15秒
+    attr.duration = 15;                  // 持续时间为15秒
 
     // 模拟GetProcessAttr返回attr
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
@@ -2437,16 +2718,16 @@ TEST_F(InterfaceTest, TimeCheckFailed)
 TEST_F(InterfaceTest, TimeCheckSuccess)
 {
     int pid = 123;
-    uint16_t data[10] = { 0 };
+    uint16_t data[10] = {0};
     uint16_t lengthIn = 5;
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     int dataSource = STATISTIC_DATA_SOURCE;
     struct ProcessManager manager;
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     ProcessAttr attr;
     attr.scanType = STATISTIC_SCAN;
     attr.scanStart = time(nullptr) - 10; // 设置scanStart为10秒前
-    attr.duration = 5; // 持续时间为15秒
+    attr.duration = 5;                   // 持续时间为15秒
 
     // 模拟GetProcessAttr返回attr
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
@@ -2458,7 +2739,7 @@ TEST_F(InterfaceTest, TimeCheckSuccess)
 extern "C" bool IsPidArrValid(pid_t *pidArr, int len, bool ignoreUnmanaged);
 TEST_F(InterfaceTest, TestSmapEnableProcessMigrateNotRun)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     EnvAtomicSet(&g_status, 0);
     int ret = ubturbo_smap_process_migrate_enable(pidArr, 1, DISABLE_PROCESS_MIGRATE, 0);
     EXPECT_EQ(-EPERM, ret);
@@ -2466,7 +2747,7 @@ TEST_F(InterfaceTest, TestSmapEnableProcessMigrateNotRun)
 
 TEST_F(InterfaceTest, TestSmapEnableProcessMigrateInvalidPidType)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsPidArrValid).stubs().will(returnValue(false));
     int ret = ubturbo_smap_process_migrate_enable(pidArr, 1, DISABLE_PROCESS_MIGRATE, 0);
@@ -2476,7 +2757,7 @@ TEST_F(InterfaceTest, TestSmapEnableProcessMigrateInvalidPidType)
 
 TEST_F(InterfaceTest, TestSmapEnableProcessMigrateInvalidEnable)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     EnvAtomicSet(&g_status, 1);
     int ret = ubturbo_smap_process_migrate_enable(pidArr, 1, -1, 0);
     EXPECT_EQ(-EINVAL, ret);
@@ -2487,7 +2768,7 @@ TEST_F(InterfaceTest, TestSmapEnableProcessMigrateInvalidEnable)
 
 TEST_F(InterfaceTest, TestSmapEnableProcessMigrateIsPidArrValid)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsPidArrValid).stubs().will(returnValue(false));
     int ret = ubturbo_smap_process_migrate_enable(pidArr, 0, DISABLE_PROCESS_MIGRATE, 0);
@@ -2497,7 +2778,7 @@ TEST_F(InterfaceTest, TestSmapEnableProcessMigrateIsPidArrValid)
 extern "C" bool PidIsValid(pid_t pid);
 TEST_F(InterfaceTest, TestSmapEnableProcessMigrateNormal)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsPidArrValid).stubs().will(returnValue(true));
     MOCKER(EnableProcessMigrate).stubs().will(returnValue(-ENOENT));
@@ -2507,7 +2788,7 @@ TEST_F(InterfaceTest, TestSmapEnableProcessMigrateNormal)
 
 TEST_F(InterfaceTest, TestSmapEnableProcessMigrateRejectsDuplicatePid)
 {
-    pid_t pidArr[] = { 1, 1 };
+    pid_t pidArr[] = {1, 1};
     EnvAtomicSet(&g_status, RUNNING);
     MOCKER(IsPidArrValid).stubs().will(returnValue(true));
     MOCKER(EnableProcessMigrate).expects(never());
@@ -2519,7 +2800,7 @@ TEST_F(InterfaceTest, TestSmapEnableProcessMigrateRejectsDuplicatePid)
 
 TEST_F(InterfaceTest, TestIsPidArrValid)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     bool ret = IsPidArrValid(pidArr, 0, true);
     EXPECT_EQ(false, ret);
 
@@ -2529,7 +2810,7 @@ TEST_F(InterfaceTest, TestIsPidArrValid)
 
 TEST_F(InterfaceTest, TestIsPidArrValidNormal)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     ProcessAttr pid1;
     MOCKER(GetProcessAttr).stubs().will(returnValue(&pid1));
     MOCKER(PidIsValid).stubs().will(returnValue(true));
@@ -2539,14 +2820,14 @@ TEST_F(InterfaceTest, TestIsPidArrValidNormal)
 
 TEST_F(InterfaceTest, TestIsPidArrValidOne)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     bool ret = IsPidArrValid(nullptr, 1, true);
     EXPECT_EQ(false, ret);
 }
 
 TEST_F(InterfaceTest, TestIsPidArrValidTwo)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     ProcessAttr pid1;
     MOCKER(GetProcessAttr).stubs().will(returnValue(&pid1));
     MOCKER(PidIsValid).stubs().will(returnValue(false));
@@ -2557,7 +2838,7 @@ TEST_F(InterfaceTest, TestIsPidArrValidTwo)
 TEST_F(InterfaceTest, TestIsPidArrValidThree)
 {
     /* 重复pid不再作为拒绝条件，仅校验pid合法性与受管状态 */
-    pid_t pidArr[] = { 1, 1 };
+    pid_t pidArr[] = {1, 1};
     ProcessAttr pid1;
     MOCKER(GetProcessAttr).stubs().will(returnValue(&pid1));
     MOCKER(PidIsValid).stubs().will(returnValue(true));
@@ -2587,7 +2868,7 @@ TEST_F(InterfaceTest, CheckMigrateNumaMsgFail)
     EXPECT_EQ(-EINVAL, ret);
 
     // src is invalid 2
-    msg.srcNid = g_processManager.nrLocalNuma + REMOTE_NUMA_BITS;
+    msg.srcNid = g_processManager.nrLocalNuma + SMAP_MAX_NUMNODES;
     ret = CheckMigrateNumaMsg(&msg);
     EXPECT_EQ(-EINVAL, ret);
 
@@ -2598,7 +2879,7 @@ TEST_F(InterfaceTest, CheckMigrateNumaMsgFail)
     EXPECT_EQ(-EINVAL, ret);
 
     // dst is invalid 2
-    msg.destNid = g_processManager.nrLocalNuma + REMOTE_NUMA_BITS;
+    msg.destNid = g_processManager.nrLocalNuma + SMAP_MAX_NUMNODES;
     ret = CheckMigrateNumaMsg(&msg);
     EXPECT_EQ(-EINVAL, ret);
 
@@ -2682,7 +2963,7 @@ TEST_F(InterfaceTest, TestSmapMigrateRemoteNumaNotAllowedTwo)
 {
     int srcNid = 4;
     int destNid = 100;
-    struct MigrateNumaMsg msg = { .srcNid = srcNid, .destNid = destNid, .count = 100 };
+    struct MigrateNumaMsg msg = {.srcNid = srcNid, .destNid = destNid, .count = 100};
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsPidTypeValid).stubs().will(returnValue(true));
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
@@ -2701,7 +2982,7 @@ TEST_F(InterfaceTest, TestSmapMigrateRemoteNumaNotAllowedThree)
 {
     int srcNid = 100;
     int destNid = 99;
-    struct MigrateNumaMsg msg = { .srcNid = srcNid, .destNid = destNid, .count = 100 };
+    struct MigrateNumaMsg msg = {.srcNid = srcNid, .destNid = destNid, .count = 100};
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsPidTypeValid).stubs().will(returnValue(true));
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
@@ -2718,7 +2999,7 @@ TEST_F(InterfaceTest, TestSmapMigrateRemoteNumaNotAllowedThree)
 
 TEST_F(InterfaceTest, TestSmapMigrateRemoteNumaNormal)
 {
-    struct MigrateNumaMsg msg = { .srcNid = 4, .destNid = 5, .count = 1 };
+    struct MigrateNumaMsg msg = {.srcNid = 4, .destNid = 5, .count = 1};
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsPidTypeValid).stubs().will(returnValue(true));
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
@@ -2742,7 +3023,7 @@ TEST_F(InterfaceTest, TestSmapMigrateRemoteNumaNormal)
 
 TEST_F(InterfaceTest, TestSmapMigrateRemoteNumaNormalTwo)
 {
-    struct MigrateNumaMsg msg = { .srcNid = 4, .destNid = 100, .count = 10 };
+    struct MigrateNumaMsg msg = {.srcNid = 4, .destNid = 100, .count = 10};
     EnvAtomicSet(&g_status, 1);
     MOCKER(CheckMigrateNumaMsg).stubs().will(returnValue(0));
     MOCKER(MigrateRemoteNuma).stubs().will(returnValue(-ENOENT));
@@ -2759,7 +3040,7 @@ TEST_F(InterfaceTest, TestSmapMigrateRemoteNumaNormalTwo)
 
 TEST_F(InterfaceTest, TestSmapMigrateRemoteNumaNormalThree)
 {
-    struct MigrateNumaMsg msg = { .srcNid = 100, .destNid = 5, .count = 10000 };
+    struct MigrateNumaMsg msg = {.srcNid = 100, .destNid = 5, .count = 10000};
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsPidTypeValid).stubs().will(returnValue(true));
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
@@ -2821,7 +3102,7 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaInvalidSrcNid)
     EXPECT_EQ(-EINVAL, ret);
 
     // srcnid greater than nrLocalNuma
-    msg.payload[0].srcNid = g_processManager.nrLocalNuma + REMOTE_NUMA_BITS;
+    msg.payload[0].srcNid = g_processManager.nrLocalNuma + SMAP_MAX_NUMNODES;
     ret = ubturbo_smap_pid_remote_numa_migrate(&msg);
     EXPECT_EQ(-EINVAL, ret);
 }
@@ -2843,7 +3124,7 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaInvaliDestNid)
     EXPECT_EQ(-EINVAL, ret);
 
     // destnid greater than nrLocalNuma
-    msg.payload[0].destNid = g_processManager.nrLocalNuma + REMOTE_NUMA_BITS;
+    msg.payload[0].destNid = g_processManager.nrLocalNuma + SMAP_MAX_NUMNODES;
     ret = ubturbo_smap_pid_remote_numa_migrate(&msg);
     EXPECT_EQ(-EINVAL, ret);
 }
@@ -2884,7 +3165,7 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaInvalidScan)
     attr.pid = 1;
     attr.next = nullptr;
     attr.scanType = HAM_SCAN;
-    attr.numaAttr.numaNodes = 0b01100000;
+    attr.numaAttr.numaNodes = BmFromWord(0b01100000);
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
 
     EnvAtomicSet(&g_status, 1);
@@ -2908,7 +3189,7 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaIsPidArrRemoteNumaMatchFail)
     attr.pid = 1;
     attr.scanType = NORMAL_SCAN;
     attr.next = nullptr;
-    attr.numaAttr.numaNodes = 0b01100000; // 5 6
+    attr.numaAttr.numaNodes = BmFromWord(0b01100000); // 5 6
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
 
     EnvAtomicSet(&g_status, 1);
@@ -2935,9 +3216,10 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaIsPidArrIsPidArrInStateFail)
     attr.pid = 1;
     attr.scanType = NORMAL_SCAN;
     attr.next = nullptr;
-    attr.numaAttr.numaNodes = 0b00110000; // 4 5
+    attr.numaAttr.numaNodes = BmFromWord(0b00110000); // 4 5
     attr.state = PROC_IDLE;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsNidInNumastat).stubs().will(returnValue(true));
@@ -2961,9 +3243,10 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaIsPidArrMigratePidRemoteNumaFa
     attr.pid = 1;
     attr.scanType = NORMAL_SCAN;
     attr.next = nullptr;
-    attr.numaAttr.numaNodes = 0b00110000; // 4 5
+    attr.numaAttr.numaNodes = BmFromWord(0b00110000); // 4 5
     attr.state = PROC_MOVE;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     struct ProcessManager manager;
     EnvMutexInit(&manager.threadLock);
@@ -2993,9 +3276,10 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaIsPidArrChangePidRemoteByPid)
     attr.pid = 1;
     attr.scanType = NORMAL_SCAN;
     attr.next = nullptr;
-    attr.numaAttr.numaNodes = 0b00110000; // 4 5
+    attr.numaAttr.numaNodes = BmFromWord(0b00110000); // 4 5
     attr.state = PROC_MOVE;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     struct ProcessManager manager;
     EnvMutexInit(&manager.threadLock);
@@ -3031,9 +3315,10 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaDestConflict)
     attr.pid = 1;
     attr.scanType = NORMAL_SCAN;
     attr.next = nullptr;
-    attr.numaAttr.numaNodes = 0b01110000; // 4 5 6
+    attr.numaAttr.numaNodes = BmFromWord(0b01100000); // 5 6
     attr.state = PROC_MOVE;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsPidTypeValid).stubs().will(returnValue(true));
@@ -3063,9 +3348,10 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaSameDestConflict)
     attr.pid = 1;
     attr.scanType = NORMAL_SCAN;
     attr.next = nullptr;
-    attr.numaAttr.numaNodes = 0b00110000; // 4 5
+    attr.numaAttr.numaNodes = BmFromWord(0b00110000); // 4 5
     attr.state = PROC_MOVE;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     EnvAtomicSet(&g_status, 1);
     MOCKER(IsPidTypeValid).stubs().will(returnValue(true));
@@ -3149,7 +3435,8 @@ TEST_F(InterfaceTest, TestSmapMigrateOutSyncSuccess)
     struct ProcessManager manager;
     ProcessAttr attr = {};
     attr.pid = 1;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     attr.next = nullptr;
     msg.count = 1;
     msg.payload[0].count = 1;
@@ -3178,7 +3465,8 @@ TEST_F(InterfaceTest, TestSmapMigrateOutSyncFail)
     struct ProcessManager manager;
     ProcessAttr attr = {};
     attr.pid = 1;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     attr.next = nullptr;
     msg.count = 1;
     msg.payload[0].count = 1;
@@ -3267,9 +3555,9 @@ extern "C" int CheckAddProcessTrackingMsg(pid_t *pidArr, uint32_t *scanTime, uin
 TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgNullPtr)
 {
     struct ProcessManager manager;
-    pid_t pidArr[1] = { 1 };
-    uint32_t scanTime[1] = { MIN_SCAN_TIME };
-    uint32_t duration[1] = { 1 };
+    pid_t pidArr[1] = {1};
+    uint32_t scanTime[1] = {MIN_SCAN_TIME};
+    uint32_t duration[1] = {1};
     int ret = CheckAddProcessTrackingMsg(nullptr, nullptr, nullptr, 1, 0);
     EXPECT_EQ(-EINVAL, ret);
 }
@@ -3277,9 +3565,9 @@ TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgNullPtr)
 TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgLenCheck)
 {
     ProcessAttr current;
-    pid_t pidArr[1] = { 1 };
-    uint32_t scanTime[1] = { MIN_SCAN_TIME + 1 };
-    uint32_t duration[1] = { 1 };
+    pid_t pidArr[1] = {1};
+    uint32_t scanTime[1] = {MIN_SCAN_TIME + 1};
+    uint32_t duration[1] = {1};
 
     int ret = CheckAddProcessTrackingMsg(pidArr, scanTime, duration, -1, 0);
     EXPECT_EQ(-EINVAL, ret);
@@ -3291,9 +3579,9 @@ TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgPidInvalid)
 {
     struct ProcessManager manager;
     memset(&manager.slots, 0, sizeof(manager.slots));
-    pid_t pidArr[1] = { 1 };
-    uint32_t scanTime[1] = { MIN_SCAN_TIME + 1 };
-    uint32_t duration[1] = { 1 };
+    pid_t pidArr[1] = {1};
+    uint32_t scanTime[1] = {MIN_SCAN_TIME + 1};
+    uint32_t duration[1] = {1};
 
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     MOCKER(IsMigOutCountValid).stubs().will(returnValue(true));
@@ -3308,12 +3596,13 @@ TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgStateInvalid)
 {
     struct ProcessManager manager;
     ProcessAttr current;
-    pid_t pidArr[1] = { 123 };
-    uint32_t scanTime[1] = { MIN_SCAN_TIME + 1 };
-    uint32_t duration[1] = { 1 };
+    pid_t pidArr[1] = {123};
+    uint32_t scanTime[1] = {MIN_SCAN_TIME + 1};
+    uint32_t duration[1] = {1};
 
     current.pid = pidArr[0];
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &current);
     current.state = PROC_BACK;
     current.next = nullptr;
     EnvMutexInit(&manager.threadLock);
@@ -3327,14 +3616,16 @@ TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgStateInvalid)
 
 TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgMigratingProcessBusy)
 {
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     ProcessAttr current = {};
     pid_t pidArr[1] = {123};
     uint32_t scanTime[1] = {MIN_SCAN_TIME};
     uint32_t duration[1] = {1};
 
     current.pid = pidArr[0];
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &current);
     current.state = PROC_MIGRATE;
     MOCKER(IsMigOutCountValid).stubs().will(returnValue(true));
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -3347,9 +3638,9 @@ TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgScanTimeInvalid)
 {
     struct ProcessManager manager;
     memset(&manager.slots, 0, sizeof(manager.slots));
-    pid_t pidArr[1] = { 1 };
-    uint32_t scanTime[1] = { MAX_SCAN_TIME + 1 };
-    uint32_t duration[1] = { 1 };
+    pid_t pidArr[1] = {1};
+    uint32_t scanTime[1] = {MAX_SCAN_TIME + 1};
+    uint32_t duration[1] = {1};
 
     EnvMutexInit(&manager.threadLock);
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -3371,9 +3662,9 @@ TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgDurationInvalid)
 {
     struct ProcessManager manager;
     memset(&manager.slots, 0, sizeof(manager.slots));
-    pid_t pidArr[1] = { 1 };
-    uint32_t scanTime[1] = { MAX_SCAN_TIME + 1 };
-    uint32_t duration[1] = { 0 };
+    pid_t pidArr[1] = {1};
+    uint32_t scanTime[1] = {MAX_SCAN_TIME + 1};
+    uint32_t duration[1] = {0};
 
     EnvMutexInit(&manager.threadLock);
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -3392,9 +3683,9 @@ TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgScanTypeInvalid)
 {
     struct ProcessManager manager;
     memset(&manager.slots, 0, sizeof(manager.slots));
-    pid_t pidArr[1] = { 1 };
-    uint32_t scanTime[1] = { MIN_SCAN_TIME };
-    uint32_t duration[1] = { 1 };
+    pid_t pidArr[1] = {1};
+    uint32_t scanTime[1] = {MIN_SCAN_TIME};
+    uint32_t duration[1] = {1};
 
     EnvMutexInit(&manager.threadLock);
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -3410,13 +3701,14 @@ TEST_F(InterfaceTest, TestCheckAddProcessTrackingMsgSuccess)
 {
     struct ProcessManager *manager = (struct ProcessManager *)malloc(sizeof(struct ProcessManager));
     ASSERT_NE(nullptr, manager);
-    pid_t pidArr[1] = { 1 };
+    pid_t pidArr[1] = {1};
     ProcessAttr current;
-    uint32_t scanTime[1] = { MIN_SCAN_TIME };
-    uint32_t duration[1] = { 1 };
+    uint32_t scanTime[1] = {MIN_SCAN_TIME};
+    uint32_t duration[1] = {1};
 
     current.pid = pidArr[0];
-    memset(&manager->slots, 0, sizeof(manager->slots)); PidSlotAdd(manager, &current);
+    memset(&manager->slots, 0, sizeof(manager->slots));
+    PidSlotAdd(manager, &current);
     current.state = PROC_MOVE;
     current.next = nullptr;
     EnvMutexInit(&manager->threadLock);
@@ -3440,7 +3732,7 @@ TEST_F(InterfaceTest, AddProcessTrackingLenEqulasZero)
     uint32_t duration = 1;
     int scanType = 0;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
 
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
     MOCKER(AccessIoctlAddPid).stubs().will(returnValue(-1));
@@ -3458,7 +3750,7 @@ TEST_F(InterfaceTest, AddProcessTrackingSetProcessLocalNumaZero)
     uint32_t duration = 1;
     int scanType = 0;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
 
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
     MOCKER(AccessIoctlAddPid).stubs().will(returnValue(-1));
@@ -3478,7 +3770,7 @@ TEST_F(InterfaceTest, AddProcessTrackingNormalScanNullPtr)
     uint32_t duration = 1;
     int scanType = 1;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
 
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
     MOCKER(AccessIoctlAddPid).stubs().will(returnValue(-1));
@@ -3499,7 +3791,7 @@ TEST_F(InterfaceTest, AddProcessTrackingNormalScanInvalidRemoteValid)
     uint32_t duration = 1;
     int scanType = 1;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
 
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
     MOCKER(AccessIoctlAddPid).stubs().will(returnValue(-1));
@@ -3522,7 +3814,7 @@ TEST_F(InterfaceTest, AddProcessTrackingNormalScanSuccess)
     int scanType = 1;
     ProcessAttr process = {};
     process.type = VM_TYPE;
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
 
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
     MOCKER(AccessIoctlAddPid).stubs().will(returnValue(0));
@@ -3532,9 +3824,13 @@ TEST_F(InterfaceTest, AddProcessTrackingNormalScanSuccess)
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
     MOCKER(IsPidTypeValid).stubs().will(returnValue(true));
     MOCKER(IsPidTypeCompatibleWithMode).stubs().will(returnValue(true));
+    /* NORMAL_SCAN 要求已有远端跟踪位，按 g_remoteNids 迭代，需注册远端节点 4 */
+    g_remoteNids[0] = 4;
+    g_nrRemote = 1;
 
     ret = AddProcessTracking(&pid, &scanTime, &duration, len, scanType);
     EXPECT_EQ(0, ret);
+    g_nrRemote = 0;
 }
 
 TEST_F(InterfaceTest, AddProcessTrackingHAMScanNullPtrFailed)
@@ -3547,7 +3843,7 @@ TEST_F(InterfaceTest, AddProcessTrackingHAMScanNullPtrFailed)
     int scanType = 0;
     ProcessAttr process = {};
     process.type = VM_TYPE;
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
 
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
     MOCKER(SetProcessLocalNuma).stubs().will(returnValue(0));
@@ -3572,7 +3868,7 @@ TEST_F(InterfaceTest, AddProcessTrackingHAMScanFailed)
     int scanType = 0;
     ProcessAttr process = {};
     process.type = VM_TYPE;
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
 
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
     MOCKER(SetProcessLocalNuma).stubs().will(returnValue(0));
@@ -3596,7 +3892,7 @@ TEST_F(InterfaceTest, AddProcessTrackingHAMScanSuccess)
     int scanType = 0;
     ProcessAttr process = {};
     process.type = VM_TYPE;
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
 
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
     MOCKER(SetProcessLocalNuma).stubs().will(returnValue(0));
@@ -3614,7 +3910,7 @@ static int CheckTrackingPayloadSendsNoBitmap(int len, struct AccessAddPidPayload
 {
     EXPECT_EQ(1, len);
     /* numaAttr.numaNodes is user-synthesized: tracking-add must not carry any bitmap. */
-    EXPECT_EQ(0U, payload[0].numaNodes);
+    EXPECT_EQ(0U, payload[0].numaNodes.bits[0]);
     return 0;
 }
 
@@ -3626,7 +3922,7 @@ TEST_F(InterfaceTest, AddProcessTrackingSendsNoTrackingBitmap)
     ProcessAttr process = {};
     process.pid = pid;
     process.type = VM_TYPE;
-    process.numaAttr.numaNodes = (1U << 0) | (1U << 4) | (1U << 6);
+    process.numaAttr.numaNodes = BmFromWord((1U << 0) | (1U << 4) | (1U << 6));
 
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
     MOCKER(SetProcessLocalNuma).stubs().will(returnValue(0));
@@ -3636,15 +3932,18 @@ TEST_F(InterfaceTest, AddProcessTrackingSendsNoTrackingBitmap)
     MOCKER(IsPidTypeValid).stubs().will(returnValue(true));
     MOCKER(IsPidTypeCompatibleWithMode).stubs().will(returnValue(true));
     MOCKER(AccessIoctlAddPid).expects(once()).will(invoke(CheckTrackingPayloadSendsNoBitmap));
+    g_remoteNids[0] = 4;
+    g_nrRemote = 1;
 
     EXPECT_EQ(0, AddProcessTracking(&pid, &scanTime, &duration, 1, NORMAL_SCAN));
+    g_nrRemote = 0;
 }
 
 TEST_F(InterfaceTest, TestSmapAddProcessTrackingFailed)
 {
-    pid_t pidArr[] = { 1 };
-    uint32_t scanTime[] = { MIN_SCAN_TIME };
-    uint32_t duration[] = { 1 };
+    pid_t pidArr[] = {1};
+    uint32_t scanTime[] = {MIN_SCAN_TIME};
+    uint32_t duration[] = {1};
     EnvAtomicSet(&g_status, 0);
     int ret = ubturbo_smap_process_tracking_add(nullptr, nullptr, nullptr, 1, 0);
     EXPECT_EQ(-EPERM, ret);
@@ -3666,9 +3965,9 @@ TEST_F(InterfaceTest, TestSmapAddProcessTrackingCheckAddManage)
 {
     g_processManager.tracking.pageSize = PAGESIZE_2M;
     g_pageSizeHuge = PAGESIZE_2M;
-    pid_t pidArr[] = { 1 };
-    uint32_t scanTime[] = { MIN_SCAN_TIME };
-    uint32_t duration[] = { 1 };
+    pid_t pidArr[] = {1};
+    uint32_t scanTime[] = {MIN_SCAN_TIME};
+    uint32_t duration[] = {1};
     EnvAtomicSet(&g_status, 1);
     MOCKER(CheckAddProcessTrackingMsg).stubs().will(returnValue(0));
     MOCKER(GetProcessAttr).stubs().will(returnValue((ProcessAttr *)nullptr));
@@ -3711,7 +4010,9 @@ TEST_F(InterfaceTest, TestSmapAddProcessTrackingUpdatesManagedPidMode)
     attr.targetConfig.count = 2;
     attr.targetConfig.targets[0] = {4, 0, 2048};
     attr.targetConfig.targets[1] = {6, 0, 4096};
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 321;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 321;
     g_processManager.tracking.pageSize = PAGESIZE_2M;
     EnvAtomicSet(&g_status, RUNNING);
     MOCKER(CheckAddProcessTrackingMsg).expects(once()).will(returnValue(0));
@@ -3726,16 +4027,17 @@ TEST_F(InterfaceTest, TestSmapAddProcessTrackingUpdatesManagedPidMode)
     EXPECT_EQ(2U, attr.targetConfig.count);
     EXPECT_EQ(4, attr.targetConfig.targets[0].remoteNid);
     EXPECT_EQ(6, attr.targetConfig.targets[1].remoteNid);
-    EXPECT_EQ(321U, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
+    EXPECT_EQ(321U, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
     EXPECT_TRUE(EnvMutexIsRelease(&g_processManager.threadLock));
     g_processManager.tracking.pageSize = 0;
+    FreeProcessAttrArrays(&attr);
 }
 
 extern "C" int CheckRemoveProcessTrackingMsg(pid_t *pidArr, int len);
 TEST_F(InterfaceTest, TestCheckRemoveProcessTrackingMsgFailed)
 {
     // null ptr input
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     int ret = CheckRemoveProcessTrackingMsg(nullptr, 1);
     EXPECT_EQ(-EINVAL, ret);
 
@@ -3758,7 +4060,8 @@ TEST_F(InterfaceTest, TestCheckRemoveProcessTrackingMsgCheckProcess)
     EnvMutexInit(&manager.threadLock);
     current.pid = pidArr[0] + 1;
     current.pid = pidArr[0];
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &current);
     current.state = PROC_IDLE;
     current.next = nullptr;
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -3782,10 +4085,11 @@ TEST_F(InterfaceTest, TestCheckRemoveProcessTrackingMsgPidStateCheck)
 {
     struct ProcessManager manager;
     ProcessAttr current;
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
 
     current.pid = pidArr[0];
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &current);
     current.state = PROC_MIGRATE;
     current.scanType = HAM_SCAN;
     current.next = nullptr;
@@ -3802,7 +4106,7 @@ TEST_F(InterfaceTest, TestCheckRemoveProcessTrackingMsgPidStateCheck)
 
 TEST_F(InterfaceTest, TestSmapRemoveProcessTrackingOne)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     struct ProcessManager manager;
     EnvAtomicSet(&g_status, 0);
     int ret = ubturbo_smap_process_tracking_remove(nullptr, 1, 0);
@@ -3816,7 +4120,7 @@ TEST_F(InterfaceTest, TestSmapRemoveProcessTrackingOne)
 
 TEST_F(InterfaceTest, TestSmapRemoveProcessTrackingTwo)
 {
-    pid_t pidArr[] = { 1 };
+    pid_t pidArr[] = {1};
     struct ProcessManager manager;
     EnvAtomicSet(&g_status, 1);
     EnvMutexInit(&manager.threadLock);
@@ -3888,7 +4192,9 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormal)
     int nrLocalNuma = 2;
     int nid = nrLocalNuma + 1;
     struct OldProcessPayload payload[2] = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager)); manager.nrLocalNuma = 4;
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
+    manager.nrLocalNuma = 4;
     ProcessAttr *attr;
     ProcessAttr *attr1;
     ProcessAttr *attr2;
@@ -3904,14 +4210,13 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormal)
     attr1->state = PROC_IDLE;
     attr1->scanTime = VM_LIGHT_STABLE_SCAN_CYCLE;
     attr1->scanType = NORMAL_SCAN;
-    attr1->numaAttr.numaNodes = 0b00010010;
+    attr1->numaAttr.numaNodes = BmFromWord(0b00010010);
     attr1->initLocalMemRatio = 25;
     attr2->type = VM_TYPE;
     attr2->pid = 1026;
     attr2->state = PROC_MOVE;
     attr2->scanTime = VM_LIGHT_STABLE_SCAN_CYCLE;
     attr2->scanType = NORMAL_SCAN;
-    attr2->numaAttr.numaNodes = 0b00100001;
     attr2->initLocalMemRatio = 25;
 
     EnvAtomicSet(&g_status, 0);
@@ -3922,6 +4227,10 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormal)
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
     MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(attr2));
+    /* 0b00100001 = bits 0,5 */
+    NumaBitmapSet(&attr2->numaAttr.numaNodes, 0);
+    NumaBitmapSet(&attr2->numaAttr.numaNodes, 5);
     PidSlotAdd(&manager, attr1);
     PidSlotAdd(&manager, attr2);
     EnvMutexInit(&manager.threadLock);
@@ -3934,7 +4243,7 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormal)
     EXPECT_EQ(attr2->state, payload[0].state);
     EXPECT_EQ(attr2->scanTime, payload[0].scanTime);
     EXPECT_EQ(attr2->scanType, payload[0].scanType);
-    EXPECT_EQ(attr2->strategyAttr.initRemoteMemRatio[0][0], payload[0].ratio);
+    EXPECT_EQ(NM_AT(attr2->strategyAttr.initRemoteMemRatio, 0, 0), payload[0].ratio);
     EXPECT_EQ(GetAttrL1(attr2), payload[0].l1Node[0]);
     EXPECT_EQ(GetAttrL2(attr2), payload[0].l2Node[0]);
     EXPECT_EQ(NUMA_NO_NODE, payload[0].l1Node[1]);
@@ -3958,7 +4267,9 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalTwo)
     ProcessAttr *attr1;
     ProcessAttr *attr2;
     struct OldProcessPayload payload[2] = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager)); manager.nrLocalNuma = 4;
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
+    manager.nrLocalNuma = 4;
     attr1 = (ProcessAttr *)calloc(1, sizeof(*attr1));
     attr2 = (ProcessAttr *)calloc(1, sizeof(*attr2));
 
@@ -3967,14 +4278,13 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalTwo)
     attr1->state = PROC_IDLE;
     attr1->scanTime = PROCESS_HEAVY_STABLE_SCAN_CYCLE;
     attr1->scanType = NORMAL_SCAN;
-    attr1->numaAttr.numaNodes = 0b00010010;
+    attr1->numaAttr.numaNodes = BmFromWord(0b00010010);
     attr1->initLocalMemRatio = 50;
     attr2->type = PROCESS_TYPE;
     attr2->pid = 1026;
     attr2->state = PROC_MOVE;
     attr2->scanTime = PROCESS_HEAVY_STABLE_SCAN_CYCLE;
     attr2->scanType = NORMAL_SCAN;
-    attr2->numaAttr.numaNodes = 0b00100001;
     attr2->initLocalMemRatio = 50;
 
     EnvAtomicSet(&g_status, 0);
@@ -3985,6 +4295,10 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalTwo)
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
     MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(attr2));
+    /* 0b00100001 = bits 0,5；InitProcessAttrArrays 会重新分配并清零，须在其后设置 */
+    NumaBitmapSet(&attr2->numaAttr.numaNodes, 0);
+    NumaBitmapSet(&attr2->numaAttr.numaNodes, 5);
     PidSlotAdd(&manager, attr1);
     PidSlotAdd(&manager, attr2);
     EnvMutexInit(&manager.threadLock);
@@ -3998,6 +4312,7 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalTwo)
     EXPECT_EQ(attr2->scanTime, payload[0].scanTime);
     EXPECT_EQ(attr2->scanType, payload[0].scanType);
     free(attr1);
+    FreeProcessAttrArrays(attr2);
     free(attr2);
 }
 
@@ -4012,7 +4327,9 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalThree)
     ProcessAttr *attr1;
     ProcessAttr *attr2;
     struct OldProcessPayload payload[2] = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager)); manager.nrLocalNuma = 4;
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
+    manager.nrLocalNuma = 4;
     attr1 = (ProcessAttr *)calloc(1, sizeof(*attr1));
     attr2 = (ProcessAttr *)calloc(1, sizeof(*attr2));
 
@@ -4021,14 +4338,13 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalThree)
     attr1->state = PROC_IDLE;
     attr1->scanTime = PROCESS_HEAVY_STABLE_SCAN_CYCLE;
     attr1->scanType = NORMAL_SCAN;
-    attr1->numaAttr.numaNodes = 0b01000010;
+    attr1->numaAttr.numaNodes = BmFromWord(0b01000010);
     attr1->initLocalMemRatio = 50;
     attr2->type = PROCESS_TYPE;
     attr2->pid = 3000;
     attr2->state = PROC_MIGRATE;
     attr2->scanTime = PROCESS_LIGHT_STABLE_SCAN_CYCLE;
     attr2->scanType = NORMAL_SCAN;
-    attr2->numaAttr.numaNodes = 0b00100001;
     attr2->initLocalMemRatio = 50;
 
     EnvAtomicSet(&g_status, 0);
@@ -4039,6 +4355,10 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalThree)
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
     MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(attr2));
+    /* 0b00100001 = bits 0,5；InitProcessAttrArrays 会重新分配并清零，须在其后设置 */
+    NumaBitmapSet(&attr2->numaAttr.numaNodes, 0);
+    NumaBitmapSet(&attr2->numaAttr.numaNodes, 5);
     PidSlotAdd(&manager, attr1);
     PidSlotAdd(&manager, attr2);
     EnvMutexInit(&manager.threadLock);
@@ -4052,7 +4372,54 @@ TEST_F(InterfaceTest, TestSmapQueryProcessConfigNormalThree)
     EXPECT_EQ(attr2->scanTime, payload[0].scanTime);
     EXPECT_EQ(attr2->scanType, payload[0].scanType);
     free(attr1);
+    FreeProcessAttrArrays(attr2);
     free(attr2);
+}
+
+/*
+ * 文件配置覆盖场景：attr->scanTime 保留 per-pid 基线，查询须返回实际下发内核的周期。
+ */
+TEST_F(InterfaceTest, TestSmapQueryProcessConfigReturnsAppliedScanTime)
+{
+    int ret;
+    int inLen;
+    int outLen;
+    struct OldProcessPayload payload[1] = {};
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
+    manager.nrLocalNuma = 4;
+    ProcessAttr *attr = (ProcessAttr *)calloc(1, sizeof(*attr));
+    ASSERT_NE(nullptr, attr);
+
+    attr->type = PROCESS_TYPE;
+    attr->pid = 1064;
+    attr->state = PROC_IDLE;
+    attr->scanType = NORMAL_SCAN;
+    attr->scanTime = 200;
+    attr->initLocalMemRatio = 50;
+
+    EnvAtomicSet(&g_status, RUNNING);
+    MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
+    MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(attr));
+    /* 0b00100001 = bits 0,5；InitProcessAttrArrays 会重新分配并清零，须在其后设置 */
+    NumaBitmapSet(&attr->numaAttr.numaNodes, 0);
+    NumaBitmapSet(&attr->numaAttr.numaNodes, 5);
+    PidSlotInit(&manager);
+    ASSERT_GE(PidSlotAdd(&manager, attr), 0);
+    /* 模拟 smap.scan.period 覆盖已下发：per-pid 基线仍为 200，实际生效值为 5000 */
+    attr->scanTime = 200;
+    attr->adaptivePeriod.appliedScan = 5000;
+
+    inLen = sizeof(payload) / sizeof(payload[0]);
+    ret = ubturbo_smap_process_config_query(5, payload, inLen, &outLen);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(1, outLen);
+    EXPECT_EQ(5000u, payload[0].scanTime);
+
+    FreeProcessAttrArrays(attr);
+    free(attr);
 }
 
 TEST_F(InterfaceTest, TestSmapQueryRemoteNumaFreqExceptionBranch)
@@ -4065,28 +4432,40 @@ TEST_F(InterfaceTest, TestSmapQueryRemoteNumaFreqExceptionBranch)
     ret = ubturbo_smap_remote_numa_freq_query(nullptr, nullptr, 1);
     EXPECT_EQ(-EINVAL, ret);
 
-    uint16_t numa;
+    uint16_t numa = 0;
     uint64_t freq;
-    ret = ubturbo_smap_remote_numa_freq_query(&numa, &freq, 19);
+    ret = ubturbo_smap_remote_numa_freq_query(&numa, &freq, SMAP_MAX_NUMNODES + 1);
     EXPECT_EQ(-EINVAL, ret);
 }
 
 TEST_F(InterfaceTest, TestSmapQueryRemoteNumaFreq)
 {
-    uint64_t freq[2] = { 0 };
-    uint16_t numa[2] = { 4, 5 };
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager)); manager.nrLocalNuma = 4;
-    ProcessAttr attr1;
-    ProcessAttr attr2;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr1);
-    PidSlotAdd(&manager, &attr2);
-    attr1.next = &attr2;
-    attr2.next = nullptr;
+    uint64_t freq[2] = {0};
+    uint16_t numa[2] = {4, 5};
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
+    manager.nrLocalNuma = 4;
+    ProcessAttr *attr1 = (ProcessAttr *)calloc(1, sizeof(*attr1));
+    ProcessAttr *attr2 = (ProcessAttr *)calloc(1, sizeof(*attr2));
+    ASSERT_NE(nullptr, attr1);
+    ASSERT_NE(nullptr, attr2);
 
-    attr1.numaAttr.numaNodes = 0x11;
-    attr1.scanAttr.actCount[4].freqSum = 10;
-    attr2.numaAttr.numaNodes = 0x11;
-    attr2.scanAttr.actCount[4].freqSum = 10;
+    EnvAtomicSet(&g_status, RUNNING);
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    /* actCount 与位图由 InitProcessAttrArrays 堆分配，须先初始化再赋值 */
+    ASSERT_EQ(0, InitProcessAttrArrays(attr1));
+    ASSERT_EQ(0, InitProcessAttrArrays(attr2));
+    NumaBitmapSet(&attr1->numaAttr.numaNodes, 0);
+    NumaBitmapSet(&attr1->numaAttr.numaNodes, 4);
+    NumaBitmapSet(&attr2->numaAttr.numaNodes, 0);
+    NumaBitmapSet(&attr2->numaAttr.numaNodes, 4);
+    attr1->scanType = NORMAL_SCAN;
+    attr2->scanType = NORMAL_SCAN;
+    PidSlotAdd(&manager, attr1);
+    PidSlotAdd(&manager, attr2);
+
+    attr1->scanAttr.actCount[4].freqSum = 10;
+    attr2->scanAttr.actCount[4].freqSum = 10;
 
     EnvMutexInit(&manager.threadLock);
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
@@ -4095,6 +4474,11 @@ TEST_F(InterfaceTest, TestSmapQueryRemoteNumaFreq)
     EXPECT_EQ(0, ret);
     EXPECT_EQ(20, freq[0]);
     EXPECT_EQ(0, freq[1]);
+
+    FreeProcessAttrArrays(attr1);
+    FreeProcessAttrArrays(attr2);
+    free(attr1);
+    free(attr2);
 }
 
 TEST_F(InterfaceTest, TestIsPidArrRemoteNumaMatch)
@@ -4107,7 +4491,7 @@ TEST_F(InterfaceTest, TestIsPidArrRemoteNumaMatch)
     msg.payload[0].pid = 1;
 
     ProcessAttr attr = {};
-    attr.numaAttr.numaNodes = 0b01000001;
+    attr.numaAttr.numaNodes = BmFromWord(0b01000001);
     EnvMutexInit(&g_processManager.threadLock);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     ret = IsPidArrRemoteNumaMatch(&msg);
@@ -4126,7 +4510,7 @@ TEST_F(InterfaceTest, TestIsPidArrRemoteNumaMatchTwo)
     ProcessAttr *arr = nullptr;
     ProcessAttr process = { .pid = 1 };
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &process);
-    process.numaAttr.numaNodes = 0b00100001;
+    process.numaAttr.numaNodes = BmFromWord(0b00100001);
     EnvMutexInit(&g_processManager.threadLock);
     MOCKER(GetProcessAttr).stubs().will(returnValue(arr));
     ret = IsPidArrRemoteNumaMatch(&msg);
@@ -4149,27 +4533,30 @@ extern "C" bool IsScanTypeValid(pid_t *pidArr, int len);
 TEST_F(InterfaceTest, TestGetAttrNidInitRatio)
 {
     ProcessAttr attr = { .pid = 1 };
-    attr.strategyAttr.initRemoteMemRatio[0][0] = 50.0;
     g_processManager.nrLocalNuma = 4;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    NM_AT(attr.strategyAttr.initRemoteMemRatio, 0, 0) = 50.0;
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
 
-    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     MOCKER(GetAttrL1).stubs().will(returnValue(0));
 
     // Test that function can be called (coverage purpose)
     GetAttrNidInitRatio(1, 4);
 
+    FreeProcessAttrArrays(&attr);
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
 }
 
 TEST_F(InterfaceTest, TestGetAttrNidInitMemSize)
 {
-    ProcessAttr attr = { .pid = 1 };
+    ProcessAttr attr = {.pid = 1};
     attr.remoteNumaCnt = 1;
     attr.migrateParam[0].nid = 4;
     attr.migrateParam[0].memSize = 1024;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
     uint64_t memSize = 0;
 
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
@@ -4183,11 +4570,12 @@ TEST_F(InterfaceTest, TestGetAttrNidInitMemSize)
 
 TEST_F(InterfaceTest, TestIsRemoteNidMemSizeValid)
 {
-    ProcessAttr attr = { .pid = 1 };
+    ProcessAttr attr = {.pid = 1};
     attr.remoteNumaCnt = 1;
     attr.migrateParam[0].nid = 4;
     attr.migrateParam[0].memSize = 2048;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
 
@@ -4198,7 +4586,7 @@ TEST_F(InterfaceTest, TestIsRemoteNidMemSizeValid)
 
 TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaCheckInner)
 {
-    struct MigrateEscapeMsg msg = { .count = 1 };
+    struct MigrateEscapeMsg msg = {.count = 1};
     msg.payload[0].pid = 1;
     msg.payload[0].srcNid = 4;
     msg.payload[0].destNid = 5;
@@ -4206,12 +4594,15 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaCheckInner)
     msg.payload[0].ratio = 50;
 
     ProcessAttr attr = { .pid = 1 };
-    attr.strategyAttr.initRemoteMemRatio[0][0] = 100.0;
-    attr.numaAttr.numaNodes = 0b00110000;
     g_processManager.nrLocalNuma = 4;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    /* 0b00110000 = bits 4,5；InitProcessAttrArrays 会重新分配并清零，须在其后设置 */
+    NumaBitmapSet(&attr.numaAttr.numaNodes, 4);
+    NumaBitmapSet(&attr.numaAttr.numaNodes, 5);
+    NM_AT(attr.strategyAttr.initRemoteMemRatio, 0, 0) = 100.0;
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
 
-    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
     MOCKER(GetRunMode).stubs().will(returnValue(WATERLINE_MODE));
     MOCKER(IsOnlineRemoteNidValid).stubs().will(returnValue(true));
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
@@ -4220,12 +4611,13 @@ TEST_F(InterfaceTest, TestSmapMigratePidRemoteNumaCheckInner)
     // Test that function can be called (coverage purpose)
     SmapMigratePidRemoteNumaCheckInner(&msg);
 
+    FreeProcessAttrArrays(&attr);
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
 }
 
 TEST_F(InterfaceTest, TestBuildMigRemoteNumaMsg)
 {
-    struct MigrateEscapeMsg msg = { .count = 1 };
+    struct MigrateEscapeMsg msg = {.count = 1};
     msg.payload[0].pid = 1;
     msg.payload[0].srcNid = 4;
     msg.payload[0].destNid = 5;
@@ -4235,11 +4627,12 @@ TEST_F(InterfaceTest, TestBuildMigRemoteNumaMsg)
     struct MigPidRemoteNumaIoctlMsg ioctlMsg = {};
 
     ProcessAttr attr = { .pid = 1 };
-    attr.strategyAttr.initRemoteMemRatio[0][0] = 100.0;
     g_processManager.nrLocalNuma = 4;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    NM_AT(attr.strategyAttr.initRemoteMemRatio, 0, 0) = 100.0;
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
 
-    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
     MOCKER(GetRunMode).stubs().will(returnValue(WATERLINE_MODE));
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     MOCKER(GetAttrL1).stubs().will(returnValue(0));
@@ -4249,12 +4642,13 @@ TEST_F(InterfaceTest, TestBuildMigRemoteNumaMsg)
 
     free(ioctlMsg.payloads);
     free(ioctlMsg.migResArray);
+    FreeProcessAttrArrays(&attr);
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
 }
 
 TEST_F(InterfaceTest, TestCheckSameMigrateNumaMsg)
 {
-    struct MigrateNumaMsg msg = { .count = 1 };
+    struct MigrateNumaMsg msg = {.count = 1};
     msg.srcNid = 4;
     msg.destNid = 4;
 
@@ -4264,9 +4658,10 @@ TEST_F(InterfaceTest, TestCheckSameMigrateNumaMsg)
 
 TEST_F(InterfaceTest, TestIsScanTypeValid)
 {
-    pid_t pidArr[1] = { 1 };
-    ProcessAttr attr = { .pid = 1, .scanType = NORMAL_SCAN };
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    pid_t pidArr[1] = {1};
+    ProcessAttr attr = {.pid = 1, .scanType = NORMAL_SCAN};
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
 
@@ -4290,7 +4685,7 @@ TEST_F(InterfaceTest, TestSameRemoteNumaMigrateInvalidMsg)
     EnvAtomicSet(&g_status, 1);
     struct MigrateNumaMsg msg = {};
     msg.srcNid = 4;
-    msg.destNid = 4;  // same src and dest -> invalid
+    msg.destNid = 4; // same src and dest -> invalid
     MOCKER(CheckSameMigrateNumaMsg).stubs().will(returnValue(-EINVAL));
     int ret = ubturbo_smap_same_remote_numa_migrate(&msg);
     EXPECT_EQ(-EINVAL, ret);
@@ -4315,25 +4710,26 @@ TEST_F(InterfaceTest, TestSameRemoteNumaMigrateSuccess)
 extern "C" bool IsScanTypeValid(pid_t *pidArr, int len);
 TEST_F(InterfaceTest, TestIsScanTypeValidHam)
 {
-    pid_t pidArr[1] = { 1 };
-    ProcessAttr attr = { .pid = 1, .scanType = HAM_SCAN };
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    pid_t pidArr[1] = {1};
+    ProcessAttr attr = {.pid = 1, .scanType = HAM_SCAN};
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
 
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
 
     bool ret = IsScanTypeValid(pidArr, 1);
-    EXPECT_EQ(false, ret);  // HAM_SCAN is not valid for IsScanTypeValid
+    EXPECT_EQ(false, ret); // HAM_SCAN is not valid for IsScanTypeValid
 
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
 }
 
-extern "C" int ubturbo_smap_process_tracking_add(pid_t *pidArr, uint32_t *scanTime,
-    uint32_t *duration, int len, int scanType);
+extern "C" int ubturbo_smap_process_tracking_add(pid_t *pidArr, uint32_t *scanTime, uint32_t *duration, int len,
+                                                 int scanType);
 TEST_F(InterfaceTest, TestProcessTrackingAddInvalidScanType)
 {
-    pid_t pidArr[1] = { 1 };
-    uint32_t scanTime[1] = { 50 };
-    uint32_t duration[1] = { 1 };
+    pid_t pidArr[1] = {1};
+    uint32_t scanTime[1] = {50};
+    uint32_t duration[1] = {1};
     EnvAtomicSet(&g_status, 0);
     int ret = ubturbo_smap_process_tracking_add(pidArr, scanTime, duration, 1, -1);
     EXPECT_EQ(-EPERM, ret);
@@ -4347,7 +4743,7 @@ TEST_F(InterfaceTest, TestCheckMigrateBackReadyMsg)
     msg.payload[0].srcNid = 4;
     msg.payload[0].destNid = 5;
     ProcessAttr attr = { .pid = 1234, .state = PROC_IDLE };
-    attr.numaAttr.numaNodes = 0b00010001;
+    attr.numaAttr.numaNodes = BmFromWord(0b00010001);
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
     g_processManager.nrLocalNuma = 4;
     EnvMutexInit(&g_processManager.threadLock);
@@ -4368,7 +4764,7 @@ TEST_F(InterfaceTest, TestIsPidArrValidNullPtr)
 
 TEST_F(InterfaceTest, TestIsPidArrValidInvalidLen)
 {
-    pid_t pidArr[1] = { 123 };
+    pid_t pidArr[1] = {123};
     bool ret = IsPidArrValid(pidArr, 0, false);
     EXPECT_EQ(false, ret);
 
@@ -4378,7 +4774,7 @@ TEST_F(InterfaceTest, TestIsPidArrValidInvalidLen)
 
 TEST_F(InterfaceTest, TestIsPidArrValidInvalidPid)
 {
-    pid_t pidArr[1] = { 123 };
+    pid_t pidArr[1] = {123};
     MOCKER(PidIsValid).stubs().will(returnValue(false));
     bool ret = IsPidArrValid(pidArr, 1, false);
     EXPECT_EQ(false, ret);
@@ -4386,7 +4782,7 @@ TEST_F(InterfaceTest, TestIsPidArrValidInvalidPid)
 
 TEST_F(InterfaceTest, TestIsPidArrValidUnmanagedPid)
 {
-    pid_t pidArr[1] = { 123 };
+    pid_t pidArr[1] = {123};
     MOCKER(PidIsValid).stubs().will(returnValue(true));
     MOCKER(GetProcessAttr).stubs().will(returnValue((ProcessAttr *)nullptr));
     bool ret = IsPidArrValid(pidArr, 1, false);
@@ -4395,7 +4791,7 @@ TEST_F(InterfaceTest, TestIsPidArrValidUnmanagedPid)
 
 TEST_F(InterfaceTest, TestIsPidArrValidIgnoreUnmanaged)
 {
-    pid_t pidArr[1] = { 123 };
+    pid_t pidArr[1] = {123};
     MOCKER(PidIsValid).stubs().will(returnValue(true));
     bool ret = IsPidArrValid(pidArr, 1, true);
     EXPECT_EQ(true, ret);
@@ -4404,7 +4800,7 @@ TEST_F(InterfaceTest, TestIsPidArrValidIgnoreUnmanaged)
 TEST_F(InterfaceTest, TestIsPidArrValidDuplicatePid)
 {
     /* 重复pid不再作为拒绝条件，ignoreUnmanaged=true时跳过受管检查应返回true */
-    pid_t pidArr[2] = { 123, 123 };
+    pid_t pidArr[2] = {123, 123};
     MOCKER(PidIsValid).stubs().will(returnValue(true));
     MOCKER(GetProcessAttr).stubs().will(returnValue((ProcessAttr *)nullptr));
     bool ret = IsPidArrValid(pidArr, 2, true);
@@ -4495,18 +4891,18 @@ TEST_F(InterfaceTest, TestIsMigrateOutPayloadRemoteTargetZeroNull)
 
 TEST_F(InterfaceTest, TestIsMigrateOutPayloadRemoteTargetZeroInvalidCount)
 {
-    struct MigrateOutPayload payload = { .count = 0 };
+    struct MigrateOutPayload payload = {.count = 0};
     bool ret = IsMigrateOutPayloadRemoteTargetZero(&payload);
     EXPECT_EQ(true, ret);
 
-    payload.count = REMOTE_NUMA_NUM + 1;
+    payload.count = SMAP_MAX_NUMNODES + 1;
     ret = IsMigrateOutPayloadRemoteTargetZero(&payload);
     EXPECT_EQ(false, ret);
 }
 
 TEST_F(InterfaceTest, TestIsMigrateOutPayloadRemoteTargetZeroAllRatioZero)
 {
-    struct MigrateOutPayload payload = { .count = 1 };
+    struct MigrateOutPayload payload = {.count = 1};
     payload.inner[0].migrateMode = MIG_RATIO_MODE;
     payload.inner[0].ratio = 0;
     bool ret = IsMigrateOutPayloadRemoteTargetZero(&payload);
@@ -4515,7 +4911,7 @@ TEST_F(InterfaceTest, TestIsMigrateOutPayloadRemoteTargetZeroAllRatioZero)
 
 TEST_F(InterfaceTest, TestIsMigrateOutPayloadRemoteTargetZeroRatioNonZero)
 {
-    struct MigrateOutPayload payload = { .count = 1 };
+    struct MigrateOutPayload payload = {.count = 1};
     payload.inner[0].migrateMode = MIG_RATIO_MODE;
     payload.inner[0].ratio = 25;
     bool ret = IsMigrateOutPayloadRemoteTargetZero(&payload);
@@ -4524,7 +4920,7 @@ TEST_F(InterfaceTest, TestIsMigrateOutPayloadRemoteTargetZeroRatioNonZero)
 
 TEST_F(InterfaceTest, TestIsMigrateOutPayloadRemoteTargetZeroMemSizeMode)
 {
-    struct MigrateOutPayload payload = { .count = 1 };
+    struct MigrateOutPayload payload = {.count = 1};
     payload.inner[0].migrateMode = MIG_MEMSIZE_MODE;
     payload.inner[0].memSize = 0;
     bool ret = IsMigrateOutPayloadRemoteTargetZero(&payload);
@@ -4570,7 +4966,7 @@ TEST_F(InterfaceTest, TestIsMigrateBackSourceNid)
 extern "C" bool IsRemoveWholeProcess(const struct RemovePayload *payload);
 TEST_F(InterfaceTest, TestIsRemoveWholeProcess)
 {
-    struct RemovePayload payload = { .count = 0 };
+    struct RemovePayload payload = {.count = 0};
     bool ret = IsRemoveWholeProcess(&payload);
     EXPECT_EQ(true, ret);
 
@@ -4605,7 +5001,7 @@ TEST_F(InterfaceTest, TestRemoveLeavesNoRemoteTarget)
     attr.targetConfig.targets[1] = {5, 25, 0};
 
     /* Removing one of two targets leaves the other one. */
-    struct RemovePayload partial = { .count = 1, .nid = { 4 } };
+    struct RemovePayload partial = {.count = 1, .nid = {4}};
     EXPECT_FALSE(RemoveLeavesNoRemoteTarget(&attr, &partial));
 
     /* Removing the only remaining target leaves none. */
@@ -4613,12 +5009,12 @@ TEST_F(InterfaceTest, TestRemoveLeavesNoRemoteTarget)
     lastAttr.targetConfig.migrateMode = MIG_RATIO_MODE;
     lastAttr.targetConfig.count = 1;
     lastAttr.targetConfig.targets[0] = {5, 25, 0};
-    struct RemovePayload last = { .count = 1, .nid = { 5 } };
+    struct RemovePayload last = {.count = 1, .nid = {5}};
     EXPECT_TRUE(RemoveLeavesNoRemoteTarget(&lastAttr, &last));
 
     /* Removing a nid that is not a target changes nothing. */
     ProcessAttr otherAttr = attr;
-    struct RemovePayload other = { .count = 1, .nid = { 6 } };
+    struct RemovePayload other = {.count = 1, .nid = {6}};
     EXPECT_FALSE(RemoveLeavesNoRemoteTarget(&otherAttr, &other));
 }
 
@@ -4673,11 +5069,12 @@ TEST_F(InterfaceTest, TestCheckSmapRemoveGroupedPidLockedPartialRemoveNoAttr)
     EXPECT_EQ(0, ret);
 }
 
-extern "C" void BuildGroupedNodeBitmap(const struct GroupedMigrateOutPayload *payload, uint32_t *nodeBitmap);
+extern "C" void BuildGroupedNodeBitmap(const struct GroupedMigrateOutPayload *payload, NumaBitmap *nodeBitmap);
 TEST_F(InterfaceTest, TestBuildGroupedNodeBitmap)
 {
     struct GroupedMigrateOutPayload payload = {};
-    uint32_t nodeBitmap = 0;
+    NumaBitmap nodeBitmap = {};
+    ASSERT_TRUE(NumaBitmapAlloc(&nodeBitmap));
     g_processManager.nrLocalNuma = 4;
     payload.groupCount = 1;
     payload.groups[0].localCount = 1;
@@ -4685,7 +5082,8 @@ TEST_F(InterfaceTest, TestBuildGroupedNodeBitmap)
     payload.groups[0].targetCount = 1;
     payload.groups[0].targets[0].nid = 4;
     BuildGroupedNodeBitmap(&payload, &nodeBitmap);
-    EXPECT_NE(0, nodeBitmap);
+    EXPECT_NE(0U, nodeBitmap.bits[0]);
+    NumaBitmapFree(&nodeBitmap);
 }
 
 extern "C" bool IsGroupedPendingUpdate(pid_t pid);
@@ -4719,11 +5117,11 @@ TEST_F(InterfaceTest, TestIsGroupedPendingUpdateGroupedMigrating)
 extern "C" bool HasGroupedPendingUpdate(const bool *pendingUpdate, int count);
 TEST_F(InterfaceTest, TestHasGroupedPendingUpdate)
 {
-    bool pending[] = { false, false };
+    bool pending[] = {false, false};
     bool ret = HasGroupedPendingUpdate(pending, 2);
     EXPECT_EQ(false, ret);
 
-    bool pending2[] = { false, true };
+    bool pending2[] = {false, true};
     ret = HasGroupedPendingUpdate(pending2, 2);
     EXPECT_EQ(true, ret);
 }
@@ -4773,7 +5171,8 @@ TEST_F(InterfaceTest, TestIsAnyGroupedPidOnRemoteNidFound)
     attr.groupPolicy.groups[0].targetCount = 1;
     attr.groupPolicy.groups[0].targets[0].nid = 4;
     attr.next = nullptr;
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
     bool ret = IsAnyGroupedPidOnRemoteNid(4);
     EXPECT_EQ(true, ret);
 
@@ -4845,7 +5244,7 @@ TEST_F(InterfaceTest, TestCheckQueryVMFreqMsgValidNullData)
 TEST_F(InterfaceTest, TestCheckQueryVMFreqMsgValidZeroLength2)
 {
     uint16_t data[10];
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     int ret = CheckQueryVMFreqMsgValid(1, data, 0, &lengthOut, 0);
     EXPECT_EQ(-EINVAL, ret);
 }
@@ -4853,7 +5252,7 @@ TEST_F(InterfaceTest, TestCheckQueryVMFreqMsgValidZeroLength2)
 TEST_F(InterfaceTest, TestCheckQueryVMFreqMsgValidInvalidSource2)
 {
     uint16_t data[10];
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     int ret = CheckQueryVMFreqMsgValid(1, data, 10, &lengthOut, MAX_SOURCE);
     EXPECT_EQ(-EINVAL, ret);
 }
@@ -4861,17 +5260,16 @@ TEST_F(InterfaceTest, TestCheckQueryVMFreqMsgValidInvalidSource2)
 TEST_F(InterfaceTest, TestCheckQueryVMFreqMsgValidNotManaged2)
 {
     uint16_t data[10];
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     MOCKER(GetProcessAttr).stubs().will(returnValue((ProcessAttr *)nullptr));
     int ret = CheckQueryVMFreqMsgValid(1, data, 10, &lengthOut, NORMAL_DATA_SOURCE);
     EXPECT_EQ(-EINVAL, ret);
 }
 
-extern "C" int QueryVMFreqFromUser(int pid, uint16_t *data, uint16_t lengthIn, uint16_t *lengthOut);
 TEST_F(InterfaceTest, TestQueryVMFreqFromUserPidNotFound2)
 {
     uint16_t data[10];
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     EnvMutexInit(&g_processManager.threadLock);
     MOCKER(GetProcessAttr).stubs().will(returnValue((ProcessAttr *)nullptr));
     int ret = QueryVMFreqFromUser(1, data, 10, &lengthOut);
@@ -4881,10 +5279,11 @@ TEST_F(InterfaceTest, TestQueryVMFreqFromUserPidNotFound2)
 TEST_F(InterfaceTest, TestQueryVMFreqFromUserZeroActcLen2)
 {
     uint16_t data[10];
-    uint16_t lengthOut = 0;
+    uint32_t lengthOut = 0;
     ProcessAttr attr = {};
     EnvMutexInit(&g_processManager.threadLock);
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
     int ret = QueryVMFreqFromUser(1, data, 10, &lengthOut);
     EXPECT_EQ(-EINVAL, ret);
     memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
@@ -5008,7 +5407,9 @@ TEST_F(InterfaceTest, TestSmapRemoteNumaInfoSetInvalidSrcNid)
     msg.destNid = 5;
     msg.size = 100;
     EnvAtomicSet(&g_status, RUNNING);
-    struct ProcessManager pm; memset(&pm, 0, sizeof(pm)); pm.nrLocalNuma = 4;
+    struct ProcessManager pm;
+    memset(&pm, 0, sizeof(pm));
+    pm.nrLocalNuma = 4;
     MOCKER(GetProcessManager).stubs().will(returnValue(&pm));
     MOCKER(IsLocalNidValid).stubs().will(returnValue(false));
     int ret = ubturbo_smap_remote_numa_info_set(&msg);
@@ -5038,7 +5439,7 @@ extern "C" int ubturbo_smap_process_migrate_enable(pid_t *pidArr, int len, int e
 TEST_F(InterfaceTest, TestSmapProcessMigrateEnableNotRunning)
 {
     EnvAtomicSet(&g_status, SLEEP);
-    pid_t pidArr[1] = { 123 };
+    pid_t pidArr[1] = {123};
     int ret = ubturbo_smap_process_migrate_enable(pidArr, 1, ENABLE_PROCESS_MIGRATE, 0);
     EXPECT_EQ(-EPERM, ret);
 }
@@ -5046,7 +5447,7 @@ TEST_F(InterfaceTest, TestSmapProcessMigrateEnableNotRunning)
 TEST_F(InterfaceTest, TestSmapProcessMigrateEnableInvalidEnable)
 {
     EnvAtomicSet(&g_status, RUNNING);
-    pid_t pidArr[1] = { 123 };
+    pid_t pidArr[1] = {123};
     int ret = ubturbo_smap_process_migrate_enable(pidArr, 1, 5, 0);
     EXPECT_EQ(-EINVAL, ret);
     EnvAtomicSet(&g_status, SLEEP);
@@ -5072,7 +5473,7 @@ extern "C" int ubturbo_smap_process_tracking_remove(pid_t *pidArr, int len, int 
 TEST_F(InterfaceTest, TestSmapProcessTrackingRemoveNotRunning)
 {
     EnvAtomicSet(&g_status, SLEEP);
-    pid_t pidArr[1] = { 123 };
+    pid_t pidArr[1] = {123};
     int ret = ubturbo_smap_process_tracking_remove(pidArr, 1, 0);
     EXPECT_EQ(-EPERM, ret);
 }
@@ -5140,14 +5541,13 @@ extern "C" void IoctlUpdateUbDmaAvail(uint32_t value);
 extern "C" void IoctlSetScanCpuRange(uint32_t cpuMin, uint32_t cpuMax);
 extern "C" void IoctlSetRemoteScanMode(uint32_t mode);
 extern "C" bool CheckUbFeatureUbDma(void);
-extern "C" bool GetMigrateModeEnableConfig(void);
 extern "C" uint32_t GetMigrateModeConfig(void);
+extern "C" bool GetScanCpuConfigured(void);
 extern "C" uint32_t GetScanCpuMinConfig(void);
 extern "C" uint32_t GetScanCpuMaxConfig(void);
 
 TEST_F(InterfaceTest, TestMigrateAndCpuConfigMigrateModeEnable)
 {
-    MOCKER(GetMigrateModeEnableConfig).stubs().will(returnValue(true));
     MOCKER(GetMigrateModeConfig).stubs().will(returnValue((uint32_t)1));
     MOCKER(IoctlUpdateUbDmaAvail).stubs().will(ignoreReturnValue());
     MOCKER(GetScanCpuMinConfig).stubs().will(returnValue((uint32_t)0));
@@ -5160,7 +5560,6 @@ TEST_F(InterfaceTest, TestMigrateAndCpuConfigMigrateModeEnable)
 
 TEST_F(InterfaceTest, TestMigrateAndCpuConfigMigrateModeDisableUbDmaAvail)
 {
-    MOCKER(GetMigrateModeEnableConfig).stubs().will(returnValue(false));
     MOCKER(CheckUbFeatureUbDma).stubs().will(returnValue(true));
     MOCKER(IoctlUpdateUbDmaAvail).stubs().will(ignoreReturnValue());
     MOCKER(GetScanCpuMinConfig).stubs().will(returnValue((uint32_t)0));
@@ -5173,7 +5572,6 @@ TEST_F(InterfaceTest, TestMigrateAndCpuConfigMigrateModeDisableUbDmaAvail)
 
 TEST_F(InterfaceTest, TestMigrateAndCpuConfigMigrateModeDisableUbDmaNotAvail)
 {
-    MOCKER(GetMigrateModeEnableConfig).stubs().will(returnValue(false));
     MOCKER(CheckUbFeatureUbDma).stubs().will(returnValue(false));
     MOCKER(IoctlUpdateUbDmaAvail).stubs().will(ignoreReturnValue());
     MOCKER(GetScanCpuMinConfig).stubs().will(returnValue((uint32_t)0));
@@ -5186,7 +5584,7 @@ TEST_F(InterfaceTest, TestMigrateAndCpuConfigMigrateModeDisableUbDmaNotAvail)
 
 TEST_F(InterfaceTest, TestMigrateAndCpuConfigScanCpuEnable)
 {
-    MOCKER(GetMigrateModeEnableConfig).stubs().will(returnValue(false));
+    MOCKER(GetScanCpuConfigured).stubs().will(returnValue(true));
     MOCKER(CheckUbFeatureUbDma).stubs().will(returnValue(false));
     MOCKER(IoctlUpdateUbDmaAvail).stubs().will(ignoreReturnValue());
     MOCKER(GetScanCpuMinConfig).stubs().will(returnValue((uint32_t)1));
@@ -5199,7 +5597,6 @@ TEST_F(InterfaceTest, TestMigrateAndCpuConfigScanCpuEnable)
 
 TEST_F(InterfaceTest, TestMigrateAndCpuConfigBothEnabled)
 {
-    MOCKER(GetMigrateModeEnableConfig).stubs().will(returnValue(true));
     MOCKER(GetMigrateModeConfig).stubs().will(returnValue((uint32_t)2));
     MOCKER(IoctlUpdateUbDmaAvail).stubs().will(ignoreReturnValue());
     MOCKER(GetScanCpuMinConfig).stubs().will(returnValue((uint32_t)0));
@@ -5208,4 +5605,18 @@ TEST_F(InterfaceTest, TestMigrateAndCpuConfigBothEnabled)
     MOCKER(IoctlSetRemoteScanMode).stubs().will(ignoreReturnValue());
     MigrateAndCpuConfig();
     GlobalMockObject::verify();
+}
+
+TEST_F(InterfaceTest, TestInitAllThreadsUsesConfiguredPeriod)
+{
+    ProcessManager pm = {};
+    EnvMutexInit(&pm.threadLock);
+    MOCKER(IsHugeMode).stubs().will(returnValue(false));
+    MOCKER(GetFileConfSwitchConfig).stubs().will(returnValue(true));
+    MOCKER(GetMigratePeriodConfig).stubs().will(returnValue(uint32_t(7000)));
+    MOCKER(ThreadPoolInit).stubs().will(returnValue(0));
+    MOCKER(InitEventLoop).stubs().will(returnValue(0));
+    MOCKER(InitScanMigrateThread).expects(once()).with(any(), eq(uint32_t(7000))).will(returnValue(0));
+    EXPECT_EQ(0, InitAllThreads(&pm));
+    EnvMutexDestroy(&pm.threadLock);
 }

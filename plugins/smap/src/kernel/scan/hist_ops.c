@@ -149,12 +149,20 @@ static int hist_scan_duration_per_win_set(const char *val,
 static unsigned int ub_watch_perf_prd_ms = 200;
 static unsigned int ub_watch_sample_interval_ms = 1000;
 
+/*
+ * mar_perf_prd 是 28 位的寄存器字段，每 tick 为 16ns（ms * 1000000 >> 4），
+ * 最大可表示周期为 0xFFFFFFF * 16ns ≈ 4294.967ms；超过该值写入时会被静默截断，
+ * 实际采样周期远小于配置值，且上层仍按配置值换算带宽。
+ */
+#define UB_WATCH_PERF_PRD_MAX_MS 4294u
+
 /**
  * ub_watch_perf_prd_ms_set - Callback for setting ub_watch perf period parameter
  * @val: String containing the new perf period value (in ms)
  * @kp: Pointer to kernel_param structure
  *
- * Validates that 0 < new value <= ub_watch_sample_interval_ms before updating.
+ * Validates that 0 < new value <= min(ub_watch_sample_interval_ms,
+ * UB_WATCH_PERF_PRD_MAX_MS) before updating.
  */
 static int ub_watch_perf_prd_ms_set(const char *val,
 				    const struct kernel_param *kp)
@@ -166,9 +174,10 @@ static int ub_watch_perf_prd_ms_set(const char *val,
 	if (ret)
 		return ret;
 
-	if (new_val == 0 || new_val > ub_watch_sample_interval_ms) {
-		pr_err("ub_watch_perf_prd_ms must be in (0, %u]\n",
-		       ub_watch_sample_interval_ms);
+	if (new_val == 0 || new_val > UB_WATCH_PERF_PRD_MAX_MS ||
+	    new_val > ub_watch_sample_interval_ms) {
+		pr_err("ub_watch_perf_prd_ms must be in (0, %u] and <= sample interval %u\n",
+		       UB_WATCH_PERF_PRD_MAX_MS, ub_watch_sample_interval_ms);
 		return -EINVAL;
 	}
 
@@ -186,7 +195,7 @@ module_param_cb(ub_watch_perf_prd_ms, &ub_watch_perf_prd_ms_ops,
 		&ub_watch_perf_prd_ms, 0644);
 MODULE_PARM_DESC(
 	ub_watch_perf_prd_ms,
-	"ub_watch performance period in ms (default 200, must be 0 < value <= ub_watch_sample_interval_ms)");
+	"ub_watch performance period in ms (default 200, must be 0 < value <= ub_watch_sample_interval_ms and <= 4294)");
 
 /**
  * ub_watch_sample_interval_ms_set - Callback for setting ub_watch sample interval parameter
@@ -633,6 +642,29 @@ static int generate_aligned_4k_scan_wins_info(struct segs_info *win_info,
 	return 0;
 }
 
+/*
+ * actc_add_page - Compress a kernel page's raw frequency into page->flags
+ * @pg_base: physical address of the kernel page start (PAGE_SIZE aligned)
+ * @raw_sum: sum of all hardware sub-counters covering this kernel page
+ */
+static inline void actc_add_page(phys_addr_t pg_base, u32 raw_sum)
+{
+	struct page *page;
+
+	/*
+	 * compress_freq() takes a u16 (result <= 255, i.e. a u8/256 bucket).
+	 * Saturate the aggregated sub-counters to u16 first, so that the
+	 * narrowing cast cannot wrap around.
+	 */
+	raw_sum = min_t(u32, raw_sum, (u32)U16_MAX);
+	if (!raw_sum)
+		return;
+	page = pfn_to_online_page(PHYS_PFN(pg_base));
+	if (!page)
+		return;
+	smap_page_freq_add(page, compress_freq((u16)raw_sum));
+}
+
 /**
  * do_actc_update - Update frequency counts via page flags
  * @base: physical address of first page in intersection region
@@ -641,30 +673,38 @@ static int generate_aligned_4k_scan_wins_info(struct segs_info *win_info,
  * @inter_pages: number of pages in intersection region
  * @freq: hardware scan frequency buffer (u16 values)
  *
- * For each page in the intersection, compress the raw hardware freq
- * and add into page->flags LAST_CPUPID via smap_page_freq_add.
+ * Attribute hardware frequencies to page->flags' LAST_CPUPID at kernel page
+ * granularity:
+ * - hardware granularity >= kernel page: a unit maps to one kernel page or
+ *   spans several, and is accounted once on its starting page;
+ * - hardware granularity < kernel page (e.g. 4K STS + 64K kernel page): the
+ *   sub-counters covering the same kernel page are summed and compressed
+ *   once, so that a page is never counted repeatedly (which would inflate
+ *   and prematurely saturate its frequency).
  */
 static void do_actc_update(phys_addr_t base, u32 shift, u64 hist_offset,
 			   u64 inter_pages, u16 *freq)
 {
 	u64 j;
 
-	for (j = 0; j < inter_pages; j++) {
-		phys_addr_t paddr = base + ((u64)j << shift);
-		struct page *page;
-		u16 raw;
-		actc_t cv;
+	/*
+	 * Aggregate per kernel page. When shift >= PAGE_SHIFT, consecutive
+	 * hardware units are 2^shift >= PAGE_SIZE apart and hence always land
+	 * on different kernel pages, so the inner loop runs exactly once and
+	 * degenerates into "account each unit on its starting page".
+	 */
+	for (j = 0; j < inter_pages;) {
+		phys_addr_t pg, pa;
+		u32 raw_sum = 0;
 
-		/* Zero freq: untouched page (free pages are never accessed),
-		 * nothing to accumulate. */
-		raw = freq[hist_offset + j];
-		if (!raw)
-			continue;
-		page = pfn_to_online_page(PHYS_PFN(paddr));
-		if (!page)
-			continue;
-		cv = compress_freq(raw);
-		smap_page_freq_add(page, cv);
+		pa = base + ((u64)j << shift);
+		pg = pa & PAGE_MASK;
+		while (j < inter_pages && ((pa & PAGE_MASK) == pg)) {
+			raw_sum += freq[hist_offset + j];
+			j++;
+			pa += (1ULL << shift);
+		}
+		actc_add_page(pg, raw_sum);
 	}
 }
 
@@ -1350,11 +1390,17 @@ static int scan_thread_run(void *data)
 
 static int scan_thread_init(struct smap_hist_dev *dev)
 {
-	dev->kthread = kthread_run(scan_thread_run, dev, "hist-scan-thread");
-	if (!dev->kthread) {
-		pr_err("failed to create scan threads\n");
-		return -ECHILD;
+	struct task_struct *tsk;
+
+	/* kthread_run() reports failure with an ERR_PTR, never NULL. */
+	tsk = kthread_run(scan_thread_run, dev, "hist-scan-thread");
+	if (IS_ERR(tsk)) {
+		pr_err("failed to create scan threads, ret: %ld\n",
+		       PTR_ERR(tsk));
+		dev->kthread = NULL;
+		return PTR_ERR(tsk);
 	}
+	dev->kthread = tsk;
 
 	return 0;
 }

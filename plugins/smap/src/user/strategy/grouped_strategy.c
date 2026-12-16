@@ -16,6 +16,7 @@
 #include "securec.h"
 #include "smap_user_log.h"
 #include "strategy.h"
+#include "manage/node_matrix.h"
 #include "separate_strategy.h"
 #include "grouped_strategy.h"
 #include "strategy_config.h"
@@ -155,7 +156,8 @@ static bool PolicyHasNode(const GroupMigrationPolicy *policy, int nid)
 
 static void WarnUngroupedPages(ProcessAttr *process)
 {
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    int cap = (int)GetNumaCap();
+    for (int nid = 0; nid < cap; nid++) {
         if (process->scanAttr.actcLen[nid] == 0) {
             continue;
         }
@@ -236,7 +238,8 @@ static uint64_t CalcProcessTotalPages(const ProcessAttr *process)
 {
     uint64_t total = 0;
 
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    int cap = (int)GetNumaCap();
+    for (int nid = 0; nid < cap; nid++) {
         total += process->scanAttr.actcLen[nid];
     }
     return total;
@@ -399,7 +402,8 @@ static void SyncGroupedTargetUsedPages(ProcessAttr *process)
 {
     GroupMigrationPolicy *policy = &process->groupPolicy;
 
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    int cap = (int)GetNumaCap();
+    for (int nid = GetNrLocalNuma(); nid < cap; nid++) {
         GroupTargetEntry entries[MAX_GROUP_TARGET_ENTRY] = { 0 };
         int entryCount = CollectTargetEntriesByNid(policy, nid, entries, MAX_GROUP_TARGET_ENTRY);
         if (entryCount <= 0) {
@@ -623,8 +627,8 @@ static int CollectRemotePages(ProcessAttr *process, const MigrationGroupAttr *gr
     return 0;
 }
 
-static int BuildDemoteMigList(ProcessAttr *process, MigrationGroupAttr *group,
-                              struct MigList mlist[MAX_NODES][MAX_NODES], uint64_t demoteNeed)
+static int BuildDemoteMigList(ProcessAttr *process, MigrationGroupAttr *group, struct MigList *mlist,
+                              uint64_t demoteNeed)
 {
     if (demoteNeed == 0) {
         return 0;
@@ -643,8 +647,15 @@ static int BuildDemoteMigList(ProcessAttr *process, MigrationGroupAttr *group,
         free(pages);
         return -ENOMEM;
     }
-    uint64_t localSelected[MAX_NODES] = { 0 };
-    uint64_t localExcess[MAX_NODES] = { 0 };
+    uint64_t *localSelected = calloc(SMAP_MAX_NUMNODES, sizeof(*localSelected));
+    uint64_t *localExcess = calloc(SMAP_MAX_NUMNODES, sizeof(*localExcess));
+    if (!localSelected || !localExcess) {
+        free(localSelected);
+        free(localExcess);
+        free(selectedPages);
+        free(pages);
+        return -ENOMEM;
+    }
     for (int i = 0; i < group->localCount; i++) {
         int nid = group->locals[i].nid;
         localExcess[nid] = CalcLocalExcess(process, group, i);
@@ -673,10 +684,12 @@ static int BuildDemoteMigList(ProcessAttr *process, MigrationGroupAttr *group,
             while (pageOff < targetEnd && selectedPages[pageOff].nid == from) {
                 pageOff++;
             }
-            ret = AppendMigPages(&mlist[from][to], &selectedPages[start], pageOff - start);
+            ret = AppendMigPages(MigListCell(mlist, from, to), &selectedPages[start], pageOff - start);
             if (ret) {
                 free(selectedPages);
                 free(pages);
+                free(localSelected);
+                free(localExcess);
                 return ret;
             }
         }
@@ -684,6 +697,8 @@ static int BuildDemoteMigList(ProcessAttr *process, MigrationGroupAttr *group,
     }
     free(selectedPages);
     free(pages);
+    free(localSelected);
+    free(localExcess);
     return 0;
 }
 
@@ -716,7 +731,7 @@ static int SelectPromoteLocal(ProcessAttr *process, const MigrationGroupAttr *gr
 }
 
 static int BuildPromoteMigList(ProcessAttr *process, MigrationGroupAttr *group, uint64_t remoteOffsets[],
-                               struct MigList mlist[MAX_NODES][MAX_NODES], uint64_t promoteNeed)
+                               struct MigList *mlist, uint64_t promoteNeed)
 {
     if (promoteNeed == 0) {
         return 0;
@@ -728,7 +743,7 @@ static int BuildPromoteMigList(ProcessAttr *process, MigrationGroupAttr *group, 
         return ret;
     }
     uint64_t nrMig = MIN(promoteNeed, nrPages);
-    uint64_t selectedPerRemote[MAX_NODES] = { 0 };
+    uint64_t selectedPerRemote[SMAP_MAX_NUMNODES] = { 0 };
     uint64_t selectedPerLocal[MAX_GROUP_LOCAL_NUMA] = { 0 };
     uint64_t pageOff = 0;
     while (pageOff < nrMig) {
@@ -738,7 +753,7 @@ static int BuildPromoteMigList(ProcessAttr *process, MigrationGroupAttr *group, 
         }
         int to = group->locals[localIdx].nid;
         int from = pages[pageOff].nid;
-        ret = AppendMigPages(&mlist[from][to], &pages[pageOff], 1);
+        ret = AppendMigPages(MigListCell(mlist, from, to), &pages[pageOff], 1);
         if (ret) {
             free(pages);
             return ret;
@@ -747,27 +762,28 @@ static int BuildPromoteMigList(ProcessAttr *process, MigrationGroupAttr *group, 
         selectedPerLocal[localIdx]++;
         pageOff++;
     }
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    int cap = (int)GetNumaCap();
+    for (int nid = GetNrLocalNuma(); nid < cap; nid++) {
         remoteOffsets[nid] += selectedPerRemote[nid];
     }
     free(pages);
     return 0;
 }
 
-static void GetPlannedPromoteToLocal(const MigrationGroupAttr *group, struct MigList mlist[MAX_NODES][MAX_NODES],
-                                     uint64_t plannedIn[MAX_NODES])
+static void GetPlannedPromoteToLocal(const MigrationGroupAttr *group, struct MigList *mlist,
+                                     uint64_t plannedIn[SMAP_MAX_NUMNODES])
 {
     for (int i = 0; i < group->targetCount; i++) {
         int from = group->targets[i].nid;
         for (int j = 0; j < group->localCount; j++) {
             int to = group->locals[j].nid;
-            plannedIn[to] += mlist[from][to].nr;
+            plannedIn[to] += MigListCell(mlist, from, to)->nr;
         }
     }
 }
 
 static int SelectRebalanceTargetLocal(ProcessAttr *process, const MigrationGroupAttr *group,
-                                      const uint64_t plannedIn[MAX_NODES], const uint64_t selectedPerLocal[])
+                                      const uint64_t plannedIn[SMAP_MAX_NUMNODES], const uint64_t selectedPerLocal[])
 {
     int selectedIdx = -1;
     uint64_t selectedDeficit = 0;
@@ -796,33 +812,45 @@ static int SelectRebalanceTargetLocal(ProcessAttr *process, const MigrationGroup
     return selectedIdx;
 }
 
-static void FreeRebalanceBuckets(GroupPageData *pages[MAX_NODES][MAX_NODES])
+static void FreeRebalanceBuckets(GroupPageData **pages, int rows)
 {
-    for (int i = 0; i < MAX_NODES; i++) {
-        for (int j = 0; j < MAX_NODES; j++) {
-            free(pages[i][j]);
+    int cap = (int)GetNumaCap();
+    for (int i = 0; i < rows; i++) {
+        for (int j = 0; j < cap; j++) {
+            free(NM_AT(pages, i, j));
         }
     }
+    free(pages);
 }
 
-static int BuildRebalanceMigListsFromPairs(const RebalancePair *pairs, uint64_t nrPairs,
-                                           struct MigList mlist[MAX_NODES][MAX_NODES])
+static int BuildRebalanceMigListsFromPairs(const RebalancePair *pairs, uint64_t nrPairs, struct MigList *mlist)
 {
-    uint64_t cnt[MAX_NODES][MAX_NODES] = { 0 };
-    uint64_t pos[MAX_NODES][MAX_NODES] = { 0 };
-    GroupPageData *pages[MAX_NODES][MAX_NODES] = { NULL };
+    /* 重平衡的源页始终来自本地节点，按 nrLocalNuma 行分配即可，无需 cap × cap 全矩阵 */
+    int nrLocal = GetNrLocalNuma();
+    int cap = (int)GetNumaCap();
+    uint64_t *cnt = calloc(NM_COUNT(nrLocal), sizeof(*cnt));
+    uint64_t *pos = calloc(NM_COUNT(nrLocal), sizeof(*pos));
+    GroupPageData **pages = calloc(NM_COUNT(nrLocal), sizeof(*pages));
+    if (!cnt || !pos || !pages) {
+        free(cnt);
+        free(pos);
+        free(pages);
+        return -ENOMEM;
+    }
 
     for (uint64_t i = 0; i < nrPairs; i++) {
-        cnt[pairs[i].page.nid][pairs[i].toNid]++;
+        NM_AT(cnt, pairs[i].page.nid, pairs[i].toNid)++;
     }
-    for (int i = 0; i < MAX_NODES; i++) {
-        for (int j = 0; j < MAX_NODES; j++) {
-            if (cnt[i][j] == 0) {
+    for (int i = 0; i < nrLocal; i++) {
+        for (int j = 0; j < cap; j++) {
+            if (NM_AT(cnt, i, j) == 0) {
                 continue;
             }
-            pages[i][j] = calloc(cnt[i][j], sizeof(GroupPageData));
-            if (!pages[i][j]) {
-                FreeRebalanceBuckets(pages);
+            NM_AT(pages, i, j) = calloc(NM_AT(cnt, i, j), sizeof(GroupPageData));
+            if (!NM_AT(pages, i, j)) {
+                FreeRebalanceBuckets(pages, nrLocal);
+                free(cnt);
+                free(pos);
                 return -ENOMEM;
             }
         }
@@ -830,23 +858,29 @@ static int BuildRebalanceMigListsFromPairs(const RebalancePair *pairs, uint64_t 
     for (uint64_t i = 0; i < nrPairs; i++) {
         int from = pairs[i].page.nid;
         int to = pairs[i].toNid;
-        pages[from][to][pos[from][to]++] = pairs[i].page;
+        NM_AT(pages, from, to)[NM_AT(pos, from, to)++] = pairs[i].page;
     }
-    for (int i = 0; i < MAX_NODES; i++) {
-        for (int j = 0; j < MAX_NODES; j++) {
-            int ret = AppendMigPages(&mlist[i][j], pages[i][j], cnt[i][j]);
+    for (int i = 0; i < nrLocal; i++) {
+        for (int j = 0; j < cap; j++) {
+            if (NM_AT(cnt, i, j) == 0) {
+                continue;
+            }
+            int ret = AppendMigPages(MigListCell(mlist, i, j), NM_AT(pages, i, j), NM_AT(cnt, i, j));
             if (ret) {
-                FreeRebalanceBuckets(pages);
+                FreeRebalanceBuckets(pages, nrLocal);
+                free(cnt);
+                free(pos);
                 return ret;
             }
         }
     }
-    FreeRebalanceBuckets(pages);
+    FreeRebalanceBuckets(pages, nrLocal);
+    free(cnt);
+    free(pos);
     return 0;
 }
 
-static int BuildLocalRebalanceMigList(ProcessAttr *process, MigrationGroupAttr *group,
-                                      struct MigList mlist[MAX_NODES][MAX_NODES])
+static int BuildLocalRebalanceMigList(ProcessAttr *process, MigrationGroupAttr *group, struct MigList *mlist)
 {
     uint64_t deficit = CalcGroupDeficit(process, group);
     uint64_t excess = CalcGroupExcess(process, group);
@@ -854,13 +888,17 @@ static int BuildLocalRebalanceMigList(ProcessAttr *process, MigrationGroupAttr *
         return 0;
     }
 
-    uint64_t plannedIn[MAX_NODES] = { 0 };
+    uint64_t *plannedIn = calloc(SMAP_MAX_NUMNODES, sizeof(*plannedIn));
+    if (!plannedIn) {
+        return -ENOMEM;
+    }
     GetPlannedPromoteToLocal(group, mlist, plannedIn);
     uint64_t plannedPromote = 0;
     for (int i = 0; i < group->localCount; i++) {
         plannedPromote += plannedIn[group->locals[i].nid];
     }
     if (plannedPromote >= deficit) {
+        free(plannedIn);
         return 0;
     }
 
@@ -868,22 +906,33 @@ static int BuildLocalRebalanceMigList(ProcessAttr *process, MigrationGroupAttr *
     uint64_t nrPages = 0;
     int ret = CollectLocalPages(process, group, &pages, &nrPages);
     if (ret) {
+        free(plannedIn);
         return ret;
     }
     uint64_t rebalanceNeed = MIN(deficit - plannedPromote, excess);
     if (rebalanceNeed == 0 || nrPages == 0) {
         free(pages);
+        free(plannedIn);
         return 0;
     }
     RebalancePair *pairs = calloc(rebalanceNeed, sizeof(RebalancePair));
     if (!pairs) {
         free(pages);
+        free(plannedIn);
         return -ENOMEM;
     }
 
-    uint64_t localSelectedFrom[MAX_NODES] = { 0 };
+    uint64_t *localSelectedFrom = calloc(SMAP_MAX_NUMNODES, sizeof(*localSelectedFrom));
     uint64_t selectedPerTarget[MAX_GROUP_LOCAL_NUMA] = { 0 };
-    uint64_t localExcess[MAX_NODES] = { 0 };
+    uint64_t *localExcess = calloc(SMAP_MAX_NUMNODES, sizeof(*localExcess));
+    if (!localSelectedFrom || !localExcess) {
+        free(localSelectedFrom);
+        free(localExcess);
+        free(pairs);
+        free(pages);
+        free(plannedIn);
+        return -ENOMEM;
+    }
     for (int i = 0; i < group->localCount; i++) {
         int nid = group->locals[i].nid;
         localExcess[nid] = CalcLocalExcess(process, group, i);
@@ -912,37 +961,58 @@ static int BuildLocalRebalanceMigList(ProcessAttr *process, MigrationGroupAttr *
     }
     free(pairs);
     free(pages);
+    free(localSelectedFrom);
+    free(localExcess);
+    free(plannedIn);
     return ret;
 }
 
-static void FreeSwapBuckets(GroupPageData *promotePages[MAX_NODES][MAX_NODES],
-                            GroupPageData *demotePages[MAX_NODES][MAX_NODES])
+/* 交换桶按实际方向稀疏存放：promote 只按 [remote][local] 访问（行 cap、列 nrLocal），
+ * demote 只按 [local][remote] 访问（行 nrLocal、列 cap），均无需 cap × cap 全矩阵 */
+#define PROMOTE_BUCKET(bucket, remoteNid, localNid, nrLocal) \
+    ((bucket)[(size_t)(remoteNid) * (size_t)(nrLocal) + (size_t)(localNid)])
+
+static void FreeSwapBuckets(GroupPageData **promotePages, GroupPageData **demotePages, int nrLocal)
 {
-    for (int i = 0; i < MAX_NODES; i++) {
-        for (int j = 0; j < MAX_NODES; j++) {
-            free(promotePages[i][j]);
-            free(demotePages[i][j]);
+    int cap = (int)GetNumaCap();
+    for (int r = 0; r < cap; r++) {
+        for (int l = 0; l < nrLocal; l++) {
+            free(PROMOTE_BUCKET(promotePages, r, l, nrLocal));
         }
     }
+    for (int l = 0; l < nrLocal; l++) {
+        for (int r = 0; r < cap; r++) {
+            free(NM_AT(demotePages, l, r));
+        }
+    }
+    free(promotePages);
+    free(demotePages);
 }
 
-static int AllocSwapBuckets(uint64_t promoteCnt[MAX_NODES][MAX_NODES], uint64_t demoteCnt[MAX_NODES][MAX_NODES],
-                            GroupPageData *promotePages[MAX_NODES][MAX_NODES],
-                            GroupPageData *demotePages[MAX_NODES][MAX_NODES])
+static int AllocSwapBuckets(uint64_t *promoteCnt, uint64_t *demoteCnt, GroupPageData **promotePages,
+                            GroupPageData **demotePages, int nrLocal)
 {
-    for (int i = 0; i < MAX_NODES; i++) {
-        for (int j = 0; j < MAX_NODES; j++) {
-            if (promoteCnt[i][j] > 0) {
-                promotePages[i][j] = calloc(promoteCnt[i][j], sizeof(GroupPageData));
-                if (!promotePages[i][j]) {
-                    return -ENOMEM;
-                }
-            }
-            if (demoteCnt[i][j] == 0) {
+    int cap = (int)GetNumaCap();
+    for (int r = 0; r < cap; r++) {
+        for (int l = 0; l < nrLocal; l++) {
+            uint64_t nr = PROMOTE_BUCKET(promoteCnt, r, l, nrLocal);
+            if (nr == 0) {
                 continue;
             }
-            demotePages[i][j] = calloc(demoteCnt[i][j], sizeof(GroupPageData));
-            if (!demotePages[i][j]) {
+            PROMOTE_BUCKET(promotePages, r, l, nrLocal) = calloc(nr, sizeof(GroupPageData));
+            if (!PROMOTE_BUCKET(promotePages, r, l, nrLocal)) {
+                return -ENOMEM;
+            }
+        }
+    }
+    for (int l = 0; l < nrLocal; l++) {
+        for (int r = 0; r < cap; r++) {
+            uint64_t nr = NM_AT(demoteCnt, l, r);
+            if (nr == 0) {
+                continue;
+            }
+            NM_AT(demotePages, l, r) = calloc(nr, sizeof(GroupPageData));
+            if (!NM_AT(demotePages, l, r)) {
                 return -ENOMEM;
             }
         }
@@ -950,57 +1020,96 @@ static int AllocSwapBuckets(uint64_t promoteCnt[MAX_NODES][MAX_NODES], uint64_t 
     return 0;
 }
 
-static int BuildSwapMigListsFromPairs(const SwapPair *pairs, uint64_t nrPairs,
-                                      struct MigList mlist[MAX_NODES][MAX_NODES])
+static void FreeSwapCntArrays(uint64_t *promoteCnt, uint64_t *demoteCnt, uint64_t *promotePos, uint64_t *demotePos)
 {
-    uint64_t promoteCnt[MAX_NODES][MAX_NODES] = { 0 };
-    uint64_t demoteCnt[MAX_NODES][MAX_NODES] = { 0 };
-    uint64_t promotePos[MAX_NODES][MAX_NODES] = { 0 };
-    uint64_t demotePos[MAX_NODES][MAX_NODES] = { 0 };
-    GroupPageData *promotePages[MAX_NODES][MAX_NODES] = { NULL };
-    GroupPageData *demotePages[MAX_NODES][MAX_NODES] = { NULL };
+    free(promoteCnt);
+    free(demoteCnt);
+    free(promotePos);
+    free(demotePos);
+}
 
+static void FillSwapBuckets(const SwapPair *pairs, uint64_t nrPairs, uint64_t *promotePos, uint64_t *demotePos,
+                            GroupPageData **promotePages, GroupPageData **demotePages, int nrLocal)
+{
     for (uint64_t i = 0; i < nrPairs; i++) {
         int remoteNid = pairs[i].remote.nid;
         int localNid = pairs[i].local.nid;
-        promoteCnt[remoteNid][localNid]++;
-        demoteCnt[localNid][remoteNid]++;
+        GroupPageData *promoteBucket = PROMOTE_BUCKET(promotePages, remoteNid, localNid, nrLocal);
+        promoteBucket[PROMOTE_BUCKET(promotePos, remoteNid, localNid, nrLocal)++] = pairs[i].remote;
+        NM_AT(demotePages, localNid, remoteNid)[NM_AT(demotePos, localNid, remoteNid)++] = pairs[i].local;
     }
-    int ret = AllocSwapBuckets(promoteCnt, demoteCnt, promotePages, demotePages);
-    if (ret) {
-        FreeSwapBuckets(promotePages, demotePages);
-        return ret;
-    }
-    for (uint64_t i = 0; i < nrPairs; i++) {
-        int remoteNid = pairs[i].remote.nid;
-        int localNid = pairs[i].local.nid;
-        promotePages[remoteNid][localNid][promotePos[remoteNid][localNid]++] = pairs[i].remote;
-        demotePages[localNid][remoteNid][demotePos[localNid][remoteNid]++] = pairs[i].local;
-    }
-    for (int i = 0; i < MAX_NODES; i++) {
-        for (int j = 0; j < MAX_NODES; j++) {
-            ret = AppendMigPages(&mlist[i][j], promotePages[i][j], promoteCnt[i][j]);
-            if (ret) {
-                FreeSwapBuckets(promotePages, demotePages);
-                return ret;
+}
+
+static int AppendSwapBuckets(uint64_t *promoteCnt, uint64_t *demoteCnt, GroupPageData **promotePages,
+                             GroupPageData **demotePages, struct MigList *mlist)
+{
+    int nrLocal = GetNrLocalNuma();
+    int cap = (int)GetNumaCap();
+    /* 只遍历实际可能出现的方向：promote 为 remote->local，demote 为 local->remote */
+    for (int l = 0; l < nrLocal; l++) {
+        for (int r = 0; r < cap; r++) {
+            uint64_t nr = PROMOTE_BUCKET(promoteCnt, r, l, nrLocal);
+            if (nr > 0) {
+                int ret = AppendMigPages(MigListCell(mlist, r, l), PROMOTE_BUCKET(promotePages, r, l, nrLocal), nr);
+                if (ret) {
+                    return ret;
+                }
             }
-            ret = AppendMigPages(&mlist[i][j], demotePages[i][j], demoteCnt[i][j]);
-            if (ret) {
-                FreeSwapBuckets(promotePages, demotePages);
-                return ret;
+            nr = NM_AT(demoteCnt, l, r);
+            if (nr > 0) {
+                int ret = AppendMigPages(MigListCell(mlist, l, r), NM_AT(demotePages, l, r), nr);
+                if (ret) {
+                    return ret;
+                }
             }
         }
     }
-    FreeSwapBuckets(promotePages, demotePages);
     return 0;
+}
+
+static int BuildSwapMigListsFromPairs(const SwapPair *pairs, uint64_t nrPairs, struct MigList *mlist)
+{
+    int nrLocal = GetNrLocalNuma();
+    size_t promoteCount = (size_t)GetNumaCap() * (size_t)nrLocal;
+    /* promote 桶行 cap × 列 nrLocal，demote 桶行 nrLocal × 列 cap，均无需 cap × cap */
+    uint64_t *promoteCnt = calloc(promoteCount, sizeof(*promoteCnt));
+    uint64_t *demoteCnt = calloc(NM_COUNT(nrLocal), sizeof(*demoteCnt));
+    uint64_t *promotePos = calloc(promoteCount, sizeof(*promotePos));
+    uint64_t *demotePos = calloc(NM_COUNT(nrLocal), sizeof(*demotePos));
+    GroupPageData **promotePages = calloc(promoteCount, sizeof(*promotePages));
+    GroupPageData **demotePages = calloc(NM_COUNT(nrLocal), sizeof(*demotePages));
+    if (!promoteCnt || !demoteCnt || !promotePos || !demotePos || !promotePages || !demotePages) {
+        FreeSwapCntArrays(promoteCnt, demoteCnt, promotePos, demotePos);
+        free(promotePages);
+        free(demotePages);
+        return -ENOMEM;
+    }
+
+    for (uint64_t i = 0; i < nrPairs; i++) {
+        PROMOTE_BUCKET(promoteCnt, pairs[i].remote.nid, pairs[i].local.nid, nrLocal)++;
+        NM_AT(demoteCnt, pairs[i].local.nid, pairs[i].remote.nid)++;
+    }
+    int ret = AllocSwapBuckets(promoteCnt, demoteCnt, promotePages, demotePages, nrLocal);
+    if (ret == 0) {
+        FillSwapBuckets(pairs, nrPairs, promotePos, demotePos, promotePages, demotePages, nrLocal);
+        ret = AppendSwapBuckets(promoteCnt, demoteCnt, promotePages, demotePages, mlist);
+    }
+    FreeSwapBuckets(promotePages, demotePages, nrLocal);
+    FreeSwapCntArrays(promoteCnt, demoteCnt, promotePos, demotePos);
+    return ret;
 }
 
 static uint64_t SelectSwapPairs(ProcessAttr *process, const MigrationGroupAttr *group, GroupPageData *localPages,
                                 uint64_t nrLocalPages, GroupPageData *remotePages, uint64_t nrRemotePages,
                                 uint64_t swapCap, SwapPair *pairs)
 {
-    uint64_t remoteFree[MAX_NODES] = { 0 };
-    uint64_t localFree[MAX_NODES] = { 0 };
+    uint64_t *remoteFree = calloc(SMAP_MAX_NUMNODES, sizeof(*remoteFree));
+    uint64_t *localFree = calloc(SMAP_MAX_NUMNODES, sizeof(*localFree));
+    if (!remoteFree || !localFree) {
+        free(remoteFree);
+        free(localFree);
+        return 0;
+    }
     uint64_t nrPairs = 0;
     uint64_t localIdx = 0;
 
@@ -1035,13 +1144,15 @@ static uint64_t SelectSwapPairs(ProcessAttr *process, const MigrationGroupAttr *
         localFree[localNid]--;
         remoteFree[remoteNid]--;
     }
+    free(remoteFree);
+    free(localFree);
     return nrPairs;
 }
 
-static int BuildSwapMigList(ProcessAttr *process, MigrationGroupAttr *group, struct MigList mlist[MAX_NODES][MAX_NODES],
-                            uint64_t localUsed, uint64_t remoteUsed, uint64_t *nrBuilt)
+static int BuildSwapMigList(ProcessAttr *process, MigrationGroupAttr *group, struct MigList *mlist, uint64_t localUsed,
+                            uint64_t remoteUsed, uint64_t *nrBuilt)
 {
-    uint64_t remoteOffsets[MAX_NODES] = { 0 };
+    uint64_t remoteOffsets[SMAP_MAX_NUMNODES] = { 0 };
     GroupPageData *localPages = NULL;
     GroupPageData *remotePages = NULL;
     SwapPair *pairs = NULL;
@@ -1107,7 +1218,7 @@ static int BuildPromoteGroups(ProcessAttr *process, PromoteGroup *groups, int *g
     return 0;
 }
 
-static int RunSwapStage(ProcessAttr *process, struct MigList mlist[MAX_NODES][MAX_NODES])
+static int RunSwapStage(ProcessAttr *process, struct MigList *mlist)
 {
     if (!process->enableSwap) {
         return 0;
@@ -1152,7 +1263,7 @@ static int RunSwapStage(ProcessAttr *process, struct MigList mlist[MAX_NODES][MA
     return 0;
 }
 
-int GroupedMigrationStrategy(ProcessAttr *process, struct MigList mlist[MAX_NODES][MAX_NODES])
+int GroupedMigrationStrategy(ProcessAttr *process, struct MigList *mlist)
 {
     if (!process || !process->groupPolicy.enabled) {
         return -EINVAL;
@@ -1165,10 +1276,14 @@ int GroupedMigrationStrategy(ProcessAttr *process, struct MigList mlist[MAX_NODE
         SMAP_LOGGER_ERROR("grouped pid %d swap stage failed: %d.", process->pid, ret);
     }
 
-    for (int i = 0; i < MAX_NODES; i++) {
-        for (int j = 0; j < MAX_NODES; j++) {
-            if (mlist[i][j].nr > 0) {
-                SortMigListAddr(&mlist[i][j]);
+    int cap = (int)GetNumaCap();
+    int nrLocal = GetNrLocalNuma();
+    for (int from = 0; from < cap; from++) {
+        int toEnd = (from < nrLocal) ? cap : nrLocal;
+        for (int to = 0; to < toEnd; to++) {
+            struct MigList *cell = MigListCell(mlist, from, to);
+            if (cell->nr > 0) {
+                SortMigListAddr(cell);
             }
         }
     }

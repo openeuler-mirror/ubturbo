@@ -34,6 +34,8 @@
 #include "hist_ops.h"
 #include "hist_tracking.h"
 #include "scan_main.h"
+#include "smap_page_flags.h"
+#include "smap_swap.h"
 
 #define WORKQ_FILE_PATH_LEN 64
 #define WORKQ_FILE_BUF_LEN 512
@@ -65,12 +67,22 @@ struct access_scan_state {
 };
 
 static struct access_scan_state scan_state;
-static u64 node_page_count[SMAP_MAX_NUMNODES];
+/* 内核内部节点页计数（随内核 MAX_NUMNODES 自适应，非 ABI 定宽） */
+static u64 node_page_count[MAX_NUMNODES];
 
-/* 远端扫描模式由用户态配置文件下发，缺省软硬结合；硬件子系统按需懒初始化 */
+/* Remote scan mode is delivered by the user-space config file; it defaults to
+ * combined software/hardware mode, and the hardware subsystem is lazily
+ * initialized on demand.
+ */
 static u8 remote_scan_mode = SMAP_REMOTE_SCAN_COMBINED;
 static bool hist_inited;
 static DEFINE_MUTEX(remote_scan_mode_lock);
+
+/* swap 相关配置，由用户态配置文件经 ioctl 下发 */
+/* smap.swap.enable from config; default off: no delivery, no staging, no
+ * swap-out (zero-initialised, and made explicit here by design intent) */
+static bool swap_enable = false;
+static u32 l3_cold_threshold = DEFAULT_L3_COLD_THRESHOLD;
 
 u32 g_pagesize_huge;
 EXPORT_SYMBOL(g_pagesize_huge);
@@ -89,9 +101,11 @@ bool is_freq_hist_only_node(int node)
 }
 
 /*
- * 设置远端扫描模式：纯软模式暂停硬件子系统；软硬结合/纯硬模式按需懒初始化
- * 硬件子系统（仅鲲鹏950机型支持），初始化失败时保持原模式并返回 -ENODEV，
- * 由用户态感知并降级为纯软行为。
+ * Set the remote scan mode: pure-software mode suspends the hardware
+ * subsystem; combined and pure-hardware modes lazily initialize it (only
+ * supported on Kunpeng 950). On initialization failure the previous mode is
+ * kept and -ENODEV is returned so user space can detect it and fall back to
+ * pure-software behavior.
  */
 int set_remote_scan_mode(u8 mode)
 {
@@ -104,7 +118,8 @@ int set_remote_scan_mode(u8 mode)
 	if (mode != SMAP_REMOTE_SCAN_SOFT && !hist_inited) {
 		ret = hist_module_init();
 		if (ret) {
-			pr_err("unable to init hist tracking for scan mode %u, ret: %d\n", mode, ret);
+			pr_err("unable to init hist tracking for scan mode %u, ret: %d\n",
+			       mode, ret);
 			mutex_unlock(&remote_scan_mode_lock);
 			return -ENODEV;
 		}
@@ -113,8 +128,10 @@ int set_remote_scan_mode(u8 mode)
 	}
 
 	/*
-	 * 先启动硬件扫描线程再切模式，避免切换瞬间出现远端频次空窗；
-	 * 切到纯软时先切模式再暂停线程，保证软件累计不中断。
+	 * Start the hardware scan thread before switching mode to avoid a
+	 * remote freq gap during the switch; when switching to pure-software
+	 * mode, switch the mode before pausing the thread so software
+	 * accumulation is not interrupted.
 	 */
 	if (mode == SMAP_REMOTE_SCAN_SOFT) {
 		WRITE_ONCE(remote_scan_mode, mode);
@@ -126,7 +143,8 @@ int set_remote_scan_mode(u8 mode)
 	}
 	mutex_unlock(&remote_scan_mode_lock);
 
-	pr_info("set remote scan mode to %u, hist inited: %d\n", mode, hist_inited);
+	pr_info("set remote scan mode to %u, hist inited: %d\n", mode,
+		hist_inited);
 	return 0;
 }
 
@@ -148,14 +166,14 @@ bool is_access_hugepage(void)
 
 u64 get_node_page_count(int node)
 {
-	if (node < 0 || node >= SMAP_MAX_NUMNODES)
+	if (node < 0 || node >= MAX_NUMNODES)
 		return 0;
 	return READ_ONCE(node_page_count[node]);
 }
 
 void set_node_page_count(int node, u64 page_count)
 {
-	if (node >= 0 && node < SMAP_MAX_NUMNODES)
+	if (node >= 0 && node < MAX_NUMNODES)
 		WRITE_ONCE(node_page_count[node], page_count);
 }
 
@@ -163,8 +181,61 @@ void copy_node_page_count(u64 *page_count)
 {
 	int node;
 
-	for (node = 0; node < SMAP_MAX_NUMNODES; node++)
+	for (node = 0; node < MAX_NUMNODES; node++)
 		page_count[node] = get_node_page_count(node);
+}
+
+/* serializes swap switch transitions (purge/alloc of all staging buffers) */
+static DEFINE_MUTEX(swap_enable_lock);
+
+void set_swap_enable(int enable)
+{
+	bool on = enable ? true : false;
+	bool old;
+
+	mutex_lock(&swap_enable_lock);
+	old = READ_ONCE(swap_enable) != 0;
+
+	/*
+	 * enable -> on:  staging and swap-out resume per the cold seconds.
+	 * enable -> off: all swap activity stops; purge every pid's staged
+	 * buffer so pinned cold pages go back to the normal lifecycle,
+	 * and pending swap work short-circuits on the disabled flag.
+	 */
+	WRITE_ONCE(swap_enable, enable != 0);
+	if (old == on) {
+		mutex_unlock(&swap_enable_lock);
+		return;
+	}
+	if (!on) {
+		smap_swap_free_all();
+	} else {
+		/* off->on: mid-run enablement gives every tracked VM pid a
+		 * staging buffer (pid-add only allocates when swap was on). */
+		smap_swap_alloc_all();
+	}
+	pr_info("set swap_enable to %d\n", READ_ONCE(swap_enable));
+	mutex_unlock(&swap_enable_lock);
+}
+
+bool get_swap_enable(void)
+{
+	return READ_ONCE(swap_enable);
+}
+
+int set_l3_cold_threshold(u32 threshold)
+{
+	if (threshold < MIN_L3_COLD_THRESHOLD ||
+	    threshold > MAX_L3_COLD_THRESHOLD)
+		return -EINVAL;
+	l3_cold_threshold = threshold;
+	pr_info("set l3_cold_threshold to %u\n", l3_cold_threshold);
+	return 0;
+}
+
+u32 get_l3_cold_threshold(void)
+{
+	return READ_ONCE(l3_cold_threshold);
 }
 
 ktime_t calc_time_us(ktime_t start_time)
@@ -182,8 +253,8 @@ void cancel_ap_scan_work(struct access_pid *ap)
 		/* cancel_delayed_work_sync returns true if it deactivated a
 		 * pending timer; that pending instance's work-ref (taken in
 		 * submit_one_work) is now orphaned and must be dropped here.
-		 * A running instance observes AP_SLOT_REMOVING and drops its
-		 * own work-ref.
+		 * A running instance cannot requeue itself while we cancel
+		 * (we hold PENDING) and then drops its own work-ref.
 		 */
 		if (cancel_delayed_work_sync(&ap->scan_work) && ap->slot)
 			ap_put_slot(ap->slot);
@@ -345,7 +416,7 @@ static void refresh_node_page_count(void)
 	int node;
 
 	access_print_acpi_mem();
-	for (node = 0; node < SMAP_MAX_NUMNODES; node++) {
+	for (node = 0; node < MAX_NUMNODES; node++) {
 		u64 page_count;
 
 		page_count = calc_node_page_count(node);
@@ -365,16 +436,28 @@ int access_tracking_restart_pid(pid_t pid)
 	for (i = 0; i < AP_MAX_SLOTS; i++) {
 		struct ap_slot *s = ap_get_slot_at(i);
 		struct access_pid *ap;
+		struct remote_ram_snapshot *snapshot, *old;
 
 		if (!s)
 			continue;
 		down_write(&s->ap_lock);
 		ap = s->ap;
 		if (ap->type == NORMAL_SCAN && ap->pid == pid) {
+			snapshot = remote_ram_snapshot_create();
+			if (IS_ERR(snapshot)) {
+				int ret = PTR_ERR(snapshot);
+
+				up_write(&s->ap_lock);
+				ap_put_slot(s);
+				return ret;
+			}
+			old = ap->remote_snapshot;
+			ap->remote_snapshot = snapshot;
 			ap->cur_times = 0;
 			/* next window starts scanning; drop readiness now */
 			WRITE_ONCE(ap->freq_ready, false);
 			up_write(&s->ap_lock);
+			remote_ram_snapshot_free(old);
 			submit_one_work(ap);
 			ap_put_slot(s);
 			return 0;
@@ -400,7 +483,9 @@ int access_tracking_set_page_size(u8 page_size_index)
 		return -EINVAL;
 
 	access_tracking_set_page_size_scan(page_size_index);
-	return is_remote_scan_hist_active() ? hist_tracking_set_page_size(page_size_index) : 0;
+	return is_remote_scan_hist_active()
+		       ? hist_tracking_set_page_size(page_size_index)
+		       : 0;
 }
 
 static void scan_state_init(void)
@@ -454,6 +539,12 @@ static void access_work_func(struct work_struct *work)
 	ap = delay_work_to_ap(scan_work);
 	slot = ap->slot;
 
+	/* Record the scan-window origin so cold duration can accumulate in
+	 * seconds across the rounds of this cycle (ap_cycle_cold_secs).
+	 */
+	if (ap->type == NORMAL_SCAN && ap->cur_times == 0)
+		ap->cycle_start = ktime_get();
+
 	/* slot may have been removed (access_remove_pid set REMOVING): drop the
 	 * work-ref and signal completion without scanning.
 	 */
@@ -465,15 +556,19 @@ static void access_work_func(struct work_struct *work)
 	}
 
 	/*
-	 * 当本轮扫描为最后一轮时，需要重新分配 bitmap 给下一轮使用。
-	 * 必须在 slot->ap_lock 写锁保护下执行位图的重分配，否则会与
-	 * convert_pos_to_paddr_sorted（持读锁访问 bitmap）产生 use-after-free
-	 * 竞态。per-slot 写锁仅阻塞该 pid 的读侧，不影响其他 pid 的扫描。
+	 * When this is the last scan round, the bitmap must be reallocated for
+	 * the next round. The reallocation must run under the slot->ap_lock
+	 * write lock; otherwise it races with convert_pos_to_paddr_sorted
+	 * (which reads the bitmap under the read lock) and causes a
+	 * use-after-free. The per-slot write lock only blocks readers of this
+	 * pid and does not affect scans of other pids.
 	 */
 	if (access_pid_cur_last_scanning(ap)) {
 		down_write(&slot->ap_lock);
-		access_walk_pagemap_prepare(ap);
+		ret = access_walk_pagemap_prepare(ap);
 		up_write(&slot->ap_lock);
+		if (ret)
+			goto scan_failed;
 	}
 
 	down_read(&scan_state.lock);
@@ -491,6 +586,7 @@ static void access_work_func(struct work_struct *work)
 	if (ret < 0) {
 		pr_err("unable to scan access-flag, page size: %d\n",
 		       page_size);
+		goto scan_failed;
 	}
 	ap->cur_times++;
 	pr_debug("pid[%d] cpu[%d], scan took %lldus for %dth time\n", ap->pid,
@@ -502,10 +598,18 @@ static void access_work_func(struct work_struct *work)
 				      &scan_delay_ms);
 	}
 	ap->last_scan_delay_ms = scan_delay_ms;
+	/*
+	 * Keep the work-ref only if the next round was really queued. While a
+	 * cancel_delayed_work_sync() waits for this running instance it holds
+	 * the PENDING bit, so queue_delayed_work() fails; cancel then returns
+	 * false (nothing was pending) and would not drop the ref either, so
+	 * the slot could never be reclaimed. Treat a failed requeue as the end
+	 * of the scan cycle.
+	 */
 	if (ap->cur_times < ap->ntimes &&
-	    atomic_read(&slot->state) == AP_SLOT_INUSE) {
-		queue_delayed_work(scan_state.scanq, &ap->scan_work,
-				   msecs_to_jiffies(scan_delay_ms));
+	    atomic_read(&slot->state) == AP_SLOT_INUSE &&
+	    queue_delayed_work(scan_state.scanq, &ap->scan_work,
+			       msecs_to_jiffies(scan_delay_ms))) {
 		ap->last_scan_end = ktime_get();
 		/* keep the work-ref for the next round */
 	} else {
@@ -514,9 +618,21 @@ static void access_work_func(struct work_struct *work)
 			WRITE_ONCE(ap->freq_ready, true);
 			wake_up_all(&ap->wq);
 		}
+		/* End of this pid's scan window: staged cold pages (if any)
+		 * are handed to the swap worker exactly once per window.
+		 */
+		smap_swap_notify(ap);
 		complete(&ap->work_done);
 		ap_put_slot(slot);
 	}
+	return;
+
+scan_failed:
+	if (ap->type == NORMAL_SCAN)
+		WRITE_ONCE(ap->freq_ready, false);
+	pr_err("pid %d scan stopped, ret: %d\n", ap->pid, ret);
+	complete(&ap->work_done);
+	ap_put_slot(slot);
 }
 
 static int remote_ram_init(void)
@@ -548,17 +664,27 @@ int scan_init(void)
 		goto err_remote_ram;
 	}
 
-	ret = scan_ioctl_init();
-	if (ret) {
-		pr_err("unable to init scan ioctl operations\n");
-		goto err_ioctl;
-	}
-
 	scan_state_init();
 
 	ret = create_scan_workqueue();
 	if (ret) {
-		goto err_scan_ioctl;
+		goto err_scan_wq;
+	}
+
+	ret = smap_swap_init();
+	if (ret) {
+		goto err_swap_wq;
+	}
+
+	/*
+	 * Expose /dev/smap_scan_dev only after every piece of state the
+	 * ioctl handlers use (scan_state, scan/swap workqueues) is ready:
+	 * udev makes the node usable as soon as it is created.
+	 */
+	ret = scan_ioctl_init();
+	if (ret) {
+		pr_err("unable to init scan ioctl operations\n");
+		goto err_ioctl;
 	}
 
 	access_print_acpi_mem();
@@ -566,9 +692,11 @@ int scan_init(void)
 	pr_info("scan subsystem initialized successfully\n");
 	return ret;
 
-err_scan_ioctl:
-	scan_ioctl_exit();
 err_ioctl:
+	smap_swap_exit();
+err_swap_wq:
+	destroy_scan_workqueue();
+err_scan_wq:
 	release_remote_ram();
 err_remote_ram:
 	reset_acpi_mem();
@@ -579,6 +707,7 @@ void scan_exit(void)
 {
 	scan_ioctl_exit();
 	destroy_scan_workqueue();
+	smap_swap_exit();
 	if (hist_inited) {
 		hist_deinit();
 		hist_inited = false;

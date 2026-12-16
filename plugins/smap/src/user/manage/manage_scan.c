@@ -52,10 +52,16 @@ void SetPidNrPages(ProcessAttr *attr, size_t *nrPages, int len)
  */
 void CalcActcStats(ProcessAttr *attr)
 {
+    if (attr == NULL || attr->scanAttr.actCount == NULL) {
+        return;
+    }
     uint16_t remoteHotThreshold = GetRemoteHotThreshold();
     int nrLocalNuma = GetNrLocalNuma();
+    int cap = (int)GetNumaCap();
+    PeriodFeedback *feedback = &attr->periodFeedback;
+    *feedback = (PeriodFeedback){ 0 };
 
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    for (int nid = 0; nid < cap; nid++) {
         uint64_t actcLen = attr->scanAttr.actcLen[nid];
         ActcData *actc = attr->scanAttr.actcData[nid];
         ActCount *count = &attr->scanAttr.actCount[nid];
@@ -80,6 +86,13 @@ void CalcActcStats(ProcessAttr *attr)
 
         for (uint64_t i = 0; i < actcLen; i++) {
             actc_t freq = actc[i].freq;
+            if (nid < nrLocalNuma) {
+                feedback->localHotPages += (freq > 0);
+                feedback->localFreq += freq;
+            } else {
+                feedback->remoteHotPages += (freq > 0);
+                feedback->remoteFreq += freq;
+            }
             uint16_t bucketIdx = MIN(freq, FREQ_BUCKETS_SIZE - 1);
             if (nid >= nrLocalNuma || !actc[i].isWhiteListPage) {
                 count->freqBuckets[bucketIdx]++;
@@ -114,6 +127,14 @@ void CalcActcStats(ProcessAttr *attr)
             }
         }
     }
+    uint64_t hotPages = feedback->localHotPages + feedback->remoteHotPages;
+    uint64_t frequency = feedback->localFreq + feedback->remoteFreq;
+    feedback->remoteHotRatio = hotPages ? (double)feedback->remoteHotPages / hotPages : 0;
+    feedback->remoteFreqRatio = frequency ? (double)feedback->remoteFreq / frequency : 0;
+    SMAP_LOGGER_DEBUG("[pid_feedback] pid=%d local_hot=%llu remote_hot=%llu "
+                      "local_freq=%llu remote_freq=%llu remote_hot_pct=%.3f remote_freq_pct=%.3f.",
+                      attr->pid, feedback->localHotPages, feedback->remoteHotPages, feedback->localFreq,
+                      feedback->remoteFreq, feedback->remoteHotRatio * 100.0, feedback->remoteFreqRatio * 100.0);
 }
 
 /**
@@ -121,14 +142,18 @@ void CalcActcStats(ProcessAttr *attr)
  * @attr: ProcessAttr结构体指针
  * @pmb: ProcessMemBitmap结构体指针
  * @buf: 读取的数据缓冲区
+ *
+ * 并发约定：actcData 由 scan worker 单线程访问（IPC 线程不碰，freq_query 经
+ * FreqWaiter 回调取数），本函数 free 上一周期缓冲并换入新指针无需加锁。
  */
 void DistributeActcData(ProcessAttr *attr, struct ProcessMemBitmap *pmb, ActcData *buf)
 {
     /* 释放上一次的连续缓冲区（按actcData释放，第一个非空即缓冲区起始） */
-    ResetActcData(attr->scanAttr.actcData, MAX_NODES);
+    ResetActcData(attr->scanAttr.actcData, (int)GetNumaCap());
 
     size_t actc_offset = 0;
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    int cap = (int)GetNumaCap();
+    for (int nid = 0; nid < cap; nid++) {
         attr->scanAttr.actcLen[nid] = pmb->nrPages[nid];
         if (pmb->nrPages[nid] == 0) {
             continue;
@@ -166,7 +191,8 @@ static int ReadPidActcData(ProcessAttr *attr, struct ProcessMemBitmap *pmb)
         return -ENODEV;
     }
 
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    int cap = (int)GetNumaCap();
+    for (int nid = 0; nid < cap; nid++) {
         total_actc += pmb->nrPages[nid];
     }
 
@@ -211,6 +237,7 @@ static int FillPidData(ProcessAttr *attr, struct ProcessMemBitmap *pmb)
     }
 
     CalcActcStats(attr);
+    attr->periodFeedbackReady = true;
 
     return 0;
 }
@@ -239,38 +266,90 @@ int BuildPidData(ProcessAttr *attr)
     if (!attr) {
         return -EINVAL;
     }
+    attr->periodFeedbackReady = false;
     if (attr->scanType != NORMAL_SCAN) {
         return 0;
     }
-    /* per-pid查询页数元数据；-ESRCH表示本周期内核未跟踪该pid，静默跳过 */
+    /* per-pid查询页数元数据；-ESRCH表示本周期内核未跟踪该pid，静默跳过。
+     * 此类无回调来源的出口须 InvokeFreqCallbacks 释放等待者（actcLen==0 →
+     * 等待者以 -EINVAL 立即失败），避免 IPC 线程在无数据（内核未跟踪/读取失败）
+     * 场景白等满超时。 */
     ret = AccessIoctlWalkPagemap(attr->pid, &pmb);
     if (ret == -ESRCH) {
+        InvokeFreqCallbacks(attr);
         return 0;
     }
     if (ret) {
+        InvokeFreqCallbacks(attr);
         return ret;
     }
-    /* Combine observed local pages with configured remote targets in user space. */
-    uint32_t numaNodes = 0;
+    /* nrPages 定宽同上，全量拷贝（cap 之外槽位内核写 0） */
+    SetPidNrPages(attr, pmb.nrPages, SMAP_MAX_NUMNODES);
+    /*
+     * 本地位直接由回读的各节点页数构造（nrPages[nid] != 0 即置位），
+     * 如实反映本轮实际内存分布。远端位由三部分合成：接口配置的迁移
+     * 目标（targetConfig）、本轮实际驻留页、尚未清零的迁移账本。
+     * 被新目标整体替换掉的旧远端仍可能驻留页面，必须保留其 L2 位；
+     * 否则策略层会把迁回计划当作 unmanaged remote 丢弃，残留页永远
+     * 无法迁回。账本与驻留页都归零后该位自然消失，不会长期残留。
+     */
+    NumaBitmap numaNodes = { 0 };
     int nrLocalNuma = GetProcessManager()->nrLocalNuma;
+    if (!NumaBitmapAlloc(&numaNodes)) {
+        SMAP_LOGGER_ERROR("Alloc numaNodes for pid %d failed.", attr->pid);
+        return -ENOMEM;
+    }
     for (int nid = 0; nid < nrLocalNuma; nid++) {
         if (pmb.nrPages[nid] != 0) {
-            AddL1(&numaNodes, nid);
+            NumaBitmapSet(&numaNodes, nid);
         }
     }
     for (uint32_t i = 0; i < attr->targetConfig.count; i++) {
         AddL2ByNid(&numaNodes, attr->targetConfig.targets[i].remoteNid);
     }
-    if ((numaNodes & BuildAllLocalNumaMask()) == 0) {
-        numaNodes |= attr->numaAttr.numaNodes & BuildAllLocalNumaMask();
+    if (!attr->groupPolicy.enabled) {
+        int cap = (int)GetNumaCap();
+        for (int remoteNid = nrLocalNuma; remoteNid < cap; remoteNid++) {
+            if (pmb.nrPages[remoteNid] != 0 || attr->managedLocalState.accountLocalMask[remoteNid] != 0) {
+                AddL2ByNid(&numaNodes, remoteNid);
+            }
+        }
     }
-    attr->numaAttr.numaNodes = numaNodes;
-    SMAP_LOGGER_INFO("Pid %d, numaNodes %#x, nrLocalNuma %u.", attr->pid, numaNodes, nrLocalNuma);
-    SetPidNrPages(attr, pmb.nrPages, MAX_NODES);
+    /*
+     * 本地位为空有两种情况：首个 walk 尚未完成（全零快照），或
+     * 进程页已全部迁到远端。两种情况都保留现有本地位（纳管预置
+     * 的观测过渡值/迁移前的分布），保证 GetAttrL1 始终返回合法
+     * L1；待进程重新产生本地页后自然收敛到实际分布。
+     */
+    if ((NumaGetL1Count(&numaNodes, nrLocalNuma)) == 0) {
+        for (int nid = 0; nid < nrLocalNuma; nid++) {
+            if (NumaBitmapTest(&attr->numaAttr.numaNodes, nid)) {
+                NumaBitmapSet(&numaNodes, nid);
+            }
+        }
+    }
+    /*
+     * 原位覆写 attr 现有位图，避免在扫描热路径上释放读侧（查询/序列化
+     * 线程）正引用的 bits；仅在属性未绑定或字数不一致时才替换句柄。
+     */
+    NumaBitmap *attrNodes = &attr->numaAttr.numaNodes;
+    if (attrNodes->bits != NULL && attrNodes->nWords == numaNodes.nWords) {
+        size_t bytes = (size_t)numaNodes.nWords * sizeof(unsigned long);
+        (void)memcpy_s(attrNodes->bits, bytes, numaNodes.bits, bytes);
+        NumaBitmapFree(&numaNodes);
+    } else {
+        NumaBitmapFree(attrNodes);
+        *attrNodes = numaNodes;
+    }
+    SMAP_LOGGER_INFO("Pid %d, numaNodes nWords %u, nrLocalNuma %u.", attr->pid, attr->numaAttr.numaNodes.nWords,
+                     GetProcessManager()->nrLocalNuma);
     ret = FillPidData(attr, &pmb);
     if (ret) {
+        /* 内核读取失败：本周期无新数据，actcLen==0 → 等待者以 -EINVAL 立即失败 */
+        InvokeFreqCallbacks(attr);
         return ret;
     }
+    InvokeFreqCallbacks(attr);
     if (!attr->groupPolicy.enabled) {
         ret = RefreshManagedLocalStatePeriodic(attr);
         if (ret) {

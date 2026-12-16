@@ -24,12 +24,11 @@
 #include <linux/proc_fs.h>
 #include <linux/slab.h>
 
-#include "kvm_pgtable.h"
 #include "access_pid.h"
-#include "accessed_bit.h"
 #include "access_tracking_wrapper.h"
-#include "iomem.h"
+#include "accessed_bit.h"
 #include "hist_tracking.h"
+#include "iomem.h"
 #include "kvm_pgtable.h"
 
 using namespace std;
@@ -171,17 +170,21 @@ extern "C" ssize_t proc_file_read(struct file *file, char __user *buf, size_t co
 TEST_F(AccessedBitTest, ProcFileRead)
 {
     char buf[10];
-    struct file file;
-    struct ham_tracking_info info;
+    struct file file = {};
+    struct ham_tracking_info info = {};
+    u64 paddr_buf[1] = { 0x1000 };
+    u16 freq_buf[1] = { 1 };
     loff_t pos = 0;
 
     info.pid = 1;
-    info.len[0] = 0;
-    info.len[1] = 0;
+    info.len[0] = 1;
+    info.l2_node = -1;
+    info.paddr[0] = paddr_buf;
+    info.freq[0] = freq_buf;
     list_add(&info.node, &ham_pid_list);
     MOCKER(get_pid_from_tracking_file).stubs().will(returnValue(1));
     MOCKER(copy_to_user).stubs().will(returnValue(0UL));
-    int ret = proc_file_read(&file, buf, 0, &pos);
+    int ret = proc_file_read(&file, buf, sizeof(buf), &pos);
     EXPECT_EQ(sizeof(uint64_t), ret);
     list_del(&info.node);
 }
@@ -355,6 +358,9 @@ TEST_F(AccessedBitTest, hvaToHpaWithErrorVma)
 }
 
 extern "C" int hva_to_hpa_ham(struct kvm *kvm, u64 host_va, pid_t pid);
+extern "C" pte_t *smap_pte_offset(struct mm_struct *mm, unsigned long addr);
+extern "C" void actc_data_add_fast(phys_addr_t paddr, struct page *page, struct access_pid *ap, u32 page_size);
+extern "C" int add_to_bm_page(u64 paddr, struct page *page, struct access_pid *ap);
 TEST_F(AccessedBitTest, hvaToHpaTest)
 {
     int ret;
@@ -364,11 +370,18 @@ TEST_F(AccessedBitTest, hvaToHpaTest)
     struct access_pid ap;
     ap.type = HAM_SCAN;
     ap.pid = 1;
+    pte_t pte = {.pte = 0x1000};
+    pte_t *ptep = &pte;
+    struct page page = {};
 
     // ret value of hva_to_hpa_hugetlb and hva_to_hpa_ham is ignored,
     // since all following tests should success
     MOCKER(find_vma).stubs().will(returnValue(&vma));
     MOCKER(is_vm_hugetlb_page).stubs().will(returnValue(false));
+    MOCKER(smap_pte_offset).stubs().will(returnValue(ptep));
+    MOCKER(pfn_to_online_page).stubs().will(returnValue(&page));
+    MOCKER(actc_data_add_fast).stubs();
+    MOCKER(add_to_bm_page).stubs().will(returnValue(0));
     ret = hva_to_hpa(&kvm, 0, &ap, true);
     EXPECT_EQ(0, ret);
     ret = hva_to_hpa(&kvm, 0, &ap, true);
@@ -386,7 +399,8 @@ TEST_F(AccessedBitTest, hvaToHpaTest)
 }
 
 extern "C" struct vm_area_struct *get_vma_if_huge_page(struct kvm *kvm, unsigned long host_va);
-extern "C" int scan_kvm_memslots(struct kvm *kvm, pid_t pid, int page_size, scan_type type);
+extern "C" int scan_kvm_memslots(struct kvm *kvm, struct access_pid *ap, int page_size, u64 *stat_vaddr,
+                                 u64 stat_page_cap);
 TEST_F(AccessedBitTest, scanKvmMemslotsWithNullKvm)
 {
     int ret;
@@ -395,12 +409,15 @@ TEST_F(AccessedBitTest, scanKvmMemslotsWithNullKvm)
     struct kvm_arch arch = {.mmu = {0}};
     struct kvm kvm = {.mm = &mm, .arch = arch};
     struct kvm_memslots slots;
+    struct access_pid ap = {};
 
-    ret = scan_kvm_memslots(&kvm, 1, 0, STATISTIC_SCAN);
+    ap.pid = 1;
+    ap.type = STATISTIC_SCAN;
+    ret = scan_kvm_memslots(&kvm, &ap, PAGE_SIZE, nullptr, 0);
     EXPECT_EQ(-EINVAL, ret);
 
     MOCKER(kvm_memslots).stubs().will(returnValue((struct kvm_memslots *)nullptr));
-    ret = scan_kvm_memslots(&kvm, 1, 0, STATISTIC_SCAN);
+    ret = scan_kvm_memslots(&kvm, &ap, PAGE_SIZE, nullptr, 0);
     EXPECT_EQ(-EINVAL, ret);
 }
 
@@ -468,6 +485,7 @@ TEST_F(AccessedBitTest, post_scan_kvm_memslots)
 
 extern "C" unsigned long huge_page_size(struct hstate *h);
 extern "C" int calc_paddr_acidx_iomem(u64 pa, int *nid, u64 *index, int page_size);
+extern "C" int calc_paddr_nid_iomem(u64 pa, int *nid, int page_size);
 extern "C" int get_vma_numa_node(struct kvm *kvm, struct vm_area_struct *vma, unsigned long addr);
 TEST_F(AccessedBitTest, GetVmaNUmaNode)
 {
@@ -478,7 +496,7 @@ TEST_F(AccessedBitTest, GetVmaNUmaNode)
     MOCKER(huge_page_size).stubs().will(returnValue(PMD_SIZE));
     MOCKER(huge_pte_offset).stubs().will(returnValue(&pte));
     MOCKER(smap_huge_ptep_get).stubs().will(returnValue(pte));
-    MOCKER(calc_paddr_acidx_iomem).stubs().will(returnValue(1));
+    MOCKER(calc_paddr_nid_iomem).stubs().will(returnValue(1));
     MOCKER(calc_paddr_acidx_acpi).stubs().will(returnValue(1));
     int ret = get_vma_numa_node(&kvm, nullptr, 0);
     EXPECT_EQ(NUMA_NO_NODE, ret);
@@ -946,11 +964,17 @@ TEST_F(AccessedBitTest, GetNumaIdByPaddrNoOnlinePage)
 
 // ========== DT supplement: actc_data_add_fast ==========
 
-extern "C" void actc_data_add_fast(phys_addr_t paddr, u32 page_size);
+extern "C" void actc_data_add_fast(phys_addr_t paddr, struct page *page, struct access_pid *ap, u32 page_size);
+extern "C" int remote_ram_snapshot_paddr_acidx_known_nid(const struct remote_ram_snapshot *snapshot, u64 pa, int nid,
+                                                         u64 *index, int page_size);
+extern "C" int remote_ram_snapshot_paddr_acidx(const struct remote_ram_snapshot *snapshot, u64 pa, int *nid, u64 *index,
+                                               int page_size);
 TEST_F(AccessedBitTest, ActcDataAddFastNumaNoNode)
 {
     MOCKER(get_numa_id_by_paddr).stubs().will(returnValue(NUMA_NO_NODE));
-    actc_data_add_fast(0x1000, PAGE_SIZE);
+    struct access_pid ap = {};
+    struct page page = {};
+    actc_data_add_fast(0x1000, &page, &ap, PAGE_SIZE);
 }
 
 TEST_F(AccessedBitTest, ActcDataAddFastCalcAcpiSuccess)
@@ -958,23 +982,28 @@ TEST_F(AccessedBitTest, ActcDataAddFastCalcAcpiSuccess)
     /* 节点页数表默认为 0，索引检查应在频次更新前返回。 */
     MOCKER(get_numa_id_by_paddr).stubs().will(returnValue(0));
     MOCKER(calc_paddr_acidx_acpi_known_nid).stubs().will(returnValue(0));
-    actc_data_add_fast(0x1000, PAGE_SIZE);
+    struct access_pid ap = {};
+    struct page page = {};
+    actc_data_add_fast(0x1000, &page, &ap, PAGE_SIZE);
 }
 
 TEST_F(AccessedBitTest, ActcDataAddFastCalcIomemFallback)
 {
     /* 节点页数表默认为 0，索引检查应在频次更新前返回。 */
     MOCKER(get_numa_id_by_paddr).stubs().will(returnValue(nr_local_numa));
-    MOCKER(calc_paddr_acidx_iomem_known_nid).stubs().will(returnValue(0));
-    actc_data_add_fast(0x1000, PAGE_SIZE);
+    MOCKER(remote_ram_snapshot_paddr_acidx_known_nid).stubs().will(returnValue(0));
+    struct access_pid ap = {};
+    struct page page = {};
+    actc_data_add_fast(0x1000, &page, &ap, PAGE_SIZE);
 }
 
 TEST_F(AccessedBitTest, ActcDataAddFastCalcAllFail)
 {
     MOCKER(get_numa_id_by_paddr).stubs().will(returnValue(0));
     MOCKER(calc_paddr_acidx_acpi_known_nid).stubs().will(returnValue(-1));
-    MOCKER(calc_paddr_acidx_iomem_known_nid).stubs().will(returnValue(-1));
-    actc_data_add_fast(0x1000, PAGE_SIZE);
+    struct access_pid ap = {};
+    struct page page = {};
+    actc_data_add_fast(0x1000, &page, &ap, PAGE_SIZE);
 }
 
 // ========== DT supplement: ham_actc_data_add ==========
@@ -1063,15 +1092,6 @@ TEST_F(AccessedBitTest, GetVmaIfHugePageIsHugetlb)
 // ========== DT supplement: scan_accessed_bit_forward_vm ==========
 
 extern "C" int scan_accessed_bit_forward_vm(struct access_pid *ap, int page_size);
-TEST_F(AccessedBitTest, ScanAccessedBitForwardVmInvalidPageSize)
-{
-    struct access_pid ap;
-    ap.pid = 1;
-    ap.type = NORMAL_SCAN;
-    int ret = scan_accessed_bit_forward_vm(&ap, PAGE_SIZE);
-    EXPECT_EQ(-EINVAL, ret);
-}
-
 TEST_F(AccessedBitTest, ScanAccessedBitForwardVmNoScan)
 {
     unsigned long oldPageSize = g_pagesize_huge;
@@ -1089,9 +1109,9 @@ TEST_F(AccessedBitTest, ScanAccessedBitForwardVmFindPidFail)
     struct access_pid ap;
     ap.pid = 1;
     ap.type = NORMAL_SCAN;
-    MOCKER(find_get_pid).stubs().will(returnValue((struct pid*)nullptr));
+    MOCKER(find_get_pid).stubs().will(returnValue((struct pid *)nullptr));
     int ret = scan_accessed_bit_forward_vm(&ap, PMD_SIZE);
-    EXPECT_EQ(-EINVAL, ret);
+    EXPECT_EQ(-ESRCH, ret);
 }
 
 TEST_F(AccessedBitTest, ScanAccessedBitForwardVmGetTaskFail)
@@ -1101,9 +1121,9 @@ TEST_F(AccessedBitTest, ScanAccessedBitForwardVmGetTaskFail)
     ap.pid = 1;
     ap.type = NORMAL_SCAN;
     MOCKER(find_get_pid).stubs().will(returnValue(&pid_s));
-    MOCKER(get_pid_task).stubs().will(returnValue((struct task_struct*)nullptr));
+    MOCKER(get_pid_task).stubs().will(returnValue((struct task_struct *)nullptr));
     int ret = scan_accessed_bit_forward_vm(&ap, PMD_SIZE);
-    EXPECT_EQ(-EINVAL, ret);
+    EXPECT_EQ(-ESRCH, ret);
 }
 
 TEST_F(AccessedBitTest, ScanAccessedBitForwardVmGetKvmFileFail)
@@ -1115,8 +1135,113 @@ TEST_F(AccessedBitTest, ScanAccessedBitForwardVmGetKvmFileFail)
     ap.type = NORMAL_SCAN;
     MOCKER(find_get_pid).stubs().will(returnValue(&pid_s));
     MOCKER(get_pid_task).stubs().will(returnValue(&task));
-    MOCKER(get_kvm_file_from_task).stubs().will(returnValue((struct file*)nullptr));
+    MOCKER(get_kvm_file_from_task).stubs().will(returnValue((struct file *)nullptr));
     int ret = scan_accessed_bit_forward_vm(&ap, PMD_SIZE);
+    EXPECT_EQ(-EBADF, ret);
+}
+
+extern "C" int hva_to_hpa_4k(struct kvm *kvm, u64 host_va, struct access_pid *ap, bool is_young);
+extern "C" pte_t *smap_pte_offset(struct mm_struct *mm, unsigned long addr);
+extern "C" void actc_data_add_fast(phys_addr_t paddr, struct page *page, struct access_pid *ap, u32 page_size);
+
+TEST_F(AccessedBitTest, HvaToHpa4kNullKvm)
+{
+    struct access_pid ap = {
+        .pid = 1,
+        .type = NORMAL_SCAN,
+    };
+
+    int ret = hva_to_hpa_4k(nullptr, 0x1000, &ap, true);
+    EXPECT_EQ(-EINVAL, ret);
+}
+
+TEST_F(AccessedBitTest, HvaToHpa4kPteOffsetNull)
+{
+    struct mm_struct mm;
+    struct kvm kvm = {
+        .mm = &mm,
+    };
+    struct access_pid ap = {
+        .pid = 1,
+        .type = NORMAL_SCAN,
+    };
+
+    MOCKER(smap_pte_offset).stubs().will(returnValue((pte_t *)nullptr));
+
+    int ret = hva_to_hpa_4k(&kvm, 0x1000, &ap, true);
+    EXPECT_EQ(-EFAULT, ret);
+}
+
+TEST_F(AccessedBitTest, HvaToHpa4kPteNotPresent)
+{
+    struct mm_struct mm;
+    struct kvm kvm = {
+        .mm = &mm,
+    };
+    struct access_pid ap = {
+        .pid = 1,
+        .type = NORMAL_SCAN,
+    };
+    pte_t pte = {
+        .pte = 0, // not present
+    };
+    pte_t *ptep = &pte;
+
+    MOCKER(smap_pte_offset).stubs().will(returnValue(ptep));
+
+    int ret = hva_to_hpa_4k(&kvm, 0x1000, &ap, true);
+    EXPECT_EQ(-EINVAL, ret);
+}
+
+extern "C" int add_to_bm_page(u64 paddr, struct page *page, struct access_pid *ap);
+TEST_F(AccessedBitTest, HvaToHpa4kSuccess)
+{
+    struct mm_struct mm;
+    struct kvm kvm = {
+        .mm = &mm,
+    };
+    struct access_pid ap = {
+        .pid = 1,
+        .type = NORMAL_SCAN,
+        .ntimes = 10,
+        .cur_times = 9, // last scan to trigger add_to_bm_page
+    };
+    pte_t pte = {
+        .pte = 0x1000, // present
+    };
+    pte_t *ptep = &pte;
+    struct page page = {};
+
+    MOCKER(smap_pte_offset).stubs().will(returnValue(ptep));
+    MOCKER(pfn_to_online_page).stubs().will(returnValue(&page));
+    MOCKER(actc_data_add_fast).expects(once());
+    MOCKER(add_to_bm_page).expects(once()).will(returnValue(0));
+
+    int ret = hva_to_hpa_4k(&kvm, 0x1000, &ap, true);
+    EXPECT_EQ(0, ret);
+}
+
+TEST_F(AccessedBitTest, HvaToHpa4kNoOnlinePage)
+{
+    struct mm_struct mm;
+    struct kvm kvm = {
+        .mm = &mm,
+    };
+    struct access_pid ap = {
+        .pid = 1,
+        .type = NORMAL_SCAN,
+    };
+    pte_t pte = {
+        .pte = 0x1000, // present
+    };
+    pte_t *ptep = &pte;
+
+    MOCKER(smap_pte_offset).stubs().will(returnValue(ptep));
+    MOCKER(pfn_to_online_page).stubs().will(returnValue((struct page *)nullptr));
+
+    // offline (invalid) pf must not be silently treated as scanned page:
+    // consistent -EINVAL with hva_to_hpa_hugetlb
+    int ret = hva_to_hpa_4k(&kvm, 0x1000, &ap, true);
     EXPECT_EQ(-EINVAL, ret);
 }
 
@@ -1139,7 +1264,7 @@ TEST_F(AccessedBitTest, FillPteVaPaddrZero)
     pte_t pte;
     pte.pte = 0;
     struct mm_walk walk;
-    struct pte_walk pw = { .index = 0, .page_size = PAGE_SIZE };
+    struct pte_walk pw = {.index = 0, .page_size = PAGE_SIZE};
     walk.private_data = &pw;
     int ret = fill_pte_va(&pte, 0x1000, 0x2000, &walk);
     EXPECT_EQ(0, ret);
@@ -1179,7 +1304,7 @@ TEST_F(AccessedBitTest, FillPteVaIomemFallback)
     pw.nr_page[L2] = 0;
     walk.private_data = &pw;
     MOCKER(calc_paddr_acidx_acpi).stubs().will(returnValue(-1));
-    MOCKER(calc_paddr_acidx_iomem).stubs().will(returnValue(0));
+    MOCKER(calc_paddr_nid_iomem).stubs().will(returnValue(0));
     int ret = fill_pte_va(&pte, 0x1000, 0x2000, &walk);
     EXPECT_EQ(0, ret);
     EXPECT_EQ(1, pw.nr_page[L2]);
@@ -1189,7 +1314,7 @@ TEST_F(AccessedBitTest, FillPteVaIomemFallback)
 
 extern "C" int calc_paddr_acidx_acpi_known_nid(u64 paddr, int nid, u64 *pa_index, int page_size);
 extern "C" int calc_paddr_acidx_iomem_known_nid(u64 paddr, int nid, u64 *pa_index, int page_size);
-extern "C" void add_to_bm_page_fast(u64 paddr, int nid, u64 acidx, struct access_pid *ap, struct page *page);
+extern "C" int add_to_bm_page_fast(u64 paddr, int nid, u64 acidx, struct access_pid *ap);
 extern "C" void process_scan_results(struct pte_walk *pte_walk);
 TEST_F(AccessedBitTest, ProcessScanResultsNullPteWalk)
 {
@@ -1205,6 +1330,8 @@ TEST_F(AccessedBitTest, ProcessScanResultsNullAp)
 TEST_F(AccessedBitTest, ProcessScanResultsLocalNidAcpi)
 {
     struct access_pid ap;
+    struct remote_ram_snapshot snapshot = {};
+    ap.remote_snapshot = &snapshot;
     struct scan_result_entry entries[2];
 
     entries[0].paddr = 0x1000;
@@ -1247,13 +1374,15 @@ TEST_F(AccessedBitTest, ProcessScanResultsRemoteNidIomem)
     pw.scan_result_cnt = 1;
 
     /* cur_times=0, ntimes=10 => not last scan */
-    MOCKER(calc_paddr_acidx_iomem_known_nid).stubs().will(returnValue(0));
+    MOCKER(remote_ram_snapshot_paddr_acidx_known_nid).stubs().will(returnValue(0));
     process_scan_results(&pw);
 }
 
 TEST_F(AccessedBitTest, ProcessScanResultsLastScanAddToBm)
 {
-    struct access_pid ap;
+    int old_local_numa = nr_local_numa;
+    nr_local_numa = 1;
+    struct access_pid ap = {};
     struct scan_result_entry entries[1];
     entries[0].paddr = 0x1000;
     entries[0].nid = 0;
@@ -1269,6 +1398,7 @@ TEST_F(AccessedBitTest, ProcessScanResultsLastScanAddToBm)
     MOCKER(calc_paddr_acidx_acpi_known_nid).stubs().will(returnValue(0));
     MOCKER(add_to_bm_page_fast).stubs().will(ignoreReturnValue());
     process_scan_results(&pw);
+    nr_local_numa = old_local_numa;
 }
 
 // ========== DT supplement: setup_statistic_scan ==========
@@ -1341,8 +1471,6 @@ TEST_F(AccessedBitTest, ClearStatisticTrackingInfoFoundAndClear)
     u8 window_data[4] = {5, 6, 7, 8};
     u8 *window_ptr = window_data;
     info.pid = 1;
-    info.l1_node = 0;
-    info.l2_node = -1;
     info.sliding_windows = &window_ptr;
     info.page_num[L1] = 3;
     info.page_num[L2] = 1;
@@ -1391,6 +1519,8 @@ extern "C" int calc_paddr_acidx_iomem(u64 paddr, int *nid, u64 *pa_idx, int page
 TEST_F(AccessedBitTest, ProcessScanResultsLocalNidFallbackToSearch)
 {
     struct access_pid ap;
+    struct remote_ram_snapshot snapshot = {};
+    ap.remote_snapshot = &snapshot;
     struct scan_result_entry entries[1];
     entries[0].paddr = 0x1000;
     entries[0].nid = 0;
@@ -1428,8 +1558,8 @@ TEST_F(AccessedBitTest, ProcessScanResultsRemoteNidFallbackToSearch)
     pw.scan_results = entries;
     pw.scan_result_cnt = 1;
 
-    MOCKER(calc_paddr_acidx_iomem_known_nid).stubs().will(returnValue(-1));
-    MOCKER(calc_paddr_acidx_iomem).stubs().will(returnValue(0));
+    MOCKER(remote_ram_snapshot_paddr_acidx_known_nid).stubs().will(returnValue(-1));
+    MOCKER(remote_ram_snapshot_paddr_acidx).stubs().will(returnValue(0));
     process_scan_results(&pw);
     GlobalMockObject::verify();
 }
@@ -1437,6 +1567,8 @@ TEST_F(AccessedBitTest, ProcessScanResultsRemoteNidFallbackToSearch)
 TEST_F(AccessedBitTest, ProcessScanResultsBothFallbacksFail)
 {
     struct access_pid ap;
+    struct remote_ram_snapshot snapshot = {};
+    ap.remote_snapshot = &snapshot;
     struct scan_result_entry entries[1];
     entries[0].paddr = 0x1000;
     entries[0].nid = 0;
@@ -1460,7 +1592,8 @@ TEST_F(AccessedBitTest, ProcessScanResultsBothFallbacksFail)
 extern "C" void smap_on_pte_young_cb(u64 gpa, bool is_young, bool pte_valid, void *arg);
 extern "C" void smap_on_hole_cb(u64 gpa_start, u64 gpa_end, void *arg);
 extern "C" int process_memslot_pages(struct kvm *kvm, struct kvm_memory_slot *memslot, struct access_pid *ap,
-                                     int page_size);
+                                     int page_size, struct smap_statistic_collect *stat);
+extern "C" int add_to_bm_hugepage(u64 vaddr, struct page *page, struct access_pid *ap);
 
 TEST_F(AccessedBitTest, OnPteYoungCbNotYoungNotLastScanning)
 {
@@ -1490,12 +1623,12 @@ TEST_F(AccessedBitTest, OnPteYoungCbNotYoungLastScanning)
     data.ap = (void *)&ap;
 
     MOCKER(gfn_to_hva_memslot).stubs().will(returnValue((unsigned long)0));
-    MOCKER(get_vma_if_huge_page).stubs().will(returnValue((struct vm_area_struct *)nullptr));
+    MOCKER(hva_to_hpa).stubs().will(returnValue(0));
     smap_on_pte_young_cb(0x1000, false, false, &data);
     GlobalMockObject::verify();
 }
 
-TEST_F(AccessedBitTest, OnPteYoungCbYoungNotValidNoHugePage)
+TEST_F(AccessedBitTest, OnPteYoungCbYoungNotValid)
 {
     struct access_pid ap;
     ap.type = NORMAL_SCAN;
@@ -1510,12 +1643,12 @@ TEST_F(AccessedBitTest, OnPteYoungCbYoungNotValidNoHugePage)
     data.ap = (void *)&ap;
 
     MOCKER(gfn_to_hva_memslot).stubs().will(returnValue((unsigned long)0x2000));
-    MOCKER(get_vma_if_huge_page).stubs().will(returnValue((struct vm_area_struct *)nullptr));
+    /* young but invalid → set_young=false and not last scan: no hva_to_hpa */
     smap_on_pte_young_cb(0x1000, true, false, &data);
     GlobalMockObject::verify();
 }
 
-TEST_F(AccessedBitTest, OnPteYoungCbYoungValidNoHugePage)
+TEST_F(AccessedBitTest, OnPteYoungCbYoungValid)
 {
     struct access_pid ap;
     ap.type = NORMAL_SCAN;
@@ -1530,36 +1663,12 @@ TEST_F(AccessedBitTest, OnPteYoungCbYoungValidNoHugePage)
     data.ap = (void *)&ap;
 
     MOCKER(gfn_to_hva_memslot).stubs().will(returnValue((unsigned long)0x2000));
-    MOCKER(get_vma_if_huge_page).stubs().will(returnValue((struct vm_area_struct *)nullptr));
+    MOCKER(hva_to_hpa).expects(once()).will(returnValue(0));
     smap_on_pte_young_cb(0x1000, true, true, &data);
     GlobalMockObject::verify();
 }
 
-TEST_F(AccessedBitTest, OnPteYoungCbYoungValidHugePageHvaToHpa)
-{
-    struct access_pid ap;
-    ap.type = NORMAL_SCAN;
-    ap.cur_times = 0;
-    ap.ntimes = 10;
-
-    struct kvm kvm;
-    struct mm_struct mm;
-    kvm.mm = &mm;
-    struct kvm_memory_slot memslot;
-    struct vm_area_struct vma;
-    struct smap_stage2_range_mkold_data data = {};
-    data.kvm = &kvm;
-    data.memslot = &memslot;
-    data.ap = (void *)&ap;
-
-    MOCKER(gfn_to_hva_memslot).stubs().will(returnValue((unsigned long)0x2000));
-    MOCKER(get_vma_if_huge_page).stubs().will(returnValue(&vma));
-    MOCKER(hva_to_hpa).stubs().will(returnValue(0));
-    smap_on_pte_young_cb(0x1000, true, true, &data);
-    GlobalMockObject::verify();
-}
-
-TEST_F(AccessedBitTest, OnPteYoungCbYoungNotValidHugePageLastScanning)
+TEST_F(AccessedBitTest, OnPteYoungCbYoungNotValidLastScanning)
 {
     struct access_pid ap;
     ap.type = NORMAL_SCAN;
@@ -1567,23 +1676,19 @@ TEST_F(AccessedBitTest, OnPteYoungCbYoungNotValidHugePageLastScanning)
     ap.ntimes = 10;
 
     struct kvm kvm;
-    struct mm_struct mm;
-    kvm.mm = &mm;
     struct kvm_memory_slot memslot;
-    struct vm_area_struct vma;
     struct smap_stage2_range_mkold_data data = {};
     data.kvm = &kvm;
     data.memslot = &memslot;
     data.ap = (void *)&ap;
 
     MOCKER(gfn_to_hva_memslot).stubs().will(returnValue((unsigned long)0x2000));
-    MOCKER(get_vma_if_huge_page).stubs().will(returnValue(&vma));
     MOCKER(hva_to_hpa).stubs().will(returnValue(0));
     smap_on_pte_young_cb(0x1000, true, false, &data);
     GlobalMockObject::verify();
 }
 
-TEST_F(AccessedBitTest, OnPteYoungCbNotYoungLastScanningHugePage)
+TEST_F(AccessedBitTest, OnPteYoungCbNotYoungLastScanningPteNotValid)
 {
     struct access_pid ap;
     ap.type = NORMAL_SCAN;
@@ -1591,17 +1696,13 @@ TEST_F(AccessedBitTest, OnPteYoungCbNotYoungLastScanningHugePage)
     ap.ntimes = 10;
 
     struct kvm kvm;
-    struct mm_struct mm;
-    kvm.mm = &mm;
     struct kvm_memory_slot memslot;
-    struct vm_area_struct vma;
     struct smap_stage2_range_mkold_data data = {};
     data.kvm = &kvm;
     data.memslot = &memslot;
     data.ap = (void *)&ap;
 
     MOCKER(gfn_to_hva_memslot).stubs().will(returnValue((unsigned long)0x2000));
-    MOCKER(get_vma_if_huge_page).stubs().will(returnValue(&vma));
     MOCKER(hva_to_hpa).stubs().will(returnValue(0));
     smap_on_pte_young_cb(0x1000, false, false, &data);
     GlobalMockObject::verify();
@@ -1682,7 +1783,7 @@ TEST_F(AccessedBitTest, ProcessMemslotPages2M)
     ap.pid = 1;
 
     MOCKER(smap_kvm_pgtable_stage2_mkold_range).stubs().will(returnValue(0));
-    int ret = process_memslot_pages(&kvm, &memslot, &ap, PMD_SIZE);
+    int ret = process_memslot_pages(&kvm, &memslot, &ap, PMD_SIZE, nullptr);
     EXPECT_EQ(0, ret);
     GlobalMockObject::verify();
 }
@@ -1702,7 +1803,7 @@ TEST_F(AccessedBitTest, ProcessMemslotPages4K)
     ap.pid = 1;
 
     MOCKER(smap_kvm_pgtable_stage2_mkold_range).stubs().will(returnValue(0));
-    int ret = process_memslot_pages(&kvm, &memslot, &ap, PAGE_SIZE);
+    int ret = process_memslot_pages(&kvm, &memslot, &ap, PAGE_SIZE, nullptr);
     EXPECT_EQ(0, ret);
     GlobalMockObject::verify();
 }
@@ -1722,7 +1823,7 @@ TEST_F(AccessedBitTest, ProcessMemslotPagesWalkError)
     ap.pid = 1;
 
     MOCKER(smap_kvm_pgtable_stage2_mkold_range).stubs().will(returnValue(-EAGAIN));
-    int ret = process_memslot_pages(&kvm, &memslot, &ap, PMD_SIZE);
+    int ret = process_memslot_pages(&kvm, &memslot, &ap, PMD_SIZE, nullptr);
     EXPECT_EQ(-EAGAIN, ret);
     GlobalMockObject::verify();
 }

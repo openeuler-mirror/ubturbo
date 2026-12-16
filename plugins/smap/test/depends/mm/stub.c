@@ -4,6 +4,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/swap.h>
 
 static void volatile_memcpy(volatile char *to, const volatile char *from, unsigned long n)
 {
@@ -57,7 +58,29 @@ unsigned long page_to_pfn(struct page *page)
 	return 0;
 }
 
+phys_addr_t page_to_phys(struct page *page)
+{
+	return 0;
+}
+
 bool PageAnon(struct page *page)
 {
         return true;
+}
+
+/* vmscan reclaim_pages() is EXPORT_SYMBOL_GPL in the kernel; the DT build
+ * replaces the whole vmscan with stubs, so provide a no-op reclaim.
+ */
+unsigned long reclaim_pages(struct list_head *folio_list, bool ignore_references)
+{
+	return 0;
+}
+
+/* The default DT swap space has plenty of room, so smap_swap_has_room()
+ * does not trigger; specific tests will use MOCKER to override it with
+ * negative/0 values to verify the headroom guard.
+ */
+long get_nr_swap_pages(void)
+{
+	return TOTAL_SWAP_PAGES;
 }

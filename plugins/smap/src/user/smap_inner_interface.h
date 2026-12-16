@@ -40,6 +40,17 @@ int SmapEnableAdaptMem(int flag);
 int SmapQueryVmMemRatio(struct VmRatioMsg *vrMsg);
 int SmapSetLogLevel(int level);
 
+/* NORMAL_SCAN only. Milliseconds: scan [50, 60000], migrate [500, 300000], scan <= migrate.
+ * Directly updates the PID's scanTime/migPeriod under its slot attrLock.
+ * Automatic periods, when enabled, take priority. Otherwise enabled fixed file periods override
+ * PID values. A fresh PID starts in the fast profile when automatic periods are enabled.
+ * Kernel scanning uses these values from the next window; ioctl failures retry next window.
+ * Errors: -EPERM, -ENOENT, -EINVAL, -EOPNOTSUPP.
+ */
+int SmapSetPidPeriod(pid_t pid, uint32_t scanPeriodMs, uint32_t migratePeriodMs);
+/* Restore PID values to 200/2000 ms; enabled file configuration still takes priority. */
+int SmapResetPidPeriod(pid_t pid);
+
 #ifdef __cplusplus
 }
 #endif

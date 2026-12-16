@@ -8,6 +8,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -33,6 +34,7 @@
 #include "strategy/migration.h"
 #include "manage.h"
 #include "manage_internal.h"
+#include "node_matrix.h"
 #include "smap_interface.h"
 
 #define UPDATE_CRITICAL_ERR_COUNT 5
@@ -44,10 +46,28 @@ static char g_mmapTypeName[][MMAP_TYPE_STRING_LEN] = { "mmap_private", "mmap_sha
 uint32_t g_pageSizeNormal;
 uint32_t g_pageSizeHuge;
 
-EnvAtomic g_forbiddenNodes[MAX_NODES];
+EnvAtomic g_forbiddenNodes[SMAP_NODE_CAP_LIMIT];
 RunMode g_runMode;
 
-uint8_t g_criticalErrNodes[REMOTE_NUMA_BITS];
+uint8_t g_criticalErrNodes[SMAP_NODE_CAP_LIMIT];
+
+/*
+ * 将 uint32_t 本地位掩码逐位展开写入 256-bit NumaBitmap。
+ * 掩码仅覆盖低 32 位（本位观测掩码均为 uint32_t），逐位消费，
+ * 避免 "1U << nid" 在 nid >= 32 时回绕导致高 word 被误置。
+ */
+static void NumaBitmapFromMask32(NumaBitmap *bm, uint32_t mask)
+{
+    while (mask != 0) {
+        int nid = __builtin_ctz(mask);
+        NumaBitmapSet(bm, nid);
+        mask &= mask - 1;
+    }
+}
+
+/* 远端在线节点列表（运行时由 sysfs 扫描填充） */
+int g_remoteNids[SMAP_NODE_CAP_LIMIT];
+int g_nrRemote;
 
 RunMode GetRunMode(void)
 {
@@ -77,18 +97,53 @@ uint32_t GetPageSize(void)
 static void RemoteNumaInfoInit(void)
 {
     EnvMutexInit(&g_processManager.remoteNumaInfo.lock);
-    for (int j = 0; j < REMOTE_NUMA_NUM; j++) {
+    int cap = (int)GetNumaCap();
+    for (int j = 0; j < cap; j++) {
         g_processManager.remoteNumaInfo.sharedSize[j] = 0;
         g_processManager.remoteNumaInfo.usedInfo[j].ifUsedFreshed = false;
         g_processManager.remoteNumaInfo.usedInfo[j].used = 0;
         g_processManager.remoteNumaInfo.usedInfo[j].size = 0;
-        for (int i = 0; i < LOCAL_NUMA_NUM; i++) {
-            g_processManager.remoteNumaInfo.privateSize[i][j] = 0;
-            g_processManager.remoteNumaInfo.privateUsedInfo[i][j].ifUsedFreshed = false;
-            g_processManager.remoteNumaInfo.privateUsedInfo[i][j].used = 0;
-            g_processManager.remoteNumaInfo.privateUsedInfo[i][j].size = 0;
-        }
     }
+    /* privateSize/privateUsedInfo 第一维按 nrLocalNuma 分配，此时内核尚未上报
+     * nrLocalNuma，延迟到 InitRemoteNumaInfoArrays 中完成（calloc 已清零） */
+}
+
+/*
+ * 分配 remoteNumaInfo 的二维数组（第一维按 nrLocalNuma）。
+ * 必须在内核 nrLocalNuma 探测完成（InitTrackingDev）之后、任何远端账本
+ * 读写（Recover/RebuildRemoteNids 等）之前调用；幂等，重复调用直接成功。
+ */
+int InitRemoteNumaInfoArrays(void)
+{
+    struct RemoteNumaInfo *info = &g_processManager.remoteNumaInfo;
+    int nrLocalNuma = GetNrLocalNuma();
+    if (nrLocalNuma <= 0 || nrLocalNuma > SMAP_MAX_NUMNODES) {
+        SMAP_LOGGER_ERROR("Invalid nrLocalNuma %d for remote numa arrays.", nrLocalNuma);
+        return -EINVAL;
+    }
+    if (info->privateSize != NULL && info->privateUsedInfo != NULL && info->privateInFlight != NULL) {
+        return 0;
+    }
+    if (info->privateSize == NULL) {
+        info->privateSize = calloc(NM_COUNT(nrLocalNuma), sizeof(*info->privateSize));
+    }
+    if (info->privateUsedInfo == NULL) {
+        info->privateUsedInfo = calloc(NM_COUNT(nrLocalNuma), sizeof(*info->privateUsedInfo));
+    }
+    if (info->privateInFlight == NULL) {
+        info->privateInFlight = calloc(NM_COUNT(nrLocalNuma), sizeof(*info->privateInFlight));
+    }
+    if (info->privateSize == NULL || info->privateUsedInfo == NULL || info->privateInFlight == NULL) {
+        free(info->privateSize);
+        free(info->privateUsedInfo);
+        free(info->privateInFlight);
+        info->privateSize = NULL;
+        info->privateUsedInfo = NULL;
+        info->privateInFlight = NULL;
+        SMAP_LOGGER_ERROR("Alloc remote numa arrays failed.");
+        return -ENOMEM;
+    }
+    return 0;
 }
 
 int GetNrLocalNuma(void)
@@ -99,7 +154,7 @@ int GetNrLocalNuma(void)
 uint32_t BuildAllLocalNumaMask(void)
 {
     int nrLocalNuma = GetNrLocalNuma();
-    if (nrLocalNuma <= 0 || nrLocalNuma > LOCAL_NUMA_NUM) {
+    if (nrLocalNuma <= 0 || nrLocalNuma > SMAP_MAX_NUMNODES) {
         return 0;
     }
     return (1U << nrLocalNuma) - 1U;
@@ -113,25 +168,25 @@ static uint32_t BuildResidentLocalMask(const ProcessAttr *attr)
 
     uint32_t residentLocalMask = 0;
     int nrLocalNuma = GetNrLocalNuma();
-    for (int localNid = 0; localNid < nrLocalNuma && localNid < LOCAL_NUMA_NUM; localNid++) {
+    for (int localNid = 0; localNid < nrLocalNuma; localNid++) {
         if (attr->walkPage.nrPages[localNid] != 0) {
-            AddL1(&residentLocalMask, localNid);
+            residentLocalMask |= (1U << localNid);
         }
     }
     return residentLocalMask;
 }
 
-uint32_t BuildAccountLocalMask(const ProcessAttr *attr, int remoteIndex)
+uint32_t BuildAccountLocalMask(const ProcessAttr *attr, int remoteNid)
 {
-    if (!attr || remoteIndex < 0 || remoteIndex >= REMOTE_NUMA_NUM) {
+    if (!attr || remoteNid < 0 || remoteNid >= SMAP_MAX_NUMNODES) {
         return 0;
     }
 
     uint32_t accountLocalMask = 0;
     int nrLocalNuma = GetNrLocalNuma();
-    for (int localNid = 0; localNid < nrLocalNuma && localNid < LOCAL_NUMA_NUM; localNid++) {
-        if (attr->strategyAttr.remoteNrPagesAfterMigrate[localNid][remoteIndex] != 0) {
-            AddL1(&accountLocalMask, localNid);
+    for (int localNid = 0; localNid < nrLocalNuma; localNid++) {
+        if (NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, localNid, remoteNid) != 0) {
+            accountLocalMask |= (1U << localNid);
         }
     }
     return accountLocalMask;
@@ -165,12 +220,17 @@ int ApplyManagedLocalObservation(ProcessAttr *attr, const ManagedLocalObservatio
     }
 
     uint32_t allAccountLocalMask = 0;
-    for (int remoteIndex = 0; remoteIndex < REMOTE_NUMA_NUM; remoteIndex++) {
-        state.accountLocalMask[remoteIndex] = BuildAccountLocalMask(attr, remoteIndex);
-        allAccountLocalMask |= state.accountLocalMask[remoteIndex];
+    int cap = (int)GetNumaCap();
+    for (int remoteNid = GetNrLocalNuma(); remoteNid < cap; remoteNid++) {
+        state.accountLocalMask[remoteNid] = BuildAccountLocalMask(attr, remoteNid);
+        allAccountLocalMask |= state.accountLocalMask[remoteNid];
     }
 
     uint32_t managedLocalMask = state.observedLocalMask | allAccountLocalMask;
+    int sourceLocalNid = attr->targetConfig.sourceLocalNid;
+    if (attr->targetConfig.count > 0 && sourceLocalNid >= 0 && sourceLocalNid < GetNrLocalNuma()) {
+        managedLocalMask |= 1U << sourceLocalNid;
+    }
     if (!fullReplacement) {
         managedLocalMask |= attr->managedLocalState.managedLocalMask;
     }
@@ -260,7 +320,8 @@ bool IsRemoteNidValid(int nid)
         return false;
     }
 
-    return nid >= manager->nrLocalNuma && nid < (REMOTE_NUMA_BITS + manager->nrLocalNuma);
+    /* 远端 nid 为绝对值，合法区间 [nrLocalNuma, GetNumaCap()) */
+    return nid >= manager->nrLocalNuma && nid < (int)GetNumaCap();
 }
 
 void UpdateRemoteNumaCriticalErr(void)
@@ -272,11 +333,10 @@ void UpdateRemoteNumaCriticalErr(void)
     }
 
     int nrLocalNuma = GetNrLocalNuma();
-    int maxNid = nrLocalNuma + REMOTE_NUMA_BITS;
-    for (int nid = nrLocalNuma; nid < maxNid; nid++) {
-        g_criticalErrNodes[nid - nrLocalNuma] = IsNumaCriticalErr(nid) ? 1 : 0;
-        SMAP_LOGGER_DEBUG("Update remote numa critical error: nid=%d, critical=%d.", nid,
-                          g_criticalErrNodes[nid - nrLocalNuma]);
+    int cap = (int)GetNumaCap();
+    for (int nid = nrLocalNuma; nid < cap; nid++) {
+        g_criticalErrNodes[nid] = IsNumaCriticalErr(nid) ? 1 : 0;
+        SMAP_LOGGER_DEBUG("Update remote numa critical error: nid=%d, critical=%d.", nid, g_criticalErrNodes[nid]);
     }
     count = 0;
 }
@@ -284,10 +344,10 @@ void UpdateRemoteNumaCriticalErr(void)
 bool IsRemoteNumaCriticalErr(int nid)
 {
     int nrLocalNuma = GetNrLocalNuma();
-    if (nid < nrLocalNuma || nid >= (nrLocalNuma + REMOTE_NUMA_BITS)) {
+    if (nid < nrLocalNuma || nid >= (int)GetNumaCap()) {
         return false;
     }
-    return g_criticalErrNodes[nid - nrLocalNuma] == 1;
+    return g_criticalErrNodes[nid] == 1;
 }
 
 int ProcessManagerInit(uint32_t pageType)
@@ -303,11 +363,7 @@ int ProcessManagerInit(uint32_t pageType)
         SMAP_LOGGER_ERROR("Clear critical error nodes memory failed: %d.", ret);
         return -ret;
     }
-    ret = GenerateStrategyConfigFile(STRATEGY_CONFIG_PATH);
-    if (ret != 0) {
-        SMAP_LOGGER_ERROR("Generate strategy config file failed, ret is %d.", ret);
-    }
-    StrategyConfigRead(STRATEGY_CONFIG_PATH);
+    StrategyConfigRead();
     int size = sysconf(_SC_PAGESIZE);
     if (size != PAGESIZE_4K && size != PAGESIZE_64K) {
         SMAP_LOGGER_ERROR("Get pagesize failed.");
@@ -363,7 +419,6 @@ int GetPidTypeFromComm(pid_t pid)
         SMAP_LOGGER_ERROR("Failed to generate comm path, ret is %d.", ret);
         return -EINVAL;
     }
-    SMAP_LOGGER_INFO("Before open comm file");
     /* 进程内直读 /proc/<pid>/comm，依赖 CAP_DAC_READ_SEARCH + CAP_SYS_PTRACE，不再经 sudo cat.sh */
     FILE *file = fopen(path, "r");
     if (!file) {
@@ -383,7 +438,6 @@ int GetPidTypeFromComm(pid_t pid)
             return VM_TYPE;
         }
     }
-    SMAP_LOGGER_ERROR("Error occur in fgets comm file");
     (void)fclose(file);
     if (foundLine) {
         return PROCESS_TYPE;
@@ -433,9 +487,233 @@ static void FreeProceccesAttr(ProcessAttr *attr)
         return;
     }
     if (attr->scanAttr.actcData) {
-        ResetActcData(attr->scanAttr.actcData, MAX_NODES);
+        ResetActcData(attr->scanAttr.actcData, SMAP_MAX_NUMNODES);
     }
+    FreeProcessAttrArrays(attr);
     free(attr);
+}
+
+/*
+ * ProcessAttr 内需随对象分配/深拷贝/释放的堆数组字段表。
+ * F(field, rows)：
+ * - rows = nrLocalNuma：[local][remote] 数组，第一维按 nrLocalNuma 分配
+ *   （strategyAttr 全部二维数组均属此类）；
+ * 新增/删除字段只需修改本表；scanAttr.selectedBuckets 因挂在 scanAttr 下
+ * 不入表，在各函数内单独处理（以绝对 nid 为下标，第一维 SMAP_MAX_NUMNODES）。
+ * 使用约定：语句式宏（F 体内含 goto/if 等）定义体须自带尾分号；
+ * 表达式式宏（如 sa->field == NULL ||）定义体不带分号，遍历处统一不加。
+ */
+#define FOR_EACH_PROCESS_ATTR_ARRAY(F)        \
+    F(initRemoteMemRatio, nrLocalNuma)        \
+    F(memSize, nrLocalNuma)                   \
+    F(allocRemoteNrPages, nrLocalNuma)        \
+    F(l2RemoteMemRatio, nrLocalNuma)          \
+    F(l3RemoteMemRatio, nrLocalNuma)          \
+    F(remoteNrPagesAfterMigrate, nrLocalNuma) \
+    F(nrMigratePages, nrLocalNuma)            \
+    F(nrMigrateBackPages, nrLocalNuma)
+
+/*
+ * 仅配置类数组：随 migrate_out 配置发布写入 active。
+ * 运行期矩阵（allocRemoteNrPages / remoteNrPagesAfterMigrate / nrMigratePages /
+ * nrMigrateBackPages）由每轮扫描与迁移流水重建，发布候选时必须跳过，否则会用
+ * 候选克隆时的陈旧副本覆盖正在使用的账本与计划量：
+ * - nrMigratePages 在 plan 之后被覆盖，settle 会按 0 回收，privateInFlight 永久泄漏，
+ *   最终导致 migrate_back 在 drain 检查处超时返回 -EAGAIN；
+ * - remoteNrPagesAfterMigrate 被旧值覆盖会让 drain 判定读到错误的 accountSum。
+ */
+#define FOR_EACH_PROCESS_CONFIG_ARRAY(F) \
+    F(initRemoteMemRatio, nrLocalNuma)   \
+    F(memSize, nrLocalNuma)              \
+    F(l2RemoteMemRatio, nrLocalNuma)     \
+    F(l3RemoteMemRatio, nrLocalNuma)
+
+int InitProcessAttrArrays(ProcessAttr *attr)
+{
+    if (attr == NULL) {
+        return -EINVAL;
+    }
+    int nrLocalNuma = GetNrLocalNuma();
+    if (nrLocalNuma <= 0 || nrLocalNuma > SMAP_MAX_NUMNODES) {
+        SMAP_LOGGER_ERROR("Invalid nrLocalNuma %d for pid %d arrays.", nrLocalNuma, attr->pid);
+        return -EINVAL;
+    }
+
+    StrategyAttribute *sa = &attr->strategyAttr;
+#define CALLOC_ARRAY(field, rows) sa->field = calloc(NM_COUNT(rows), sizeof(*sa->field));
+    FOR_EACH_PROCESS_ATTR_ARRAY(CALLOC_ARRAY)
+#undef CALLOC_ARRAY
+    /* scanAttr 两数组以绝对 nid 为下标，第一维按运行期 cap（不再 SMAP_MAX_NUMNODES 定宽） */
+    int cap = (int)GetNumaCap();
+    attr->scanAttr.selectedBuckets = calloc((size_t)cap, sizeof(*attr->scanAttr.selectedBuckets));
+    attr->scanAttr.actCount = calloc((size_t)cap, sizeof(*attr->scanAttr.actCount));
+    /* 变长位图（numaAttr.numaNodes / pendingGroupPolicy.nodeBitmap）随对象一并分配 */
+    bool numaAllocOk = NumaBitmapAlloc(&attr->numaAttr.numaNodes) &&
+                       NumaBitmapAlloc(&attr->pendingGroupPolicy.nodeBitmap);
+
+#define ARRAY_UNINIT(field, rows) sa->field == NULL ||
+    bool arrayUninit = (FOR_EACH_PROCESS_ATTR_ARRAY(ARRAY_UNINIT) 0) || attr->scanAttr.selectedBuckets == NULL ||
+                       attr->scanAttr.actCount == NULL || !numaAllocOk;
+#undef ARRAY_UNINIT
+    if (arrayUninit) {
+        FreeProcessAttrArrays(attr);
+        SMAP_LOGGER_ERROR("Alloc strategy arrays for pid %d failed.", attr->pid);
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+/* 幂等释放：仅回收 InitProcessAttrArrays/CloneProcessAttrArrays 分配的数组，
+ * 不触碰 scanAttr.actcData（浅拷贝出的候选与 active 共享该缓冲区） */
+void FreeProcessAttrArrays(ProcessAttr *attr)
+{
+    if (attr == NULL) {
+        return;
+    }
+    StrategyAttribute *sa = &attr->strategyAttr;
+#define FREE_ARRAY(field, rows) free(sa->field), sa->field = NULL;
+    FOR_EACH_PROCESS_ATTR_ARRAY(FREE_ARRAY)
+#undef FREE_ARRAY
+    free(attr->scanAttr.selectedBuckets);
+    attr->scanAttr.selectedBuckets = NULL;
+    free(attr->scanAttr.actCount);
+    attr->scanAttr.actCount = NULL;
+    /* 变长位图：句柄按值内嵌，释放堆缓冲区并复位句柄（幂等） */
+    NumaBitmapFree(&attr->numaAttr.numaNodes);
+    NumaBitmapFree(&attr->pendingGroupPolicy.nodeBitmap);
+}
+
+static void *CloneArray(const void *src, size_t bytes)
+{
+    void *dst = malloc(bytes);
+    if (dst == NULL) {
+        return NULL;
+    }
+    if (memcpy_s(dst, bytes, src, bytes) != EOK) {
+        free(dst);
+        return NULL;
+    }
+    return dst;
+}
+
+/*
+ * 浅拷贝出的 ProcessAttr（*prepared = *active）与源共享数组指针，本函数将其
+ * 替换为独立深拷贝，避免候选配置写入污染 active 状态。scanAttr.actcData 不
+ * 属于配置状态，保持共享（候选生命周期内不会写 actcData）。
+ * 失败时回收已克隆的数组并把 dst 全部数组指针置空，调用方直接丢弃 dst 即可。
+ */
+int CloneProcessAttrArrays(ProcessAttr *dst, const ProcessAttr *src)
+{
+    if (dst == NULL || src == NULL) {
+        return -EINVAL;
+    }
+    const StrategyAttribute *ss = &src->strategyAttr;
+    int nrLocalNuma = GetNrLocalNuma();
+    if (nrLocalNuma <= 0 || nrLocalNuma > SMAP_MAX_NUMNODES) {
+        SMAP_LOGGER_ERROR("Invalid nrLocalNuma %d for cloning pid %d arrays.", nrLocalNuma, src->pid);
+        return -EINVAL;
+    }
+
+#define SRC_UNINIT(field, rows) ss->field == NULL ||
+    bool srcUninit = (FOR_EACH_PROCESS_ATTR_ARRAY(SRC_UNINIT) 0) || src->scanAttr.selectedBuckets == NULL ||
+                     src->scanAttr.actCount == NULL;
+#undef SRC_UNINIT
+    if (srcUninit) {
+        SMAP_LOGGER_ERROR("Source pid %d arrays not initialized.", src->pid);
+        return -EINVAL;
+    }
+
+    StrategyAttribute *sa = &dst->strategyAttr;
+    /* dst 当前与 src 共享数组指针：先全部置空，失败路径才能统一安全回收 */
+#define CLEAR_ARRAY(field, rows) sa->field = NULL;
+    FOR_EACH_PROCESS_ATTR_ARRAY(CLEAR_ARRAY)
+#undef CLEAR_ARRAY
+    dst->scanAttr.selectedBuckets = NULL;
+    dst->scanAttr.actCount = NULL;
+    /* 变长位图：浅拷贝后与 src 共享缓冲区，此处脱离为独立深拷贝 */
+    if (!NumaBitmapCopy(&dst->numaAttr.numaNodes, &src->numaAttr.numaNodes) ||
+        !NumaBitmapCopy(&dst->pendingGroupPolicy.nodeBitmap, &src->pendingGroupPolicy.nodeBitmap)) {
+        goto out_fail;
+    }
+
+#define CLONE_ARRAY(field, rows)                                                \
+    do {                                                                        \
+        sa->field = CloneArray(ss->field, NM_COUNT(rows) * sizeof(*ss->field)); \
+        if (sa->field == NULL) {                                                \
+            goto out_fail;                                                      \
+        }                                                                       \
+    } while (0);
+    FOR_EACH_PROCESS_ATTR_ARRAY(CLONE_ARRAY)
+#undef CLONE_ARRAY
+    /* scanAttr 两数组以绝对 nid 为下标，行数 = 运行期 cap */
+    int cap = (int)GetNumaCap();
+    dst->scanAttr.selectedBuckets =
+        CloneArray(src->scanAttr.selectedBuckets, (size_t)cap * sizeof(*dst->scanAttr.selectedBuckets));
+    if (dst->scanAttr.selectedBuckets == NULL) {
+        goto out_fail;
+    }
+    dst->scanAttr.actCount = CloneArray(src->scanAttr.actCount, (size_t)cap * sizeof(*dst->scanAttr.actCount));
+    if (dst->scanAttr.actCount == NULL) {
+        goto out_fail;
+    }
+    return 0;
+
+out_fail:
+    FreeProcessAttrArrays(dst);
+    SMAP_LOGGER_ERROR("Clone strategy arrays for pid %d failed.", src->pid);
+    return -ENOMEM;
+}
+
+/* 将 src 的配置类数组内容拷贝到 dst 已分配的数组；运行期账本/计划矩阵不拷贝
+ * （见 FOR_EACH_PROCESS_CONFIG_ARRAY 注释）；指针相同（栈上候选共享 active 数组，
+ * 内容已写穿）时跳过，避免 memcpy 源目的重叠 */
+void CopyProcessAttrArrays(ProcessAttr *dst, const ProcessAttr *src)
+{
+    if (dst == NULL || src == NULL) {
+        return;
+    }
+    StrategyAttribute *sa = &dst->strategyAttr;
+    const StrategyAttribute *ss = &src->strategyAttr;
+    int nrLocalNuma = GetNrLocalNuma();
+    if (nrLocalNuma <= 0 || nrLocalNuma > SMAP_MAX_NUMNODES) {
+        return;
+    }
+#define COPY_ARRAY_IF_DIFFERENT(field, rows)                    \
+    do {                                                        \
+        if (sa->field != NULL && sa->field != ss->field) {      \
+            size_t bytes = NM_COUNT(rows) * sizeof(*sa->field); \
+            (void)memcpy_s(sa->field, bytes, ss->field, bytes); \
+        }                                                       \
+    } while (0);
+    FOR_EACH_PROCESS_CONFIG_ARRAY(COPY_ARRAY_IF_DIFFERENT)
+#undef COPY_ARRAY_IF_DIFFERENT
+    if (dst->scanAttr.selectedBuckets != NULL && dst->scanAttr.selectedBuckets != src->scanAttr.selectedBuckets) {
+        size_t bytes = (size_t)GetNumaCap() * sizeof(*dst->scanAttr.selectedBuckets);
+        (void)memcpy_s(dst->scanAttr.selectedBuckets, bytes, src->scanAttr.selectedBuckets, bytes);
+    }
+    if (dst->scanAttr.actCount != NULL && dst->scanAttr.actCount != src->scanAttr.actCount) {
+        size_t bytes = (size_t)GetNumaCap() * sizeof(*dst->scanAttr.actCount);
+        (void)memcpy_s(dst->scanAttr.actCount, bytes, src->scanAttr.actCount, bytes);
+    }
+    /* 变长位图：指针相同（栈上候选共享 active 位图）时跳过，其余按内容深拷贝 */
+    if (dst->numaAttr.numaNodes.bits != src->numaAttr.numaNodes.bits) {
+        (void)NumaBitmapCopy(&dst->numaAttr.numaNodes, &src->numaAttr.numaNodes);
+    }
+    if (dst->pendingGroupPolicy.nodeBitmap.bits != src->pendingGroupPolicy.nodeBitmap.bits) {
+        (void)NumaBitmapCopy(&dst->pendingGroupPolicy.nodeBitmap, &src->pendingGroupPolicy.nodeBitmap);
+    }
+}
+
+void GetProcessPeriods(const ProcessAttr *attr, uint32_t *scanTime, uint32_t *migPeriod)
+{
+    *scanTime = attr && attr->scanTime ? attr->scanTime : DEFAULT_SCAN_PERIOD;
+    *migPeriod = attr && attr->scanType == NORMAL_SCAN && attr->migPeriod ? attr->migPeriod : DEFAULT_MIGRATE_PERIOD;
+    if ((!attr || attr->scanType == NORMAL_SCAN) && GetAdaptivePeriodEnableConfig()) {
+        GetAdaptivePeriods(attr && attr->adaptivePeriod.slow, scanTime, migPeriod);
+    } else if (GetFileConfSwitchConfig()) {
+        *scanTime = GetScanPeriodConfig();
+        *migPeriod = GetMigratePeriodConfig();
+    }
 }
 
 void PidSlotInit(struct ProcessManager *manager)
@@ -447,6 +725,7 @@ void PidSlotInit(struct ProcessManager *manager)
         EnvAtomicSet(&manager->slots[i].refs, 0);
         EnvAtomicSet(&manager->slots[i].eventEnqueued, 0);
         manager->slots[i].memFreqFd = -1;
+        manager->slots[i].freqWaiters = NULL;
         EnvMutexInit(&manager->slots[i].attrLock);
     }
 }
@@ -471,6 +750,7 @@ static void PidSlotTryReclaim(struct ProcessManager *manager, int i)
     /* 复槽前复位事件去重标志，防止上一轮残留派发与新一轮 pid 注册竞争 */
     s->pid = 0;
     EnvAtomicSet(&s->eventEnqueued, 0);
+    s->freqWaiters = NULL;
     FreeProceccesAttr(s->attr);
     s->attr = NULL;
     EnvAtomicSet(&s->state, PID_SLOT_FREE);
@@ -483,10 +763,14 @@ int PidSlotAdd(struct ProcessManager *manager, ProcessAttr *attr)
         if (EnvAtomicCmpAndSwap(PID_SLOT_FREE, PID_SLOT_RESERVED, &s->state) != PID_SLOT_FREE) {
             continue;
         }
+        if (attr->scanType == NORMAL_SCAN) {
+            InitPidAdaptivePeriod(attr);
+        }
         s->pid = attr->pid;
         s->attr = attr;
         EnvAtomicSet(&s->refs, 1);
         EnvAtomicSet(&s->eventEnqueued, 0);
+        s->freqWaiters = NULL;
         EnvAtomicSet(&s->state, PID_SLOT_INUSE);
         return i;
     }
@@ -663,7 +947,9 @@ static int GetNodeFromCpu(int cpu)
 {
     int ret;
     char path[BUFFER_SIZE];
-    for (int node = 0; node < MAX_NODES; node++) {
+    /* sysfs 仅存在真实节点目录（< nr_node_ids ≤ cap），按 cap 探测避免空转 */
+    int cap = (int)GetNumaCap();
+    for (int node = 0; node < cap; node++) {
         ret = snprintf_s(path, sizeof(path), sizeof(path), CPU_NUMA_PATH, cpu, node);
         if (ret == -1) {
             return -EINVAL;
@@ -763,6 +1049,141 @@ struct PidSlot *PidSlotGetRefByAttr(const ProcessAttr *attr)
     return NULL;
 }
 
+/*
+ * 取得 attr 所属槽位并加 attrLock（引用+1），仅用于 freqWaiters 等待者链表的
+ * 注册/摘除/遍历（RegisterFreqWaiter、CancelFreqWaiter、InvokeFreqCallbacks）。
+ * attr 未注册进槽表时（单测场景）返回 NULL，调用方退化为无操作；释放时须
+ * 配对调用 ProcessAttrLockPut。锁持有期间不得再取 attrLock（非递归锁）。
+ */
+static struct PidSlot *ProcessAttrLockTake(const ProcessAttr *attr)
+{
+    struct PidSlot *slot = PidSlotGetRefByAttr(attr);
+    if (slot) {
+        EnvMutexLock(&slot->attrLock);
+    }
+    return slot;
+}
+
+static void ProcessAttrLockPut(struct PidSlot *slot)
+{
+    if (!slot) {
+        return;
+    }
+    EnvMutexUnlock(&slot->attrLock);
+    PidSlotReleaseRefs(&slot, 1);
+}
+
+/*
+ * ClearProcessActcData - 释放本周期 actc 快照（迁移闭环结束即释放）
+ * 清空 actcLen 与 actcData 缓冲，确保释放后「len==0 ⟺ 缓冲为空」的
+ * 不变式成立（OOM 判重、策略入口条件均依赖此语义）。
+ * 与 InvokeFreqCallbacks 使用同一把 attrLock，避免迁移 worker 释放快照时
+ * 扫描 worker/IPC 线程仍在读取 actcData。
+ */
+void ClearProcessActcData(ProcessAttr *attr)
+{
+    if (!attr) {
+        return;
+    }
+    struct PidSlot *slot = ProcessAttrLockTake(attr);
+    for (int nid = 0; nid < SMAP_MAX_NUMNODES; nid++) {
+        attr->scanAttr.actcLen[nid] = 0;
+    }
+    ResetActcData(attr->scanAttr.actcData, SMAP_MAX_NUMNODES);
+    if (slot) {
+        ProcessAttrLockPut(slot);
+    }
+}
+
+/*
+ * RegisterFreqWaiter - freq_query IPC 线程注册等待者到 freqWaiters 链表
+ * 持 attrLock 头插，调用方栈分配 waiter 并已 sem_init(&w->sem, 0, 0)。
+ * 返回 0 = 已注册（有 scan worker 回调来源）
+ * 返回 -EINVAL = attr/w 非法或槽位未注册（并发 remove / 未跟踪，无回调来源，
+ *        调用方应立即失败而非等待，避免 IPC 线程白等满超时）。
+ */
+int RegisterFreqWaiter(ProcessAttr *attr, struct FreqWaiter *w)
+{
+    if (!attr || !w) {
+        return -EINVAL;
+    }
+    struct PidSlot *slot = ProcessAttrLockTake(attr);
+    if (!slot) {
+        return -EINVAL;
+    }
+    w->next = slot->freqWaiters;
+    slot->freqWaiters = w;
+    ProcessAttrLockPut(slot);
+    return 0;
+}
+
+/*
+ * CancelFreqWaiter - freq_query 超时/被打断后摘除 waiter（见 manage_internal.h 契约）
+ * 摘除与 InvokeFreqCallbacks 的 take-all 在同一把 attrLock 临界区串行，
+ * 不会出现"已 take 但未 post"的中间态。
+ */
+bool CancelFreqWaiter(ProcessAttr *attr, struct FreqWaiter *w)
+{
+    if (!attr || !w) {
+        return false; /* 无 post 来源：retCode 保持 -ETIMEDOUT */
+    }
+    struct PidSlot *slot = ProcessAttrLockTake(attr);
+    if (!slot) {
+        return false; /* 槽位未注册：注册时也未入任何链表，无 post 来源 */
+    }
+    bool found = false;
+    struct FreqWaiter **pp = &slot->freqWaiters;
+    while (*pp) {
+        if (*pp == w) {
+            *pp = w->next;
+            w->next = NULL;
+            found = true;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    ProcessAttrLockPut(slot);
+    /* 仍在链表 → 已摘除，无人 post（false）；不在链表 → take-all 全摘语义下必已被处理
+     * （true，sem 已 post，调用方 sem_trywait 消费后读结果） */
+    return !found;
+}
+
+/*
+ * InvokeFreqCallbacks - BuildPidData 填充完成后调用
+ * 持 attrLock take 整个链表，遍历 copy actcData→各 waiter.buf（bounded by bufLen），
+ * 设 outLen/retCode，sem_post。copy 在锁内完成（µs 级），保证 freq_query 超时路径
+ * 的 CancelFreqWaiter 不会看到"已 take 但未 post"的中间态。
+ * actcData 在此点写稳定（fill 完到 clear 之间只有读者），copy 无 UAF。
+ */
+void InvokeFreqCallbacks(ProcessAttr *attr)
+{
+    if (!attr) {
+        return;
+    }
+    struct PidSlot *slot = ProcessAttrLockTake(attr);
+    if (!slot) {
+        return;
+    }
+    struct FreqWaiter *w = slot->freqWaiters;
+    slot->freqWaiters = NULL;
+    while (w) {
+        struct FreqWaiter *next = w->next;
+        uint32_t copied = 0;
+        for (int nid = 0; nid < SMAP_MAX_NUMNODES && copied < w->bufLen; nid++) {
+            ActcData *actc = attr->scanAttr.actcData[nid];
+            uint64_t len = attr->scanAttr.actcLen[nid];
+            for (uint64_t j = 0; j < len && copied < w->bufLen; j++, copied++) {
+                w->buf[copied] = actc[j].freq;
+            }
+        }
+        w->outLen = copied;
+        w->retCode = (copied > 0) ? 0 : -EINVAL;
+        sem_post(&w->sem);
+        w = next;
+    }
+    ProcessAttrLockPut(slot);
+}
+
 int ReadCmdlineByPid(pid_t pid, char *buf, int len)
 {
     char path[BUFFER_SIZE];
@@ -860,7 +1281,7 @@ void SetBasicProcessConfig(ProcessAttr *attr, ProcessParam *param)
         SMAP_LOGGER_ERROR("get time error");
     }
 
-    int localNumaCnt = GetL1Count(attr->numaAttr.numaNodes);
+    int localNumaCnt = NumaGetL1Count(&attr->numaAttr.numaNodes, GetNrLocalNuma());
     SMAP_LOGGER_INFO("attr->scanStart time: %s", ctime(&attr->scanStart));
     SMAP_LOGGER_INFO("Pid: %d local numa cnt: %d, remote numa cnt: %d.", attr->pid, localNumaCnt, attr->remoteNumaCnt);
 }
@@ -869,15 +1290,14 @@ void SetMultiNumaConfig(ProcessAttr *attr, ProcessParam *param, int nrLocalNuma)
 {
     for (int i = 0; i < param->count; i++) {
         int remoteNid = param->numaParam[i].nid;
-        int l2Index = remoteNid - nrLocalNuma;
 
         attr->migrateParam[i].nid = remoteNid;
         attr->migrateParam[i].memSize = param->numaParam[i].memSize;
         SMAP_LOGGER_INFO("Multi-NUMA config destNid: %d, memSize: %lu", remoteNid, attr->migrateParam[i].memSize);
 
         /* Set the same ratio for all local NUMAs */
-        for (int j = 0; j < nrLocalNuma && j < LOCAL_NUMA_NUM; j++) {
-            attr->strategyAttr.initRemoteMemRatio[j][l2Index] = param->numaParam[i].ratio;
+        for (int j = 0; j < nrLocalNuma; j++) {
+            NM_AT(attr->strategyAttr.initRemoteMemRatio, j, remoteNid) = param->numaParam[i].ratio;
             SMAP_LOGGER_INFO("Multi-NUMA config destNid: %d, ratio: %d", remoteNid, param->numaParam[i].ratio);
         }
         AddAttrL2(attr, remoteNid);
@@ -897,6 +1317,11 @@ int AddProcess(ProcessParam *param, PidType type)
         SMAP_LOGGER_ERROR("Alloc memory for process failed.");
         return -ENOMEM;
     }
+    ret = InitProcessAttrArrays(attr);
+    if (ret) {
+        free(attr);
+        return ret;
+    }
     InitProcessMigrationTargetState(attr);
     attr->type = type;
 
@@ -904,6 +1329,7 @@ int AddProcess(ProcessParam *param, PidType type)
         ret = VMPreprocess(param->pid, attr);
         if (ret) {
             SMAP_LOGGER_ERROR("Preprocess VM process %d attribute failed, return code: %d.", param->pid, ret);
+            FreeProcessAttrArrays(attr);
             free(attr);
             return ret;
         }
@@ -916,16 +1342,18 @@ int AddProcess(ProcessParam *param, PidType type)
     ret = SetProcessConfig(attr, param, skipRemoteResidencyCheck);
     if (ret) {
         SMAP_LOGGER_ERROR("Set process %d config failed: %d.", param->pid, ret);
+        FreeProcessAttrArrays(attr);
         free(attr);
         return ret;
     }
     /*
      * 纳管时以观测值（CPU 亲和性 + numa_maps 驻留）预置本地位：作为首次
      * bitmap 回读前的过渡值，保证 GetAttrL1 等本地位消费方拿到合法 L1。
-     * 首轮回读后由 BuildAllPidData 按各节点回读页数重新合成本地位。
+     * 首轮回读后由 BuildPidData 按各节点回读页数重新合成本地位。
      * 仅写用户态 attr，内核不维护 numa_nodes。
      */
-    attr->numaAttr.numaNodes |= attr->managedLocalState.managedLocalMask;
+    /* managedLocalMask 是 uint32_t 本地位掩码，需按位展开写入 256-bit NumaBitmap */
+    NumaBitmapFromMask32(&attr->numaAttr.numaNodes, attr->managedLocalState.managedLocalMask);
     attr->scanTime = DEFAULT_SCAN_PERIOD;
     PidSlotAdd(&g_processManager, attr);
     SMAP_LOGGER_INFO("Set pid %d scan cycle to %ums.", attr->pid, attr->scanTime);
@@ -947,21 +1375,12 @@ void DiscardProcessManageCandidate(ProcessManageCandidate *candidate)
         return;
     }
 
+    FreeProcessAttrArrays(candidate->prepared);
     free(candidate->prepared);
     if (candidate->slot) {
         PidSlotReleaseRefs(&candidate->slot, 1);
     }
     *candidate = (ProcessManageCandidate){ 0 };
-}
-
-/* Sum the configured migrate memSize (KB) of an already-managed pid. */
-static uint64_t SumAttrMigrateMemSize(const ProcessAttr *attr)
-{
-    uint64_t total = 0;
-    for (int i = 0; i < attr->remoteNumaCnt; i++) {
-        total += attr->migrateParam[i].memSize;
-    }
-    return total;
 }
 
 int PrepareProcessManageCandidate(ProcessParam *param, PidType type, ProcessManageCandidate *candidate)
@@ -998,6 +1417,14 @@ int PrepareProcessManageCandidate(ProcessParam *param, PidType type, ProcessMana
             return -ENOMEM;
         }
         *prepared = *active;
+        ret = CloneProcessAttrArrays(prepared, active);
+        if (ret) {
+            free(prepared);
+            PutProcessAttr(active);
+            /* 归还 1232/1235 行获取的槽位引用 */
+            DiscardProcessManageCandidate(candidate);
+            return ret;
+        }
     } else {
         if (g_processManager.nr[VM_TYPE] + g_processManager.nr[PROCESS_TYPE] >= GetCurrentMaxNrPid()) {
             SMAP_LOGGER_ERROR("nr of pid is out of limit.");
@@ -1007,12 +1434,18 @@ int PrepareProcessManageCandidate(ProcessParam *param, PidType type, ProcessMana
         if (!prepared) {
             return -ENOMEM;
         }
+        ret = InitProcessAttrArrays(prepared);
+        if (ret) {
+            free(prepared);
+            return ret;
+        }
         InitProcessMigrationTargetState(prepared);
         prepared->pid = param->pid;
         prepared->type = type;
         if (param->scanType == NORMAL_SCAN) {
             ret = VMPreprocess(param->pid, prepared);
             if (ret) {
+                FreeProcessAttrArrays(prepared);
                 free(prepared);
                 return ret;
             }
@@ -1026,39 +1459,23 @@ int PrepareProcessManageCandidate(ProcessParam *param, PidType type, ProcessMana
     candidate->prepared = prepared;
     candidate->isNew = active == NULL;
     candidate->isPending = active && active->state == PROC_MIGRATE;
-    /* memSize 增大时重置 isFirstScan，使下一轮高频扫描快速迁移新增需求 */
-    uint64_t oldMemSize = active ? SumAttrMigrateMemSize(active) : 0;
     ret = ConfigureMigrationTargetsWithCapacityPolicy(prepared, &config, param->ignoreRemoteCapacity, false);
     if (ret) {
         PutProcessAttr(candidate->active);
         DiscardProcessManageCandidate(candidate);
         return ret;
     }
-    if (active && !IsHugeMode()) {
-        uint64_t newMemSize = SumAttrMigrateMemSize(prepared);
-        if (newMemSize > oldMemSize) {
-            /* memSize 增大时直接设置扫描周期为 DEFAULT_SCAN_PERIOD 立即生效，
-             * 同时置 isFirstScan 防止正常扫描周期更新逻辑立即重置。
-             * 设到 prepared 上，由 TrackMigrateOutCandidates 读取
-             * prepared->scanTime 下发内核态，再由 PublishProcessTargetCandidate
-             * 传播到 active。
-             * 仅 4K 场景生效：2M 虚机场景扫描周期由内核态管理，无需用户态重置。
-             */
-            prepared->isFirstScan = true;
-            prepared->scanTime = DEFAULT_SCAN_PERIOD;
-            SMAP_LOGGER_INFO("pid %d memSize increased %lu->%lu, reset scan period to %ums.", prepared->pid, oldMemSize,
-                             newMemSize, DEFAULT_SCAN_PERIOD);
-        }
-    }
     if (candidate->isNew) {
         /*
          * 纳管时以观测值（CPU 亲和性 + numa_maps 驻留，Configure 阶段已采样
          * 合入 managedLocalState）预置本地位：作为首次 bitmap 回读前的过渡
          * 值，保证 GetAttrL1 等本地位消费方拿到合法 L1。首轮回读后由
-         * BuildAllPidData 按各节点回读页数重新合成。
+         * BuildPidData 按各节点回读页数重新合成。
          */
-        prepared->numaAttr.numaNodes |= prepared->managedLocalState.managedLocalMask;
+        /* managedLocalMask 是 uint32_t 本地位掩码，需按位展开写入 256-bit NumaBitmap */
+        NumaBitmapFromMask32(&prepared->numaAttr.numaNodes, prepared->managedLocalState.managedLocalMask);
         prepared->scanTime = DEFAULT_SCAN_PERIOD;
+        prepared->migPeriod = param->scanType == NORMAL_SCAN ? DEFAULT_MIGRATE_PERIOD : 0;
     }
     return 0;
 }
@@ -1141,7 +1558,7 @@ int SetLocalNumaByCpu(pid_t pid, uint32_t *nodeBitmap)
             SMAP_LOGGER_ERROR("Get node from cpu%d failed: %d.", i, ret);
             return -EINVAL;
         }
-        AddL1(nodeBitmap, nid);
+        *nodeBitmap |= (1U << nid);
     }
     return 0;
 }
@@ -1166,11 +1583,13 @@ FILE *OpenNumaMaps(pid_t pid)
     return fp;
 }
 
-static int AddNumaPagesFromLine(char *line, uint64_t numaPages[MAX_NODES])
+static int AddNumaPagesFromLine(char *line, uint64_t numaPages[SMAP_MAX_NUMNODES])
 {
     char pattern[NUMA_MAPS_MAX_PATTERN_LEN];
 
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    /* numa_maps 仅上报真实节点（< nr_node_ids ≤ cap），按 cap 探测减少空转 */
+    int cap = (int)GetNumaCap();
+    for (int nid = 0; nid < cap; nid++) {
         int ret = snprintf_s(pattern, sizeof(pattern), sizeof(pattern) - 1, " N%d=", nid);
         if (ret < 0) {
             SMAP_LOGGER_ERROR("Set numa maps pattern failed, nid %d.", nid);
@@ -1195,7 +1614,7 @@ static int AddNumaPagesFromLine(char *line, uint64_t numaPages[MAX_NODES])
     return 0;
 }
 
-int GetPidNumaPagesFromNumaMaps(pid_t pid, uint64_t numaPages[MAX_NODES], bool onlyHuge)
+int GetPidNumaPagesFromNumaMaps(pid_t pid, uint64_t numaPages[SMAP_MAX_NUMNODES], bool onlyHuge)
 {
     char line[MAX_LINE_LENGTH];
     FILE *fp = OpenNumaMaps(pid);
@@ -1295,12 +1714,13 @@ static void SetLocalByNumaMaps(char *line, uint32_t *nodeBitmap, bool hugeFlag)
         }
         substr = strstr(line, pattern);
         if (substr) {
-            AddL1(nodeBitmap, i);
+            *nodeBitmap |= (1U << i);
         }
     }
 }
 
-int GetProcessNumaMapsObservation(pid_t pid, bool hugeFlag, uint32_t *residentLocalMask, uint64_t numaPages[MAX_NODES])
+int GetProcessNumaMapsObservation(pid_t pid, bool hugeFlag, uint32_t *residentLocalMask,
+                                  uint64_t numaPages[SMAP_MAX_NUMNODES])
 {
     if (!residentLocalMask || !numaPages) {
         return -EINVAL;
@@ -1358,7 +1778,7 @@ int CollectProcessCandidateObservation(pid_t pid, bool hugeFlag, ManagedLocalObs
     return 0;
 }
 
-int SetProcessLocalNuma(pid_t pid, uint32_t *nodeBitmap, bool hugeFlag)
+int SetProcessLocalNuma(pid_t pid, NumaBitmap *nodeBitmap, bool hugeFlag)
 {
     if (!nodeBitmap) {
         return -EINVAL;
@@ -1380,7 +1800,7 @@ int SetProcessLocalNuma(pid_t pid, uint32_t *nodeBitmap, bool hugeFlag)
     if (observedLocalMask == 0) {
         observedLocalMask = allLocalMask;
     }
-    *nodeBitmap |= observedLocalMask;
+    NumaBitmapFromMask32(nodeBitmap, observedLocalMask);
     return 0;
 }
 
@@ -1621,31 +2041,32 @@ static void ClearManagedWholeProcess(pid_t pid, bool *removed)
 static void ClearRemovedRemoteStrategy(ProcessAttr *attr, int remoteNid)
 {
     int nrLocalNuma = GetNrLocalNuma();
-    int remoteIdx = remoteNid - nrLocalNuma;
-    if (remoteIdx < 0 || remoteIdx >= REMOTE_NUMA_NUM) {
+    if (!IsRemoteNidValid(remoteNid)) {
         return;
     }
 
-    for (int i = 0; i < LOCAL_NUMA_NUM; i++) {
-        attr->strategyAttr.initRemoteMemRatio[i][remoteIdx] = 0;
-        attr->strategyAttr.l2RemoteMemRatio[i][remoteIdx] = 0;
-        attr->strategyAttr.l3RemoteMemRatio[i][remoteIdx] = 0;
-        attr->strategyAttr.memSize[i][remoteIdx] = 0;
-        attr->strategyAttr.allocRemoteNrPages[i][remoteIdx] = 0;
-        attr->strategyAttr.remoteNrPagesAfterMigrate[i][remoteIdx] = 0;
-    }
-    for (int i = 0; i < MAX_NODES; i++) {
-        attr->strategyAttr.nrMigratePages[i][remoteNid] = 0;
-        attr->strategyAttr.nrMigratePages[remoteNid][i] = 0;
+    for (int i = 0; i < nrLocalNuma; i++) {
+        NM_AT(attr->strategyAttr.initRemoteMemRatio, i, remoteNid) = 0;
+        NM_AT(attr->strategyAttr.l2RemoteMemRatio, i, remoteNid) = 0;
+        NM_AT(attr->strategyAttr.l3RemoteMemRatio, i, remoteNid) = 0;
+        NM_AT(attr->strategyAttr.memSize, i, remoteNid) = 0;
+        NM_AT(attr->strategyAttr.allocRemoteNrPages, i, remoteNid) = 0;
+        NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, i, remoteNid) = 0;
+        /*
+         * 方向矩阵第一维仅本地行，清 remoteNid 列即覆盖 demote/promote 两个方向。
+         * 该节点已从扫描位图与目标配置中删除，本轮继续向它迁移会让页面脱离
+         * 后续扫描与 drain 的可见范围；settle 已改用 plan 快照结算，此处清零
+         * 不会影响在途回收。
+         */
+        NM_AT(attr->strategyAttr.nrMigratePages, i, remoteNid) = 0;
+        NM_AT(attr->strategyAttr.nrMigrateBackPages, i, remoteNid) = 0;
     }
 }
 
 /* Drop one remote node from a managed process and compact migrateParam. */
 static void RemoveManagedProcessRemoteNode(ProcessAttr *attr, int remoteNid)
 {
-    int nrLocalNuma = GetNrLocalNuma();
-    int remotePos = remoteNid + (LOCAL_NUMA_BITS - nrLocalNuma);
-    ClearNodeBit(&attr->numaAttr.numaNodes, remotePos);
+    NumaBitmapClear(&attr->numaAttr.numaNodes, remoteNid);
     ClearRemovedRemoteStrategy(attr, remoteNid);
     (void)RemoveProcessRemoteTarget(&attr->targetConfig, remoteNid);
     if (attr->pendingTargetConfigValid) {
@@ -1662,7 +2083,7 @@ static void RemoveManagedProcessRemoteNode(ProcessAttr *attr, int remoteNid)
         }
         writeIdx++;
     }
-    for (int i = writeIdx; i < REMOTE_NUMA_NUM; i++) {
+    for (int i = writeIdx; i < SMAP_MAX_NUMNODES; i++) {
         attr->migrateParam[i].nid = 0;
         attr->migrateParam[i].memSize = 0;
     }
@@ -1752,6 +2173,10 @@ int DestroyProcessManager(void)
     RemoveAllManagedProcess();
     PidSlotDestroy(&g_processManager);
     EnvMutexDestroy(&g_processManager.threadLock);
+    EnvMutexDestroy(&g_processManager.remoteNumaInfo.lock);
+    free(g_processManager.remoteNumaInfo.privateSize);
+    free(g_processManager.remoteNumaInfo.privateUsedInfo);
+    free(g_processManager.remoteNumaInfo.privateInFlight);
     (void)memset_s(&g_processManager, sizeof(struct ProcessManager), 0, sizeof(struct ProcessManager));
     return 0;
 }
@@ -1759,4 +2184,113 @@ int DestroyProcessManager(void)
 struct ProcessManager *GetProcessManager(void)
 {
     return &g_processManager;
+}
+
+/* 内核节点空间上限缓存：初始化链路经 Mems_allowed 打印宽度解析获取并只读，
+ * 初始化前缺省为编译期常量（行为与未接入 cap 链路时一致）。
+ * 非 static：GetNumaCap() 已改为 numa_nodes.h 中的 inline 访问器，需跨编译单元可见 */
+uint32_t g_numaCap = SMAP_MAX_NUMNODES;
+
+void SetNumaCap(uint32_t cap)
+{
+    g_numaCap = cap;
+}
+
+#define SMAP_STATUS_PATH "/proc/self/status"
+
+/*
+ * 解析 Mems_allowed 位图行的打印宽度（方案 F，见 doc/runtime-numa-cap-design.md 3.2/3.5.2.1）：
+ * 内核经 nodemask_pr_args() 以 %*pb 按 MAX_NUMNODES 零填充打印该行，
+ * 过滤空白与逗号后统计十六进制字符数 n，cap = n * SMAP_BITS_PER_HEX_CHAR 即编译期节点空间宽度。
+ * 只取宽度不取值（值是 cpuset 允许集）；不得 trim 前导零（否则退化为 nr_node_ids 语义）。
+ * 该换算在 NODES_SHIFT < 2 的极端内核下只会向上取整（宁宽勿窄，无静默截断）。
+ */
+int32_t ParseNodeCapFromLine(const char *line, uint32_t *cap)
+{
+    static const char field[] = "Mems_allowed:";
+    const char *p;
+    uint32_t hexChars = 0;
+    uint32_t nodeCap;
+
+    if (line == NULL || cap == NULL) {
+        return -EINVAL;
+    }
+    /* 失败即回退：静态 1024 定维下所有循环界内、readback 补零对齐，行为安全 */
+    *cap = SMAP_NODE_CAP_LIMIT;
+
+    p = strstr(line, field);
+    if (p == NULL) {
+        SMAP_LOGGER_ERROR("ParseNodeCapFromLine: Mems_allowed field not found in line: %s", line);
+        return -EINVAL;
+    }
+    p += strlen(field);
+
+    for (; *p != '\0' && *p != '\n'; p++) {
+        if (isspace((unsigned char)*p) || *p == ',') {
+            continue;
+        }
+        if (!isxdigit((unsigned char)*p)) {
+            SMAP_LOGGER_ERROR("ParseNodeCapFromLine: unexpected char '%c' at column %ld of Mems_allowed.", *p,
+                              (long)(p - line));
+            return -EINVAL;
+        }
+        hexChars++;
+    }
+
+    if (hexChars == 0) {
+        SMAP_LOGGER_ERROR("ParseNodeCapFromLine: empty Mems_allowed value.");
+        return -EINVAL;
+    }
+
+    nodeCap = hexChars * SMAP_BITS_PER_HEX_CHAR;
+    /* sanity：cap 必须为 2 的幂且 <= SMAP_NODE_CAP_LIMIT（与 Kconfig NODES_SHIFT 上限 10 对应），
+     * 异常视为打印格式变更，走回退通道 */
+    if (nodeCap > (uint32_t)SMAP_NODE_CAP_LIMIT || (nodeCap & (nodeCap - 1)) != 0) {
+        SMAP_LOGGER_ERROR("ParseNodeCapFromLine: width %u hex chars implies cap %u, "
+                          "expected power of two in [4, %d], proc format may have changed.",
+                          hexChars, nodeCap, SMAP_NODE_CAP_LIMIT);
+        return -EINVAL;
+    }
+
+    *cap = nodeCap;
+    SMAP_LOGGER_INFO("ParseNodeCapFromLine: Mems_allowed width %u hex chars, node cap %u.", hexChars, nodeCap);
+    return 0;
+}
+
+int32_t GetNodeCapFromStatus(uint32_t *cap)
+{
+    char line[512];
+    FILE *fp;
+    int32_t ret = -EINVAL;
+
+    if (cap == NULL) {
+        return -EINVAL;
+    }
+    *cap = SMAP_NODE_CAP_LIMIT;
+
+    fp = fopen(SMAP_STATUS_PATH, "r");
+    if (fp == NULL) {
+        SMAP_LOGGER_ERROR("GetNodeCapFromStatus: open %s failed, errno %d, fallback cap %d.", SMAP_STATUS_PATH, errno,
+                          SMAP_NODE_CAP_LIMIT);
+        return -EIO;
+    }
+
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        /* Mems_allowed_list: 行不含 "Mems_allowed:" 子串，不会被误匹配 */
+        if (strstr(line, "Mems_allowed:") == NULL) {
+            continue;
+        }
+        ret = ParseNodeCapFromLine(line, cap);
+        break;
+    }
+    if (fclose(fp) != 0) {
+        SMAP_LOGGER_ERROR("GetNodeCapFromStatus: close %s failed, errno %d.", SMAP_STATUS_PATH, errno);
+    }
+
+    if (ret != 0) {
+        SMAP_LOGGER_WARNING("GetNodeCapFromStatus: parse %s failed: %d, fallback to cap %d "
+                            "(static dimension, safe).",
+                            SMAP_STATUS_PATH, ret, SMAP_NODE_CAP_LIMIT);
+    }
+    return ret;
 }

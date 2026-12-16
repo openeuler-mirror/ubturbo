@@ -2,6 +2,7 @@
  * Description: smap5.0 user migration ut code
  */
 
+#include <errno.h>
 #include <cstdlib>
 #include <errno.h>
 #include "gtest/gtest.h"
@@ -13,19 +14,44 @@
 #include "advanced-strategy/scene_info.h"
 #include "manage/device.h"
 #include "manage/manage.h"
+#include "manage/node_matrix.h"
 extern "C" int CalcDurationUs(struct timeval start, struct timeval end);
 extern "C" void ApplyUbBwStop(ProcessAttr *current, struct ProcessManager *manager);
 extern "C" int AccessIoctlAddPid(int len, struct AccessAddPidPayload *payload);
 extern "C" void IoctlUpdateUbDmaAvail(uint32_t value);
-extern "C" int UpdateScanTime(ProcessAttr *process);
-extern "C" void UpdatePeriodFromConfig(struct ProcessManager *manager);
 extern "C" uint32_t g_pageSizeHuge;
 #include "manage/thread.h"
 #include "strategy/migration.h"
 #include "strategy/strategy.h"
 #include "strategy/strategy_config.h"
 
+static inline NumaBitmap BmFromWord(unsigned long w)
+{
+    NumaBitmap bm = {};
+    (void)NumaBitmapAlloc(&bm);
+    if (bm.bits != NULL) {
+        bm.bits[0] = w;
+    }
+    return bm;
+}
+
 using namespace std;
+
+/* cap=1024 时 mlist 全矩阵约 50MB，超出栈预算；gtest 用例串行执行，共用 BSS 数组 */
+static struct MigList g_testMlist[SMAP_MAX_NUMNODES][SMAP_MAX_NUMNODES];
+
+static struct MigList *TestMlist(void)
+{
+    (void)memset(g_testMlist, 0, sizeof(g_testMlist));
+    return &g_testMlist[0][0];
+}
+
+// Test-only compat: old compile-time NUMA constants (8 local + 18 remote)
+#define OLD_REMOTE_NUMA_NUM 18
+#define OLD_REMOTE_NUMA_BITS 18
+#define OLD_LOCAL_NUMA_NUM 8
+#define OLD_LOCAL_NUMA_BITS 8
+#define OLD_MAX_NODES (OLD_LOCAL_NUMA_NUM + OLD_REMOTE_NUMA_NUM)
 
 #define TEST_SMAP_MIG_MAGIC 0xB9
 #define TEST_SMAP_MIG_MIGRATE _IOW(TEST_SMAP_MIG_MAGIC, 0, struct MigrateMsg)
@@ -192,33 +218,36 @@ TEST_F(MigrationTest, TestAddMigListRejectsKernelEntryOverflow)
     EXPECT_EQ(MAX_2M_PROCESSES_CNT * MAX_PER_PID_MIG_LIST_COUNT, mMsg.cnt);
 }
 
-extern "C" void FreeMigList(struct MigList mList[MAX_NODES][MAX_NODES]);
+extern "C" void FreeMigList(struct MigList *mList);
 TEST_F(MigrationTest, TestFreeMigList)
 {
-    struct MigList mlist[MAX_NODES][MAX_NODES] = {0};
-    mlist[0][0].addr = (uint64_t *)malloc(sizeof(uint64_t));
+    /* 稀疏布局的单元数由本地节点数决定，需固定取值使偏移 0 的单元落在已分配范围内 */
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    struct MigList *mlist = TestMlist();
+    NM_AT(mlist, 0, 0).addr = (uint64_t *)malloc(sizeof(uint64_t));
     FreeMigList(mlist);
-    EXPECT_EQ(nullptr, mlist[0][0].addr);
+    EXPECT_EQ(nullptr, NM_AT(mlist, 0, 0).addr);
 }
 
-extern "C" void StrategyInitMigList(struct MigList mList[MAX_NODES][MAX_NODES], int pid);
+extern "C" void StrategyInitMigList(struct MigList *mList, int pid);
 TEST_F(MigrationTest, TestInitMigList)
 {
-    struct MigList mlist[MAX_NODES][MAX_NODES] = {0};
-    printf("MAX_NODES in test = %d\n", MAX_NODES);
-    mlist[0][0].addr = (uint64_t *)malloc(sizeof(uint64_t));
-    mlist[0][0].nr = 1;
-    mlist[0][0].pid = 1234;
-    mlist[0][0].from = 100;
-    mlist[0][0].to = 200;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    struct MigList *mlist = TestMlist();
+    printf("SMAP_MAX_NUMNODES in test = %d\n", SMAP_MAX_NUMNODES);
+    NM_AT(mlist, 0, 0).addr = (uint64_t *)malloc(sizeof(uint64_t));
+    NM_AT(mlist, 0, 0).nr = 1;
+    NM_AT(mlist, 0, 0).pid = 1234;
+    NM_AT(mlist, 0, 0).from = 100;
+    NM_AT(mlist, 0, 0).to = 200;
 
     StrategyInitMigList(mlist, 12345);
 
-    EXPECT_EQ(0, mlist[0][0].nr);
-    EXPECT_EQ(12345, mlist[0][0].pid);
-    EXPECT_EQ(0, mlist[0][0].from);
-    EXPECT_EQ(0, mlist[0][0].to);
-    EXPECT_EQ(nullptr, mlist[0][0].addr);
+    EXPECT_EQ(0, NM_AT(mlist, 0, 0).nr);
+    EXPECT_EQ(12345, NM_AT(mlist, 0, 0).pid);
+    EXPECT_EQ(0, NM_AT(mlist, 0, 0).from);
+    EXPECT_EQ(0, NM_AT(mlist, 0, 0).to);
+    EXPECT_EQ(nullptr, NM_AT(mlist, 0, 0).addr);
 }
 
 extern "C" int BuildMigrationMsg(ProcessAttr *process, struct MigrateMsg *mMsg, uint64_t *migratePage);
@@ -241,7 +270,7 @@ TEST_F(MigrationTest, TestBuildMigrationMsgRunStrategyFail)
     int nid = 4;
     uint64_t pages;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
     ActcData actc = {};
     process.scanAttr.actcData[0] = &actc;
     struct MigrateMsg mMsg;
@@ -261,7 +290,7 @@ TEST_F(MigrationTest, TestBuildMigrationMsgNullPtrOfMigratePage)
     int nid = 4;
     uint64_t pages;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
     ActcData actc = {};
     process.scanAttr.actcData[0] = &actc;
     struct MigrateMsg mMsg;
@@ -280,7 +309,6 @@ TEST_F(MigrationTest, TestBuildMigrationMsgNoPage)
     int nid = 4;
     uint64_t pages;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
     ActcData actc = {};
     process.scanAttr.actcData[0] = &actc;
     struct MigrateMsg mMsg;
@@ -288,40 +316,16 @@ TEST_F(MigrationTest, TestBuildMigrationMsgNoPage)
     g_processManager.nrLocalNuma = 4;
     EnvAtomicSet(&g_forbiddenNodes[nid], 0);
 
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&process));
+    /* 0b00010001 = bits 0,4；InitProcessAttrArrays 会重新分配并清零，须在其后设置 */
+    NumaBitmapSet(&process.numaAttr.numaNodes, 0);
+    NumaBitmapSet(&process.numaAttr.numaNodes, 4);
+
     MOCKER(AddMigListCapped).stubs().will(returnValue(0));
     ret = BuildMigrationMsg(&process, &mMsg, &pages);
     EXPECT_EQ(0, ret);
-}
-
-extern "C" bool IsPidAnyRemoteNodeForbidden(ProcessAttr *attr);
-
-TEST_F(MigrationTest, TestIsPidAnyRemoteNodeForbiddenTrueWhenRemoteForbidden)
-{
-    ProcessAttr attr = {};
-    g_processManager.nrLocalNuma = 4;
-    attr.numaAttr.numaNodes = 0b00010001; // local nid0 + remote nid4
-    EnvAtomicSet(&g_forbiddenNodes[4], NODE_FORBIDDEN_MIGBACK_BUSY);
-    EXPECT_TRUE(IsPidAnyRemoteNodeForbidden(&attr));
-    EnvAtomicSet(&g_forbiddenNodes[4], 0);
-}
-
-TEST_F(MigrationTest, TestIsPidAnyRemoteNodeForbiddenFalseWhenNotForbidden)
-{
-    ProcessAttr attr = {};
-    g_processManager.nrLocalNuma = 4;
-    attr.numaAttr.numaNodes = 0b00010001; // local nid0 + remote nid4
-    EnvAtomicSet(&g_forbiddenNodes[4], 0);
-    EXPECT_FALSE(IsPidAnyRemoteNodeForbidden(&attr));
-}
-
-TEST_F(MigrationTest, TestIsPidAnyRemoteNodeForbiddenFalseWhenPidNotOnForbiddenNode)
-{
-    ProcessAttr attr = {};
-    g_processManager.nrLocalNuma = 4;
-    attr.numaAttr.numaNodes = 0b00000001; // only local nid0, no remote node managed
-    EnvAtomicSet(&g_forbiddenNodes[4], NODE_FORBIDDEN_MIGBACK_BUSY);
-    EXPECT_FALSE(IsPidAnyRemoteNodeForbidden(&attr));
-    EnvAtomicSet(&g_forbiddenNodes[4], 0);
+    FreeProcessAttrArrays(&process);
 }
 
 TEST_F(MigrationTest, TestBuildMigrationMsgAllowsNormalPromoteFromForbiddenNode)
@@ -330,7 +334,7 @@ TEST_F(MigrationTest, TestBuildMigrationMsgAllowsNormalPromoteFromForbiddenNode)
     int nid = 4;
     uint64_t pages = 0;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
     struct MigrateMsg mMsg;
     ActcData actc = {};
     process.scanAttr.actcData[0] = &actc;
@@ -349,18 +353,18 @@ TEST_F(MigrationTest, TestBuildMigrationMsgAllowsNormalPromoteFromForbiddenNode)
     EnvAtomicSet(&g_forbiddenNodes[nid], 0);
 }
 
-extern "C" int RunStrategyStub(ProcessAttr *process, struct MigList mlist[MAX_NODES][MAX_NODES], size_t mlistSize);
+extern "C" int RunStrategyStub(ProcessAttr *process, struct MigList *mlist, size_t mlistSize);
 
 static int g_addMigListOrder[2];
 static int g_addMigListCount;
 
-static int BuildMigrationMsgDirectionLists(ProcessAttr *process, struct MigList mlist[MAX_NODES][MAX_NODES],
+static int BuildMigrationMsgDirectionLists(ProcessAttr *process, struct MigList *mlist,
                                            size_t mlistSize)
 {
     (void)process;
     (void)mlistSize;
-    mlist[0][1].nr = 2;
-    mlist[1][0].nr = 1;
+    NM_AT(mlist, 0, 1).nr = 2;
+    NM_AT(mlist, 1, 0).nr = 1;
     return 0;
 }
 
@@ -401,22 +405,24 @@ TEST_F(MigrationTest, TestBuildMigrationMsgSuccess)
     int ret;
     uint64_t pages = 0;
     ProcessAttr process = {};
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&process));
     process.pid = 1234;
-    process.strategyAttr.nrMigratePages[0][0] = 100;
-    process.numaAttr.numaNodes = 0b00010001;
+    NM_AT(process.strategyAttr.nrMigratePages, 0, 0) = 100;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
     struct MigrateMsg mMsg = {};
     ActcData actc = {};
     process.scanAttr.actcData[0] = &actc;
     EnvAtomicSet(&g_forbiddenNodes[4], 0);
 
     MOCKER(CheckActcDataValid).stubs().will(returnValue(0));
-    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
     MOCKER(RunStrategy).stubs().will(invoke(RunStrategyStub));
     MOCKER(AddMigListCapped).stubs().will(returnValue(0));
 
     ret = BuildMigrationMsg(&process, &mMsg, &pages);
     EXPECT_EQ(0, ret);
     EXPECT_EQ(144, pages);
+    FreeProcessAttrArrays(&process);
 }
 
 extern "C" int DoMigration(struct MigrateMsg *mMsg, struct ProcessManager *manager);
@@ -578,13 +584,15 @@ extern "C" void CalProcessNuma(StrategyAttribute *strategyAttr);
 TEST_F(MigrationTest, TestCalProcessNuma)
 {
     ProcessAttr attr = {};
-    attr.strategyAttr.nrPagesPerLocalNuma[0] = 100;
-    attr.strategyAttr.allocRemoteNrPages[0][0] = 200;
-    attr.strategyAttr.l3RemoteMemRatio[0][0] = 50;
-
     MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.strategyAttr.nrPagesPerLocalNuma[0] = 100;
+    NM_AT(attr.strategyAttr.allocRemoteNrPages, 0, 4) = 200;
+    NM_AT(attr.strategyAttr.l3RemoteMemRatio, 0, 4) = 50;
+
     CalProcessNuma(&attr.strategyAttr);
-    EXPECT_EQ(150, attr.strategyAttr.nrMigratePages[4][0]);
+    EXPECT_EQ(150, NM_AT(attr.strategyAttr.nrMigrateBackPages, 0, 4));
+    FreeProcessAttrArrays(&attr);
 }
 
 typedef struct {
@@ -625,26 +633,30 @@ TEST_F(MigrationTest, TestNumaSwapMemPool)
 {
     int l2Node = 4;
     ProcessAttr attr = {};
-    attr.numaAttr.numaNodes = 0x11;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 5;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(l2Node));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    /* 0x11 = bits 0,4；InitProcessAttrArrays 会重新分配并清零，须在其后设置 */
+    NumaBitmapSet(&attr.numaAttr.numaNodes, 0);
+    NumaBitmapSet(&attr.numaAttr.numaNodes, 4);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 5;
     attr.walkPage.nrPages[l2Node] = 5;
-    attr.strategyAttr.memSize[0][0] = 4096; // 2 hugepage
+    NM_AT(attr.strategyAttr.memSize, 0, 4) = 4096; // 2 hugepage
     g_pageSizeHuge = PAGESIZE_2M;
     g_processManager.tracking.pageSize = g_pageSizeHuge;
     MOCKER(IsHugeMode).stubs().will(returnValue(true));
-    MOCKER(GetNrLocalNuma).stubs().will(returnValue(l2Node));
 
     // promote case
     NumaSwapMemPool(&attr);
-    EXPECT_EQ(3, attr.strategyAttr.nrMigratePages[l2Node][0]);
+    EXPECT_EQ(3, NM_AT(attr.strategyAttr.nrMigrateBackPages, 0, l2Node));
 
     // demote case
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 140;
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 140;
     attr.walkPage.nrPages[0] = 200;
     attr.walkPage.nrPages[l2Node] = 140;
-    attr.strategyAttr.memSize[0][0] = 307200; // 150 hugepage
+    NM_AT(attr.strategyAttr.memSize, 0, 4) = 307200; // 150 hugepage
     NumaSwapMemPool(&attr);
-    EXPECT_EQ(10, attr.strategyAttr.nrMigratePages[0][l2Node]);
+    EXPECT_EQ(10, NM_AT(attr.strategyAttr.nrMigratePages, 0, l2Node));
+    FreeProcessAttrArrays(&attr);
 }
 
 extern "C" void NumaMigReduceDeal(ProcessAttr *current);
@@ -652,23 +664,23 @@ TEST_F(MigrationTest, TestNumaMigReduceDeal)
 {
     ProcessAttr attr = {};
     attr.strategyAttr.nrPagesPerLocalNuma[0] = 100;
-    attr.strategyAttr.allocRemoteNrPages[0][0] = 200;
-    attr.strategyAttr.l3RemoteMemRatio[0][0] = 50;
-
     MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
     MOCKER(GetRunMode).stubs().will(returnValue(0));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    NM_AT(attr.strategyAttr.allocRemoteNrPages, 0, 4) = 200;
+    NM_AT(attr.strategyAttr.l3RemoteMemRatio, 0, 4) = 50;
+
     NumaMigReduceDeal(&attr);
-    EXPECT_EQ(150, attr.strategyAttr.nrMigratePages[4][0]);
+    EXPECT_EQ(150, NM_AT(attr.strategyAttr.nrMigrateBackPages, 0, 4));
+    FreeProcessAttrArrays(&attr);
 }
 
-static PairPlan MakePairPlan(pid_t pid, int localNid, int remoteNid, int remoteIndex, uint32_t targetPages,
-                             uint32_t actualPages)
+static PairPlan MakePairPlan(pid_t pid, int localNid, int remoteNid, uint32_t targetPages, uint32_t actualPages)
 {
     PairPlan plan = {};
     plan.pid = pid;
     plan.localNid = localNid;
     plan.remoteNid = remoteNid;
-    plan.remoteIndex = remoteIndex;
     plan.targetPages = targetPages;
     plan.actualPages = actualPages;
     return plan;
@@ -696,7 +708,7 @@ TEST_F(MigrationTest, TestCollectNodeFreeSnapshotUsesBasePages)
         EXPECT_EQ(0U, context.safetyReservePages[nid]);
         EXPECT_EQ(0U, context.plannedPages[nid]);
     }
-    for (int nid = 2; nid < 2 + REMOTE_NUMA_NUM; nid++) {
+    for (int nid = 2; nid < SMAP_MAX_NUMNODES; nid++) {
         EXPECT_EQ(0U, context.freePages[nid]);
         EXPECT_EQ(0U, context.safetyReservePages[nid]);
         EXPECT_EQ(0U, context.plannedPages[nid]);
@@ -713,7 +725,7 @@ TEST_F(MigrationTest, TestCollectNodeFreeSnapshotUsesHugePages)
         EXPECT_EQ(21U, context.freePages[nid]);
         EXPECT_EQ(0U, context.safetyReservePages[nid]);
     }
-    for (int nid = 2; nid < 2 + REMOTE_NUMA_NUM; nid++) {
+    for (int nid = 2; nid < SMAP_MAX_NUMNODES; nid++) {
         EXPECT_EQ(0U, context.freePages[nid]);
         EXPECT_EQ(0U, context.safetyReservePages[nid]);
     }
@@ -722,9 +734,9 @@ TEST_F(MigrationTest, TestCollectNodeFreeSnapshotUsesHugePages)
 TEST_F(MigrationTest, TestBuildPairPlansBuildsOneNetDirection)
 {
     PairPlan inputs[] = {
-        MakePairPlan(300, 0, 2, 0, 40, 40),
-        MakePairPlan(100, 0, 2, 0, 80, 20),
-        MakePairPlan(200, 1, 3, 1, 0, 50),
+        MakePairPlan(300, 0, 2, 40, 40),
+        MakePairPlan(100, 0, 2, 80, 20),
+        MakePairPlan(200, 1, 3, 0, 50),
     };
     PairPidBudget pidBudgets[] = {
         {.pid = 100, .maxMigratePages = 100},
@@ -732,7 +744,7 @@ TEST_F(MigrationTest, TestBuildPairPlansBuildsOneNetDirection)
         {.pid = 300, .maxMigratePages = 100},
     };
     PairPlanContext context = {.nrLocalNuma = 2};
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    for (int nid = 0; nid < SMAP_MAX_NUMNODES; nid++) {
         context.freePages[nid] = 1000;
     }
     PairPlan plans[3] = {};
@@ -757,10 +769,10 @@ TEST_F(MigrationTest, TestBuildPairPlansBuildsOneNetDirection)
 TEST_F(MigrationTest, TestBuildPairPlansAppliesFreeBudgetOnlyToPromote)
 {
     PairPlan inputs[] = {
-        MakePairPlan(400, 1, 2, 0, 100, 0),
-        MakePairPlan(300, 0, 2, 0, 100, 0),
-        MakePairPlan(200, 0, 2, 0, 0, 100),
-        MakePairPlan(100, 0, 3, 1, 0, 100),
+        MakePairPlan(400, 1, 2, 100, 0),
+        MakePairPlan(300, 0, 2, 100, 0),
+        MakePairPlan(200, 0, 2, 0, 100),
+        MakePairPlan(100, 0, 3, 0, 100),
     };
     PairPidBudget pidBudgets[] = {
         {.pid = 400, .maxMigratePages = 100},
@@ -793,8 +805,8 @@ TEST_F(MigrationTest, TestBuildPairPlansAppliesFreeBudgetOnlyToPromote)
 TEST_F(MigrationTest, TestBuildPairPlansSharesPidBudgetAcrossPairs)
 {
     PairPlan inputs[] = {
-        MakePairPlan(100, 0, 3, 1, 50, 0),
-        MakePairPlan(100, 0, 2, 0, 50, 0),
+        MakePairPlan(100, 0, 3, 50, 0),
+        MakePairPlan(100, 0, 2, 50, 0),
     };
     PairPidBudget pidBudgets[] = {
         {.pid = 100, .maxMigratePages = 60},
@@ -826,12 +838,16 @@ TEST_F(MigrationTest, TestBuildPairSwapPlansUsesRemainingBidirectionalBudget)
     process.scanAttr.actcData[2] = remotePages;
     process.scanAttr.actcLen[0] = 10;
     process.scanAttr.actcLen[2] = 10;
+    /* actCount 为堆分配数组，须先初始化再写 freqBuckets */
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&process));
     process.scanAttr.actCount[0].freqBuckets[0] = 10;
     process.scanAttr.actCount[2].freqBuckets[5] = 10;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &process);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &process);
     ASSERT_EQ(0, EnvMutexInit(&manager.threadLock));
 
-    PairPlan plan = MakePairPlan(100, 0, 2, 0, 10, 10);
+    PairPlan plan = MakePairPlan(100, 0, 2, 10, 10);
     PairPlanContext context = {.nrLocalNuma = 2};
     context.freePages[0] = 10;
     context.safetyReservePages[0] = 2;
@@ -843,6 +859,45 @@ TEST_F(MigrationTest, TestBuildPairSwapPlansUsesRemainingBidirectionalBudget)
     EXPECT_EQ(12U, budget.plannedPages);
     EXPECT_EQ(5U, context.plannedPages[0]);
     EXPECT_EQ(0, EnvMutexDestroy(&manager.threadLock));
+    FreeProcessAttrArrays(&process);
+}
+
+TEST_F(MigrationTest, TestBuildPairSwapPlansSkipsNonConfiguredSourceLocal)
+{
+    ProcessManager manager = {};
+    manager.nrLocalNuma = 2;
+    ProcessAttr process = {.pid = 100, .scanType = NORMAL_SCAN};
+    ActcData localPages[10] = {};
+    ActcData remotePages[10] = {};
+    process.enableSwap = true;
+    process.targetConfig.migrateMode = MIG_RATIO_MODE;
+    process.targetConfig.sourceLocalNid = 1;
+    process.targetConfig.count = 1;
+    process.targetConfig.targets[0] = {2, 50, 0};
+    process.scanAttr.actcData[0] = localPages;
+    process.scanAttr.actcData[2] = remotePages;
+    process.scanAttr.actcLen[0] = 10;
+    process.scanAttr.actcLen[2] = 10;
+    /* actCount 为堆分配数组，须先初始化再写 freqBuckets */
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&process));
+    process.scanAttr.actCount[0].freqBuckets[0] = 10;
+    process.scanAttr.actCount[2].freqBuckets[5] = 10;
+    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &process);
+    ASSERT_EQ(0, EnvMutexInit(&manager.threadLock));
+
+    PairPlan plan = MakePairPlan(100, 0, 2, 10, 10);
+    PairPlanContext context = {.nrLocalNuma = 2};
+    context.freePages[0] = 10;
+    PairPidBudget budget = {.pid = 100, .maxMigratePages = 12};
+
+    MOCKER(GetProcessAttr).stubs().will(returnValue(&process));
+    ASSERT_EQ(0, BuildPairSwapPlans(&manager, &plan, 1, &context, &budget, 1));
+    EXPECT_EQ(0U, plan.swapPages);
+    EXPECT_EQ(0U, budget.plannedPages);
+    EXPECT_EQ(0U, context.plannedPages[0]);
+    EXPECT_EQ(0, EnvMutexDestroy(&manager.threadLock));
+    FreeProcessAttrArrays(&process);
 }
 
 TEST_F(MigrationTest, TestBuildPairSwapPlansAllowsUnconvergedPair)
@@ -857,12 +912,16 @@ TEST_F(MigrationTest, TestBuildPairSwapPlansAllowsUnconvergedPair)
     process.scanAttr.actcData[2] = remotePages;
     process.scanAttr.actcLen[0] = 10;
     process.scanAttr.actcLen[2] = 10;
+    /* actCount 为堆分配数组，须先初始化再写 freqBuckets */
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&process));
     process.scanAttr.actCount[0].freqBuckets[0] = 10;
     process.scanAttr.actCount[2].freqBuckets[5] = 10;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &process);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &process);
     ASSERT_EQ(0, EnvMutexInit(&manager.threadLock));
 
-    PairPlan plan = MakePairPlan(100, 0, 2, 0, 10, 8);
+    PairPlan plan = MakePairPlan(100, 0, 2, 10, 8);
     plan.demotePages = 2;
     PairPlanContext context = {.nrLocalNuma = 2};
     context.freePages[0] = 10;
@@ -875,6 +934,7 @@ TEST_F(MigrationTest, TestBuildPairSwapPlansAllowsUnconvergedPair)
     EXPECT_EQ(12U, budget.plannedPages);
     EXPECT_EQ(5U, context.plannedPages[0]);
     EXPECT_EQ(0, EnvMutexDestroy(&manager.threadLock));
+    FreeProcessAttrArrays(&process);
 }
 
 TEST_F(MigrationTest, TestBuildPairSwapPlansFillsRemoteHotGuarantee)
@@ -889,13 +949,17 @@ TEST_F(MigrationTest, TestBuildPairSwapPlansFillsRemoteHotGuarantee)
     process.scanAttr.actcData[2] = remotePages;
     process.scanAttr.actcLen[0] = 10;
     process.scanAttr.actcLen[2] = 10;
-    process.scanAttr.actCount[0].freqBuckets[5] = 10;
+    /* actCount 为堆分配数组，须先初始化再写 freqBuckets */
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&process));
+    process.scanAttr.actCount[0].freqBuckets[0] = 10;
     process.scanAttr.actCount[2].freqBuckets[5] = 10;
     process.scanAttr.actCount[2].remoteHotNum = 4;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &process);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &process);
     ASSERT_EQ(0, EnvMutexInit(&manager.threadLock));
 
-    PairPlan plan = MakePairPlan(100, 0, 2, 0, 10, 10);
+    PairPlan plan = MakePairPlan(100, 0, 2, 10, 10);
     PairPlanContext context = {.nrLocalNuma = 2};
     context.freePages[0] = 10;
     context.safetyReservePages[0] = 2;
@@ -920,16 +984,20 @@ TEST_F(MigrationTest, TestBuildPairSwapPlansRejectsAmbiguousSharedRemote)
         process.scanAttr.actcData[nid] = pages[nid];
         process.scanAttr.actcLen[nid] = 4;
     }
+    /* actCount 为堆分配数组，须先初始化再写 freqBuckets/remoteHotNum */
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&process));
     process.scanAttr.actCount[0].freqBuckets[0] = 4;
     process.scanAttr.actCount[1].freqBuckets[0] = 4;
     process.scanAttr.actCount[2].freqBuckets[5] = 4;
     process.scanAttr.actCount[2].remoteHotNum = 4;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &process);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &process);
     ASSERT_EQ(0, EnvMutexInit(&manager.threadLock));
 
     PairPlan plans[] = {
-        MakePairPlan(100, 0, 2, 0, 4, 4),
-        MakePairPlan(100, 1, 2, 0, 4, 4),
+        MakePairPlan(100, 0, 2, 4, 4),
+        MakePairPlan(100, 1, 2, 4, 4),
     };
     PairPlanContext context = {.nrLocalNuma = 2};
     context.freePages[0] = context.freePages[1] = 100;
@@ -941,11 +1009,12 @@ TEST_F(MigrationTest, TestBuildPairSwapPlansRejectsAmbiguousSharedRemote)
     EXPECT_EQ(0U, plans[1].swapPages);
     EXPECT_EQ(0U, budget.plannedPages);
     EXPECT_EQ(0, EnvMutexDestroy(&manager.threadLock));
+    FreeProcessAttrArrays(&process);
 }
 
 TEST_F(MigrationTest, TestBuildPairPlansZeroLocalSafeFreeBlocksPromote)
 {
-    PairPlan input = MakePairPlan(100, 0, 2, 0, 20, 80);
+    PairPlan input = MakePairPlan(100, 0, 2, 20, 80);
     PairPidBudget pidBudget = {.pid = 100, .maxMigratePages = 100};
     PairPlanContext context = {.nrLocalNuma = 2};
     context.freePages[0] = 10;
@@ -963,8 +1032,8 @@ TEST_F(MigrationTest, TestBuildPairPlansZeroLocalSafeFreeBlocksPromote)
 TEST_F(MigrationTest, TestBuildPairPlansFailureDoesNotPublishPartialState)
 {
     PairPlan inputs[] = {
-        MakePairPlan(100, 0, 2, 0, 50, 0),
-        MakePairPlan(100, 0, 2, 0, 60, 0),
+        MakePairPlan(100, 0, 2, 50, 0),
+        MakePairPlan(100, 0, 2, 60, 0),
     };
     PairPidBudget pidBudget = {.pid = 100, .maxMigratePages = 100};
     PairPlanContext context = {.nrLocalNuma = 2};
@@ -995,30 +1064,39 @@ TEST_F(MigrationTest, TestApplyPairPlansForStateRebuildsMigratingMatrixOnly)
     grouped.groupPolicy.enabled = true;
     first.next = &second;
     second.next = &grouped;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &first);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &first);
     PidSlotAdd(&manager, &second);
     PidSlotAdd(&manager, &grouped);
-    first.strategyAttr.nrMigratePages[7][7] = 7;
-    second.strategyAttr.nrMigratePages[6][6] = 6;
-    grouped.strategyAttr.nrMigratePages[5][5] = 5;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&first));
+    ASSERT_EQ(0, InitProcessAttrArrays(&second));
+    ASSERT_EQ(0, InitProcessAttrArrays(&grouped));
+    /* 方向矩阵拆分后第一维仅 nrLocalNuma(4) 行，陈旧值须落在未写入的 [local][remote] 槽位 */
+    NM_AT(first.strategyAttr.nrMigrateBackPages, 0, 3) = 7;
+    NM_AT(second.strategyAttr.nrMigrateBackPages, 0, 3) = 6;
+    NM_AT(grouped.strategyAttr.nrMigrateBackPages, 1, 2) = 5;
     ASSERT_EQ(0, EnvMutexInit(&manager.threadLock));
 
     PairPlan plans[] = {
-        MakePairPlan(100, 0, 2, 0, 80, 20),
-        MakePairPlan(100, 1, 3, 1, 10, 50),
+        MakePairPlan(100, 0, 2, 80, 20),
+        MakePairPlan(100, 1, 3, 10, 50),
     };
     plans[0].demotePages = 60;
     plans[0].swapPages = 5;
     plans[1].promotePages = 40;
 
     ASSERT_EQ(0, ApplyPairPlansForState(&manager, plans, 2));
-    EXPECT_EQ(65U, first.strategyAttr.nrMigratePages[0][2]);
-    EXPECT_EQ(5U, first.strategyAttr.nrMigratePages[2][0]);
-    EXPECT_EQ(40U, first.strategyAttr.nrMigratePages[3][1]);
-    EXPECT_EQ(0U, first.strategyAttr.nrMigratePages[7][7]);
-    EXPECT_EQ(6U, second.strategyAttr.nrMigratePages[6][6]);
-    EXPECT_EQ(5U, grouped.strategyAttr.nrMigratePages[5][5]);
+    EXPECT_EQ(65U, NM_AT(first.strategyAttr.nrMigratePages, 0, 2));
+    EXPECT_EQ(5U, NM_AT(first.strategyAttr.nrMigrateBackPages, 0, 2));
+    EXPECT_EQ(40U, NM_AT(first.strategyAttr.nrMigrateBackPages, 1, 3));
+    EXPECT_EQ(0U, NM_AT(first.strategyAttr.nrMigrateBackPages, 0, 3));
+    EXPECT_EQ(6U, NM_AT(second.strategyAttr.nrMigrateBackPages, 0, 3));
+    EXPECT_EQ(5U, NM_AT(grouped.strategyAttr.nrMigrateBackPages, 1, 2));
     EXPECT_EQ(0, EnvMutexDestroy(&manager.threadLock));
+    FreeProcessAttrArrays(&first);
+    FreeProcessAttrArrays(&second);
+    FreeProcessAttrArrays(&grouped);
 }
 
 TEST_F(MigrationTest, TestApplyPairPlansForStateFailureKeepsOldMatrix)
@@ -1027,17 +1105,20 @@ TEST_F(MigrationTest, TestApplyPairPlansForStateFailureKeepsOldMatrix)
     manager.nrLocalNuma = 2;
     ProcessAttr process = {.pid = 100, .scanType = NORMAL_SCAN};
     process.state = PROC_MIGRATE;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&process));
     memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &process);
-    process.strategyAttr.nrMigratePages[0][2] = 7;
+    NM_AT(process.strategyAttr.nrMigratePages, 0, 2) = 7;
     ASSERT_EQ(0, EnvMutexInit(&manager.threadLock));
 
-    PairPlan plan = MakePairPlan(100, 0, 2, 0, 80, 20);
+    PairPlan plan = MakePairPlan(100, 0, 2, 80, 20);
     plan.demotePages = 60;
     plan.promotePages = 1;
 
     EXPECT_EQ(-EINVAL, ApplyPairPlansForState(&manager, &plan, 1));
-    EXPECT_EQ(7U, process.strategyAttr.nrMigratePages[0][2]);
+    EXPECT_EQ(7U, NM_AT(process.strategyAttr.nrMigratePages, 0, 2));
     EXPECT_EQ(0, EnvMutexDestroy(&manager.threadLock));
+    FreeProcessAttrArrays(&process);
 }
 
 static int BuildDisabledPairPlanInput(struct ProcessManager *manager, PairPlan plans[], size_t planCap, size_t *planCnt,
@@ -1048,7 +1129,7 @@ static int BuildDisabledPairPlanInput(struct ProcessManager *manager, PairPlan p
     EXPECT_TRUE(migrateOnly);
     EXPECT_GE(planCap, 1U);
     EXPECT_GE(pidBudgetCap, 1U);
-    plans[0] = MakePairPlan(100, 0, 1, 0, 20, 10);
+    plans[0] = MakePairPlan(100, 0, 1, 20, 10);
     pidBudgets[0] = {.pid = 100, .maxMigratePages = 100};
     *planCnt = 1;
     *pidBudgetCnt = 1;
@@ -1073,26 +1154,14 @@ static int CheckFrozenPairPlanApplied(struct ProcessManager *manager, const Pair
     return 0;
 }
 
-TEST_F(MigrationTest, TestUpdateScanTime)
-{
-    int ret;
-    ProcessAttr process;
-    process.pid = 123;
-    process.numaAttr.numaNodes = 0b00010001;
-    process.scanType = NORMAL_SCAN;
-    process.sceneInfo.cycles.scanCycle = 4;
-
-    MOCKER(AccessIoctlAddPid).stubs().will(returnValue(0));
-    ret = UpdateScanTime(&process);
-    EXPECT_EQ(0, ret);
-}
-
 extern "C" void UpdateScene(struct ProcessManager *manager);
 TEST_F(MigrationTest, TestUpdateScene)
 {
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     ProcessAttr current = {};
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &current);
     current.type = VM_TYPE;
     current.scanType = NORMAL_SCAN;
     current.sceneInfo.currScene = LIGHT_STABLE_SCENE;
@@ -1104,135 +1173,16 @@ TEST_F(MigrationTest, TestUpdateScene)
     EXPECT_EQ(current.sceneInfo.currScene, HEAVY_STABLE_SCENE);
 }
 
-extern "C" int HandleScene(struct ProcessManager *manager);
-TEST_F(MigrationTest, TestHandleSceneFirstScanNoPages)
-{
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
-    ProcessAttr current = {};
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
-    current.next = nullptr;
-    current.isFirstScan = true;
-    current.walkPage.nrPage = 0;
-    current.scanTime = 0;
-
-    MOCKER(EnvMutexLock).stubs().will(ignoreReturnValue());
-    MOCKER(EnvMutexUnlock).stubs().will(ignoreReturnValue());
-
-    int ret = HandleScene(&manager);
-    EXPECT_EQ(0, ret);
-    EXPECT_EQ(DEFAULT_SCAN_PERIOD, current.scanTime);
-}
-
-TEST_F(MigrationTest, TestHandleSceneFirstScanWithPages)
-{
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
-    ProcessAttr current = {};
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
-    current.next = nullptr;
-    current.isFirstScan = true;
-    current.walkPage.nrPage = 1;
-    current.scanType = NORMAL_SCAN;
-
-    MOCKER(EnvMutexLock).stubs().will(ignoreReturnValue());
-    MOCKER(EnvMutexUnlock).stubs().will(ignoreReturnValue());
-    MOCKER(UpdateScanTime).stubs().will(returnValue(0));
-
-    int ret = HandleScene(&manager);
-    EXPECT_EQ(0, ret);
-    EXPECT_FALSE(current.isFirstScan);
-}
-
-TEST_F(MigrationTest, TestHandleSceneFirstScanUpdateScanTimeFail)
-{
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
-    ProcessAttr current = {};
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
-    current.next = nullptr;
-    current.isFirstScan = true;
-    current.walkPage.nrPage = 1;
-    current.scanType = NORMAL_SCAN;
-
-    MOCKER(EnvMutexLock).stubs().will(ignoreReturnValue());
-    MOCKER(EnvMutexUnlock).stubs().will(ignoreReturnValue());
-    MOCKER(UpdateScanTime).stubs().will(returnValue(-1));
-
-    int ret = HandleScene(&manager);
-    EXPECT_EQ(0, ret);
-    EXPECT_TRUE(current.isFirstScan);
-}
-
-TEST_F(MigrationTest, TestUodatePeriodFromConfig)
-{
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
-    manager.migPeriod = 500;
-    MOCKER(GetFileConfSwitchConfig).stubs().will(returnValue(true));
-    MOCKER(GetScanPeriodChanged).stubs().will(returnValue(false));
-    MOCKER(GetMigratePeriodChanged).stubs().will(returnValue(true));
-    MOCKER(GetMigratePeriodConfig).stubs().will(returnValue(1000));
-    MOCKER(IoctlUpdateUbDmaAvail).stubs();
-    MOCKER(GetMigrateModeConfig).stubs().will(returnValue(0));
-    MOCKER(EnvMutexLock).stubs().will(ignoreReturnValue());
-    MOCKER(EnvMutexUnlock).stubs().will(ignoreReturnValue());
-
-    UpdatePeriodFromConfig(&manager);
-    EXPECT_EQ(1000, manager.migPeriod);
-}
-
-TEST_F(MigrationTest, TestUpdatePeriodFromConfigRestoreFirstScanNoPages)
-{
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
-    ProcessAttr current = {};
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
-    manager.migPeriod = 500;
-    current.next = nullptr;
-    current.isFirstScan = true;
-    current.walkPage.nrPage = 0;
-    current.scanTime = 0;
-
-    MOCKER(GetFileConfSwitchConfig).stubs().will(returnValue(true));
-    MOCKER(GetScanPeriodChanged).stubs().will(returnValue(false));
-    MOCKER(GetMigratePeriodChanged).stubs().will(returnValue(false));
-    MOCKER(IoctlUpdateUbDmaAvail).stubs();
-    MOCKER(GetMigrateModeConfig).stubs().will(returnValue(0));
-    MOCKER(EnvMutexLock).stubs().will(ignoreReturnValue());
-    MOCKER(EnvMutexUnlock).stubs().will(ignoreReturnValue());
-
-    UpdatePeriodFromConfig(&manager);
-    EXPECT_EQ(DEFAULT_SCAN_PERIOD, current.scanTime);
-}
-
-TEST_F(MigrationTest, TestUpdatePeriodFromConfigRestoreFirstScanWithPages)
-{
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
-    ProcessAttr current = {};
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &current);
-    manager.migPeriod = 500;
-    current.next = nullptr;
-    current.isFirstScan = true;
-    current.walkPage.nrPage = 1;
-    current.scanType = NORMAL_SCAN;
-
-    MOCKER(GetFileConfSwitchConfig).stubs().will(returnValue(true));
-    MOCKER(GetScanPeriodChanged).stubs().will(returnValue(false));
-    MOCKER(GetMigratePeriodChanged).stubs().will(returnValue(false));
-    MOCKER(IoctlUpdateUbDmaAvail).stubs();
-    MOCKER(GetMigrateModeConfig).stubs().will(returnValue(0));
-    MOCKER(EnvMutexLock).stubs().will(ignoreReturnValue());
-    MOCKER(EnvMutexUnlock).stubs().will(ignoreReturnValue());
-    MOCKER(UpdateScanTime).stubs().will(returnValue(0));
-
-    UpdatePeriodFromConfig(&manager);
-    EXPECT_FALSE(current.isFirstScan);
-}
-
 extern "C" void UpdateMigResult(struct MigrateMsg *mMsg, struct ProcessManager *manager);
 TEST_F(MigrationTest, TestUpdateMigResultLocalToRemote)
 {
     ProcessAttr attr = {};
     attr.next = NULL;
     attr.pid = 123;
-    attr.numaAttr.numaNodes = 0b00010001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00010001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1247,19 +1197,23 @@ TEST_F(MigrationTest, TestUpdateMigResultLocalToRemote)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(170, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
-    EXPECT_EQ(1U, attr.managedLocalState.accountLocalMask[0]);
+    EXPECT_EQ(170, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
+    EXPECT_EQ(1U, attr.managedLocalState.accountLocalMask[4]);
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultSubtractsIsolatedFailure)
 {
     ProcessAttr attr = {};
     attr.next = NULL;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1275,17 +1229,21 @@ TEST_F(MigrationTest, TestUpdateMigResultSubtractsIsolatedFailure)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(150, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
+    EXPECT_EQ(150, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultSettlesPairSwapByEachDirectionSuccess)
 {
     ProcessAttr attr = {};
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 2;
@@ -1303,25 +1261,29 @@ TEST_F(MigrationTest, TestUpdateMigResultSettlesPairSwapByEachDirectionSuccess)
 
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
 
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(100U, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
+    EXPECT_EQ(100U, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
 
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
     mMsg.migList[0].failedMigNr = 4;
     mMsg.migList[1].failedMigNr = 1;
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(103U, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
+    EXPECT_EQ(103U, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultPromoteSubtractsOnlySuccessfulPages)
 {
     ProcessAttr attr = {};
     attr.pid = 123;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[2][1] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 2, 5) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1337,19 +1299,23 @@ TEST_F(MigrationTest, TestUpdateMigResultPromoteSubtractsOnlySuccessfulPages)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
 
     UpdateMigResult(&mMsg, &manager);
 
-    EXPECT_EQ((uint32_t)50, attr.strategyAttr.remoteNrPagesAfterMigrate[2][1]);
-    EXPECT_EQ(BIT(2), attr.managedLocalState.accountLocalMask[1]);
+    EXPECT_EQ((uint32_t)50, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 2, 5));
+    EXPECT_EQ(BIT(2), attr.managedLocalState.accountLocalMask[5]);
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultUpdatesExactDemotePair)
 {
     ProcessAttr attr = {};
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1363,23 +1329,27 @@ TEST_F(MigrationTest, TestUpdateMigResultUpdatesExactDemotePair)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
 
     UpdateMigResult(&mMsg, &manager);
 
-    EXPECT_EQ((uint32_t)10, attr.strategyAttr.remoteNrPagesAfterMigrate[2][1]);
-    EXPECT_EQ((uint32_t)0, attr.strategyAttr.remoteNrPagesAfterMigrate[0][1]);
-    EXPECT_EQ(BIT(2), attr.managedLocalState.accountLocalMask[1]);
+    EXPECT_EQ((uint32_t)10, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 2, 5));
+    EXPECT_EQ((uint32_t)0, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 5));
+    EXPECT_EQ(BIT(2), attr.managedLocalState.accountLocalMask[5]);
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultRemoteToLocalUnexpectedMigCount)
 {
     ProcessAttr attr = {};
     attr.next = NULL;
-    attr.numaAttr.numaNodes = 0b00010001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00010001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1394,20 +1364,24 @@ TEST_F(MigrationTest, TestUpdateMigResultRemoteToLocalUnexpectedMigCount)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(0, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
-    EXPECT_EQ(0U, attr.managedLocalState.accountLocalMask[0]);
+    EXPECT_EQ(0, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
+    EXPECT_EQ(0U, attr.managedLocalState.accountLocalMask[4]);
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultRemoteToLocalExpectedMigCount)
 {
     ProcessAttr attr = {};
     attr.next = NULL;
-    attr.numaAttr.numaNodes = 0b00010001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00010001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1422,17 +1396,21 @@ TEST_F(MigrationTest, TestUpdateMigResultRemoteToLocalExpectedMigCount)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(30, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
+    EXPECT_EQ(30, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
+    FreeProcessAttrArrays(&attr);
 }
 TEST_F(MigrationTest, TestUpdateMigResultTwo)
 {
     ProcessAttr attr = {};
     attr.next = NULL;
-    attr.numaAttr.numaNodes = 0b00010001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][1] = 0;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00010001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 5) = 0;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1447,19 +1425,23 @@ TEST_F(MigrationTest, TestUpdateMigResultTwo)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(60, attr.strategyAttr.remoteNrPagesAfterMigrate[0][1]);
+    EXPECT_EQ(60, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 5));
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultThree)
 {
     ProcessAttr attr = {};
     attr.next = NULL;
-    attr.numaAttr.numaNodes = 0b00010001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][1] = 0;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00010001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 5) = 0;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1474,19 +1456,23 @@ TEST_F(MigrationTest, TestUpdateMigResultThree)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(0, attr.strategyAttr.remoteNrPagesAfterMigrate[0][1]);
+    EXPECT_EQ(0, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 5));
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultFour)
 {
     ProcessAttr attr = {};
     attr.next = NULL;
-    attr.numaAttr.numaNodes = 0b00100001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 1000;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00100001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 1000;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1501,11 +1487,13 @@ TEST_F(MigrationTest, TestUpdateMigResultFour)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(1099, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
+    EXPECT_EQ(1099, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultFive)
@@ -1515,10 +1503,13 @@ TEST_F(MigrationTest, TestUpdateMigResultFive)
     attr.next = &attr2;
     attr.pid = 123;
     attr2.pid = 1234;
-    attr.numaAttr.numaNodes = 0b00110001;
-    attr2.numaAttr.numaNodes = 0b00110001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
-    attr2.strategyAttr.remoteNrPagesAfterMigrate[0][1] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00110001);
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr2));
+    attr2.numaAttr.numaNodes = BmFromWord(0b00110001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
+    NM_AT(attr2.strategyAttr.remoteNrPagesAfterMigrate, 0, 5) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 2;
@@ -1540,22 +1531,28 @@ TEST_F(MigrationTest, TestUpdateMigResultFive)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     PidSlotAdd(&manager, &attr2);
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
     PidSlotAdd(&g_processManager, &attr2);
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(199, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
-    EXPECT_EQ(101, attr2.strategyAttr.remoteNrPagesAfterMigrate[0][1]);
+    EXPECT_EQ(199, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
+    EXPECT_EQ(101, NM_AT(attr2.strategyAttr.remoteNrPagesAfterMigrate, 0, 5));
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
+    FreeProcessAttrArrays(&attr2);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultSix)
 {
     ProcessAttr attr = {};
     attr.next = NULL;
-    attr.numaAttr.numaNodes = 0b00100001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00100001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 1;
@@ -1570,11 +1567,13 @@ TEST_F(MigrationTest, TestUpdateMigResultSix)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessAttr).stubs().will(returnValue(&attr));
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(30, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
+    EXPECT_EQ(30, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultSeven)
@@ -1584,10 +1583,13 @@ TEST_F(MigrationTest, TestUpdateMigResultSeven)
     attr.next = &attr2;
     attr.pid = 123;
     attr2.pid = 1234;
-    attr.numaAttr.numaNodes = 0b00110001;
-    attr2.numaAttr.numaNodes = 0b00110001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
-    attr2.strategyAttr.remoteNrPagesAfterMigrate[0][1] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00110001);
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr2));
+    attr2.numaAttr.numaNodes = BmFromWord(0b00110001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
+    NM_AT(attr2.strategyAttr.remoteNrPagesAfterMigrate, 0, 5) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 2;
@@ -1609,14 +1611,18 @@ TEST_F(MigrationTest, TestUpdateMigResultSeven)
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     PidSlotAdd(&manager, &attr2);
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
     PidSlotAdd(&g_processManager, &attr2);
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(1, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
-    EXPECT_EQ(99, attr2.strategyAttr.remoteNrPagesAfterMigrate[0][1]);
+    EXPECT_EQ(1, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
+    EXPECT_EQ(99, NM_AT(attr2.strategyAttr.remoteNrPagesAfterMigrate, 0, 5));
     free(mMsg.migList);
+    FreeProcessAttrArrays(&attr);
+    FreeProcessAttrArrays(&attr2);
 }
 
 TEST_F(MigrationTest, TestUpdateMigResultEight)
@@ -1626,10 +1632,13 @@ TEST_F(MigrationTest, TestUpdateMigResultEight)
     attr.next = &attr2;
     attr.pid = 123;
     attr2.pid = 1234;
-    attr.numaAttr.numaNodes = 0b00110001;
-    attr2.numaAttr.numaNodes = 0b00110001;
-    attr.strategyAttr.remoteNrPagesAfterMigrate[0][0] = 100;
-    attr2.strategyAttr.remoteNrPagesAfterMigrate[0][1] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr));
+    attr.numaAttr.numaNodes = BmFromWord(0b00110001);
+    ASSERT_EQ(0, InitProcessAttrArrays(&attr2));
+    attr2.numaAttr.numaNodes = BmFromWord(0b00110001);
+    NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4) = 100;
+    NM_AT(attr2.strategyAttr.remoteNrPagesAfterMigrate, 0, 5) = 100;
 
     struct MigrateMsg mMsg = {};
     mMsg.cnt = 2;
@@ -1650,13 +1659,17 @@ TEST_F(MigrationTest, TestUpdateMigResultEight)
 
     ProcessManager manager = {};
     manager.nrLocalNuma = 4;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     PidSlotAdd(&manager, &attr2);
-    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots)); PidSlotAdd(&g_processManager, &attr);
+    memset(&g_processManager.slots, 0, sizeof(g_processManager.slots));
+    PidSlotAdd(&g_processManager, &attr);
     PidSlotAdd(&g_processManager, &attr2);
     UpdateMigResult(&mMsg, &manager);
-    EXPECT_EQ(199, attr.strategyAttr.remoteNrPagesAfterMigrate[0][0]);
-    EXPECT_EQ(99, attr2.strategyAttr.remoteNrPagesAfterMigrate[0][1]);
+    EXPECT_EQ(199, NM_AT(attr.strategyAttr.remoteNrPagesAfterMigrate, 0, 4));
+    EXPECT_EQ(99, NM_AT(attr2.strategyAttr.remoteNrPagesAfterMigrate, 0, 5));
+    FreeProcessAttrArrays(&attr);
+    FreeProcessAttrArrays(&attr2);
 }
 
 extern "C" void MigrationUpdateMigrateModeAndScanCpu(void);
@@ -1668,7 +1681,6 @@ extern "C" void SetRemoteScanModeChanged(bool val);
 extern "C" void IoctlSetRemoteScanMode(uint32_t mode);
 TEST_F(MigrationTest, TestUpdateMigrateModeAndScanCpuMigrateModeChanged)
 {
-    MOCKER(GetMigrateModeEnableConfig).stubs().will(returnValue(true));
     MOCKER(GetMigrateModeChanged).stubs().will(returnValue(true));
     MOCKER(GetMigrateModeConfig).stubs().will(returnValue((uint32_t)2));
     MOCKER(IoctlUpdateUbDmaAvail).stubs().will(ignoreReturnValue());
@@ -1681,7 +1693,6 @@ TEST_F(MigrationTest, TestUpdateMigrateModeAndScanCpuMigrateModeChanged)
 
 TEST_F(MigrationTest, TestUpdateMigrateModeAndScanCpuScanCpuChanged)
 {
-    MOCKER(GetMigrateModeEnableConfig).stubs().will(returnValue(false));
     MOCKER(GetScanCpuChanged).stubs().will(returnValue(true));
     MOCKER(GetScanCpuMinConfig).stubs().will(returnValue((uint32_t)1));
     MOCKER(GetScanCpuMaxConfig).stubs().will(returnValue((uint32_t)3));
@@ -1694,7 +1705,6 @@ TEST_F(MigrationTest, TestUpdateMigrateModeAndScanCpuScanCpuChanged)
 
 TEST_F(MigrationTest, TestUpdateMigrateModeAndScanCpuRemoteScanModeChanged)
 {
-    MOCKER(GetMigrateModeEnableConfig).stubs().will(returnValue(false));
     MOCKER(GetScanCpuChanged).stubs().will(returnValue(false));
     MOCKER(GetRemoteScanModeChanged).stubs().will(returnValue(true));
     MOCKER(GetRemoteScanModeConfig).stubs().will(returnValue((uint32_t)2));
@@ -1706,7 +1716,6 @@ TEST_F(MigrationTest, TestUpdateMigrateModeAndScanCpuRemoteScanModeChanged)
 
 TEST_F(MigrationTest, TestUpdateMigrateModeAndScanCpuNoChange)
 {
-    MOCKER(GetMigrateModeEnableConfig).stubs().will(returnValue(true));
     MOCKER(GetMigrateModeChanged).stubs().will(returnValue(false));
     MOCKER(GetScanCpuChanged).stubs().will(returnValue(false));
     MOCKER(GetRemoteScanModeChanged).stubs().will(returnValue(false));
@@ -1714,48 +1723,98 @@ TEST_F(MigrationTest, TestUpdateMigrateModeAndScanCpuNoChange)
     MigrationUpdateMigrateModeAndScanCpu();
 }
 
+extern "C" bool GetSwapEnableChanged(void);
+extern "C" bool GetL3ColdThresholdChanged(void);
+extern "C" bool GetSwapEnableConfig(void);
+extern "C" uint32_t GetL3ColdThresholdConfig(void);
+extern "C" bool GetHugetlbSwapSupported(void);
+extern "C" void SetSwapEnableChanged(bool val);
+extern "C" void SetL3ColdThresholdChanged(bool val);
+extern "C" void IoctlSetSwapConfig(uint32_t enable, uint32_t l3ColdThreshold, uint32_t hugetlbSwap);
+
+TEST_F(MigrationTest, TestUpdateMigrateModeAndScanCpuSwapOffStillDelivered)
+{
+    MOCKER(GetMigrateModeChanged).stubs().will(returnValue(false));
+    MOCKER(GetScanCpuChanged).stubs().will(returnValue(false));
+    MOCKER(GetRemoteScanModeChanged).stubs().will(returnValue(false));
+    MOCKER(GetSwapEnableChanged).stubs().will(returnValue(true));
+    MOCKER(GetL3ColdThresholdChanged).stubs().will(returnValue(true));
+    MOCKER(GetSwapEnableConfig).stubs().will(returnValue(false));
+    MOCKER(GetL3ColdThresholdConfig).stubs().will(returnValue((uint32_t)30));
+    MOCKER(GetHugetlbSwapSupported).stubs().will(returnValue(false));
+    // switch-off must still reach the kernel: set_swap_enable(0) purges
+    // the staged cold pages, and swap_enable outlives the daemon
+    MOCKER(IoctlSetSwapConfig)
+        .expects(once())
+        .with(eq((uint32_t)0), eq((uint32_t)30), eq((uint32_t)0));
+    MOCKER(SetSwapEnableChanged).stubs().will(ignoreReturnValue());
+    MOCKER(SetL3ColdThresholdChanged).stubs().will(ignoreReturnValue());
+
+    MigrationUpdateMigrateModeAndScanCpu();
+}
+
 extern "C" int MigrateRemoteNuma(struct ProcessManager *manager, struct MigrateNumaIoctlMsg *msg);
+TEST_F(MigrationTest, TestMigrateRemoteNumaOne)
+{
+    struct ProcessManager manager;
+    struct MigrateNumaIoctlMsg msg = {.srcNid = 4, .destNid = 5, .count = 1, .memids = {1}};
+    MOCKER(reinterpret_cast<int (*)(int, unsigned long, void *)>(ioctl)).stubs().will(returnValue(-ENOMEM));
+    int ret = MigrateRemoteNuma(&manager, &msg);
+    EXPECT_EQ(-ENOMEM, ret);
+}
+
 TEST_F(MigrationTest, TestApplyUbBwStopThresholdZero)
 {
     ProcessAttr current = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.ubBwMonitor.ubBwThreshold = 0;
     manager.ubBwMonitor.currentFluxRet = 0;
-    current.strategyAttr.nrMigratePages[0][1] = 100;
-    current.strategyAttr.nrMigratePages[1][0] = 200;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&current));
+    NM_AT(current.strategyAttr.nrMigratePages, 0, 1) = 100;
+    NM_AT(current.strategyAttr.nrMigratePages, 1, 0) = 200;
 
     ApplyUbBwStop(&current, &manager);
-    EXPECT_EQ(100, current.strategyAttr.nrMigratePages[0][1]);
-    EXPECT_EQ(200, current.strategyAttr.nrMigratePages[1][0]);
+    EXPECT_EQ(100, NM_AT(current.strategyAttr.nrMigratePages, 0, 1));
+    EXPECT_EQ(200, NM_AT(current.strategyAttr.nrMigratePages, 1, 0));
+    FreeProcessAttrArrays(&current);
 }
 
 TEST_F(MigrationTest, TestApplyUbBwStopFluxRetFailed)
 {
     ProcessAttr current = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.ubBwMonitor.ubBwThreshold = 1000;
     manager.ubBwMonitor.currentFluxRet = -1;
-    current.strategyAttr.nrMigratePages[0][1] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&current));
+    NM_AT(current.strategyAttr.nrMigratePages, 0, 1) = 100;
 
     ApplyUbBwStop(&current, &manager);
-    EXPECT_EQ(100, current.strategyAttr.nrMigratePages[0][1]);
+    EXPECT_EQ(100, NM_AT(current.strategyAttr.nrMigratePages, 0, 1));
+    FreeProcessAttrArrays(&current);
 }
 
 TEST_F(MigrationTest, TestApplyUbBwStopBwExceedThreshold)
 {
     ProcessAttr current = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.ubBwMonitor.ubBwThreshold = 500;
     manager.ubBwMonitor.currentFluxRet = 0;
     manager.ubBwMonitor.currentFluxMb.len = 1;
     manager.ubBwMonitor.currentFluxMb.flux[0].numaId = 2;
     manager.ubBwMonitor.currentFluxMb.flux[0].readMb = 300;
     manager.ubBwMonitor.currentFluxMb.flux[0].writeMb = 300;
-    current.strategyAttr.nrMigratePages[0][2] = 100;
-    current.strategyAttr.nrMigratePages[2][0] = 200;
-    current.strategyAttr.nrMigratePages[1][2] = 50;
-    current.strategyAttr.nrMigratePages[2][1] = 60;
-    current.strategyAttr.nrMigratePages[0][1] = 300;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&current));
+    NM_AT(current.strategyAttr.nrMigratePages, 0, 2) = 100;
+    NM_AT(current.strategyAttr.nrMigratePages, 2, 0) = 200;
+    NM_AT(current.strategyAttr.nrMigratePages, 1, 2) = 50;
+    NM_AT(current.strategyAttr.nrMigratePages, 2, 1) = 60;
+    NM_AT(current.strategyAttr.nrMigratePages, 0, 1) = 300;
 
     ApplyUbBwStop(&current, &manager);
     /* ApplyUbBwStop only sets ubBwRestrict flag; nrMigratePages cleared by strategy layer */
@@ -1767,24 +1826,29 @@ TEST_F(MigrationTest, TestApplyUbBwStopBwExceedThreshold)
 TEST_F(MigrationTest, TestApplyUbBwStopBwBelowThreshold)
 {
     ProcessAttr current = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.ubBwMonitor.ubBwThreshold = 1000;
     manager.ubBwMonitor.currentFluxRet = 0;
     manager.ubBwMonitor.currentFluxMb.len = 1;
     manager.ubBwMonitor.currentFluxMb.flux[0].numaId = 2;
     manager.ubBwMonitor.currentFluxMb.flux[0].readMb = 300;
     manager.ubBwMonitor.currentFluxMb.flux[0].writeMb = 300;
-    current.strategyAttr.nrMigratePages[0][2] = 100;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&current));
+    NM_AT(current.strategyAttr.nrMigratePages, 0, 2) = 100;
 
     ApplyUbBwStop(&current, &manager);
-    EXPECT_EQ(100, current.strategyAttr.nrMigratePages[0][2]);
+    EXPECT_EQ(100, NM_AT(current.strategyAttr.nrMigratePages, 0, 2));
     EXPECT_EQ(UB_BW_NORMAL, current.strategyAttr.ubBwRestrict[2]);
+    FreeProcessAttrArrays(&current);
 }
 
 TEST_F(MigrationTest, TestApplyUbBwStopMultipleNumaMixed)
 {
     ProcessAttr current = {};
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.ubBwMonitor.ubBwThreshold = 500;
     manager.ubBwMonitor.currentFluxRet = 0;
     manager.ubBwMonitor.currentFluxMb.len = 2;
@@ -1794,15 +1858,18 @@ TEST_F(MigrationTest, TestApplyUbBwStopMultipleNumaMixed)
     manager.ubBwMonitor.currentFluxMb.flux[1].numaId = 3;
     manager.ubBwMonitor.currentFluxMb.flux[1].readMb = 100;
     manager.ubBwMonitor.currentFluxMb.flux[1].writeMb = 100;
-    current.strategyAttr.nrMigratePages[0][1] = 100;
-    current.strategyAttr.nrMigratePages[1][0] = 200;
-    current.strategyAttr.nrMigratePages[0][3] = 50;
-    current.strategyAttr.nrMigratePages[3][0] = 60;
+    MOCKER(GetNrLocalNuma).stubs().will(returnValue(4));
+    ASSERT_EQ(0, InitProcessAttrArrays(&current));
+    NM_AT(current.strategyAttr.nrMigratePages, 0, 1) = 100;
+    NM_AT(current.strategyAttr.nrMigratePages, 1, 0) = 200;
+    NM_AT(current.strategyAttr.nrMigratePages, 0, 3) = 50;
+    NM_AT(current.strategyAttr.nrMigratePages, 3, 0) = 60;
 
     ApplyUbBwStop(&current, &manager);
     /* ApplyUbBwStop only sets ubBwRestrict flag; nrMigratePages cleared by strategy layer */
     EXPECT_EQ(UB_BW_SWAP_STOP, current.strategyAttr.ubBwRestrict[1]);
     EXPECT_EQ(UB_BW_NORMAL, current.strategyAttr.ubBwRestrict[3]);
+    FreeProcessAttrArrays(&current);
 }
 
 TEST_F(MigrationTest, TestBuildMigrationMsgL2NodeCriticalErr)
@@ -1810,7 +1877,7 @@ TEST_F(MigrationTest, TestBuildMigrationMsgL2NodeCriticalErr)
     int ret;
     uint64_t pages;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
     struct MigrateMsg mMsg;
     ActcData actc = {};
     process.scanAttr.actcData[0] = &actc;
@@ -1831,7 +1898,7 @@ TEST_F(MigrationTest, TestBuildMigrationMsgL2NodeNotCriticalNotForbidden)
     int ret;
     uint64_t pages;
     ProcessAttr process = {};
-    process.numaAttr.numaNodes = 0b00010001;
+    process.numaAttr.numaNodes = BmFromWord(0b00010001);
     struct MigrateMsg mMsg;
     ActcData actc = {};
     process.scanAttr.actcData[0] = &actc;
