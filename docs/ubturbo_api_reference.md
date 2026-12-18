@@ -13,13 +13,13 @@ UBTurbo 对外接口分为四类：IPC 通信（客户端调用 / 服务端注�
 
 | 头文件 | 安装路径 | 所属库 | 用途 |
 | :--- | :--- | :--- | :--- |
-| turbo_def.h | /usr/include | libubturbo_client.so / 框架内部 | 公共数据类型与 IPC 错误码 |
-| turbo_ipc_client.h | /usr/include | /usr/lib64/libubturbo_client.so | 外部进程调用 IPC |
-| turbo_ipc_server.h | /usr/include | 守护进程内部 | 插件注册/注销 IPC 回调 |
-| turbo_conf.h | /usr/include | 守护进程内部 | 插件读取配置 |
-| turbo_logger.h | /usr/include | 守护进程内部 | 模块日志输出 |
+| turbo_def.h | /usr/include/ubturbo/（ubturbo-devel 包） | libubturbo_client.so / 框架内部 | 公共数据类型与 IPC 错误码 |
+| turbo_ipc_client.h | /usr/include/ubturbo/（ubturbo-devel 包） | /usr/lib64/libubturbo_client.so | 外部进程调用 IPC |
+| turbo_ipc_server.h | 不随包安装，随插件源码引入 | 守护进程内部 | 插件注册/注销 IPC 回调 |
+| turbo_conf.h | 不随包安装，随插件源码引入 | 守护进程内部 | 插件读取配置 |
+| turbo_logger.h | 不随包安装，随插件源码引入 | 守护进程内部 | 模块日志输出 |
 
-外部进程仅需链接 libubturbo_client.so 并包含 turbo_ipc_client.h；插件开发者随插件源码引入其余头文件。
+外部进程安装 ubturbo-devel 包、链接 libubturbo_client.so 并包含 turbo_ipc_client.h 即可。守护进程内部头文件的符号仅由 ub_turbo_exec 导出给进程内插件，不随 devel 包发布；插件开发者随插件源码引入这些头文件。
 
 ## UBTurboGetUInt32: 获取指定的uint32类型配置项
 

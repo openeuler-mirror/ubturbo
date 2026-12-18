@@ -1,5 +1,5 @@
 %global version    1.0.0
-%global release_version 23
+%global release_version 24
 %global __strip /bin/true
 
 # Kernel used to build the prebuilt (-kmod) modules. Prefer the running
@@ -211,9 +211,11 @@ Summary: ubturbo development headers
 Requires: ubturbo = %{version}-%{release}
 
 %description devel
-This package contains the ubturbo framework development headers for
-building external consumers of the ubturbo client SDK and the rmrs /
-ucache / smap plugin interfaces.
+This package contains the ubturbo client SDK development headers for
+building external consumers of libubturbo_client.so, including the
+rmrs / ucache / smap client interface data contracts. Daemon-internal
+headers (config / IPC server / logger) are not part of the public SDK
+and are not shipped here.
 
 # Prebuilt vs DKMS packages are mutually exclusive (both install modules
 # for the same module family)
@@ -394,16 +396,17 @@ install -m 0600 %{_builddir}/%{build_subdir}/plugins/ucache/cmake-build-release/
     ${RPM_BUILD_ROOT}%{ubturbo_conf_dir}/
 
 # ─── devel subpackage ───
+# Only client SDK headers are shipped: their symbols live in
+# libubturbo_client.so (or are pure data contracts). turbo_serialize.h
+# is kept as the header-only IPC payload (de)serialization contract.
+# Daemon-internal headers (turbo_conf.h / turbo_ipc_server.h /
+# turbo_logger.h, symbols exported only by ub_turbo_exec for in-process
+# plugins) are intentionally NOT exposed here; plugin developers take
+# them from the plugin source tree instead.
 mkdir -p -m 0755 ${RPM_BUILD_ROOT}%{ubturbo_include_dir}
-install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_conf.h \
-    ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
 install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_def.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
 install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_ipc_client.h \
-    ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
-install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_ipc_server.h \
-    ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
-install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_logger.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
 install -m 0644 %{_builddir}/%{build_subdir}/src/sdk/include/turbo_serialize.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
@@ -477,11 +480,8 @@ rm -rf ${RPM_BUILD_ROOT}
 
 %files devel
 %attr(0755,root,root) %dir %{ubturbo_include_dir}
-%attr(0644,root,root) %{ubturbo_include_dir}/turbo_conf.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_def.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_ipc_client.h
-%attr(0644,root,root) %{ubturbo_include_dir}/turbo_ipc_server.h
-%attr(0644,root,root) %{ubturbo_include_dir}/turbo_logger.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_serialize.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_rmrs_interface.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_ucache_interface.h
