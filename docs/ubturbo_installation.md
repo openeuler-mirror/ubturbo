@@ -146,12 +146,14 @@ sudo modprobe -r smap
 
 | 子包 | 内容 | 说明 |
 | ---- | ---- | ---- |
-| `ubturbo-devel` | `turbo_def.h`、`turbo_ipc_client.h`、`turbo_serialize.h` | 核心客户端 SDK 头，依赖主框架包 |
+| `ubturbo-devel` | `turbo_def.h`、`turbo_ipc_client.h`、`turbo_serialize.h`、`turbo_conf.h`、`turbo_ipc_server.h`、`turbo_logger.h` | 核心客户端 SDK 头 + 守护进程内部头（进程内插件开发用），依赖主框架包 |
 | `ubturbo-rmrs-devel` | `turbo_rmrs_interface.h` | rmrs 客户端接口数据契约 |
 | `ubturbo-ucache-devel` | `turbo_ucache_interface.h` | ucache 客户端接口数据契约 |
 | `ubturbo-smap-devel` | `smap_interface.h` | smap 客户端 IPC 消息契约 |
 
 三个插件 devel 子包均依赖同版本 `ubturbo-devel`；ubdma 无对外客户端头文件，不提供 devel 子包。
+其中 `turbo_conf.h` / `turbo_ipc_server.h` / `turbo_logger.h` 面向进程内插件开发：符号仅由
+`ub_turbo_exec` 导出，插件在 dlopen 时从宿主解析，须与守护进程同版本构建，不用于外部客户端链接。
 外部进程只需安装 `ubturbo-devel` 并链接 `libubturbo_client.so`；调用插件接口时按需补装对应插件
 devel 子包：
 

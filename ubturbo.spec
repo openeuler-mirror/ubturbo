@@ -211,9 +211,11 @@ Summary: ubturbo development headers
 Requires: ubturbo = %{version}-%{release}
 
 %description devel
-This package contains the ubturbo client SDK core development headers
-for building external consumers of libubturbo_client.so. Plugin-specific
-client interface data contracts ship in the per-plugin devel subpackages
+This package contains the ubturbo development headers: the client SDK
+headers for building external consumers of libubturbo_client.so, and the
+daemon-internal headers (config / IPC server / logger) for building
+in-process plugins loaded by ub_turbo_exec. Plugin-specific client
+interface data contracts ship in the per-plugin devel subpackages
 (ubturbo-smap-devel / ubturbo-rmrs-devel / ubturbo-ucache-devel).
 
 %package smap-devel
@@ -422,20 +424,26 @@ install -m 0600 %{_builddir}/%{build_subdir}/plugins/ucache/cmake-build-release/
     ${RPM_BUILD_ROOT}%{ubturbo_conf_dir}/
 
 # ─── devel subpackages ───
-# Only client SDK headers are shipped: their symbols live in
-# libubturbo_client.so (or are pure data contracts). turbo_serialize.h
-# is kept as the header-only IPC payload (de)serialization contract.
+# Client SDK headers: their symbols live in libubturbo_client.so (or are
+# pure data contracts). turbo_serialize.h is kept as the header-only IPC
+# payload (de)serialization contract.
 # Daemon-internal headers (turbo_conf.h / turbo_ipc_server.h /
-# turbo_logger.h, symbols exported only by ub_turbo_exec for in-process
-# plugins) are intentionally NOT exposed here; plugin developers take
-# them from the plugin source tree instead.
+# turbo_logger.h) are shipped for in-process plugin development: their
+# symbols are exported only by ub_turbo_exec (-Wl,-E) and resolved at
+# dlopen time, so plugins must be built against the same daemon version.
 # Core SDK headers -> ubturbo-devel (owns the include dir); per-plugin
 # interface contracts -> ubturbo-<plugin>-devel. ubdma has no public
 # client header, hence no ubdma-devel subpackage.
 mkdir -p -m 0755 ${RPM_BUILD_ROOT}%{ubturbo_include_dir}
+install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_conf.h \
+    ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
 install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_def.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
 install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_ipc_client.h \
+    ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
+install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_ipc_server.h \
+    ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
+install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_logger.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
 install -m 0644 %{_builddir}/%{build_subdir}/src/sdk/include/turbo_serialize.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
@@ -512,8 +520,11 @@ rm -rf ${RPM_BUILD_ROOT}
 
 %files devel
 %attr(0755,root,root) %dir %{ubturbo_include_dir}
+%attr(0644,root,root) %{ubturbo_include_dir}/turbo_conf.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_def.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_ipc_client.h
+%attr(0644,root,root) %{ubturbo_include_dir}/turbo_ipc_server.h
+%attr(0644,root,root) %{ubturbo_include_dir}/turbo_logger.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_serialize.h
 
 %files smap-devel
