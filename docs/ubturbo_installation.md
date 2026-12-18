@@ -140,6 +140,25 @@ sudo modprobe smap
 sudo modprobe -r smap
 ```
 
+## 安装开发头文件（devel 子包）
+
+开发头文件按归属拆分为独立子包，均安装至 `/usr/include/ubturbo/`：
+
+| 子包 | 内容 | 说明 |
+| ---- | ---- | ---- |
+| `ubturbo-devel` | `turbo_def.h`、`turbo_ipc_client.h`、`turbo_serialize.h` | 核心客户端 SDK 头，依赖主框架包 |
+| `ubturbo-rmrs-devel` | `turbo_rmrs_interface.h` | rmrs 客户端接口数据契约 |
+| `ubturbo-ucache-devel` | `turbo_ucache_interface.h` | ucache 客户端接口数据契约 |
+| `ubturbo-smap-devel` | `smap_interface.h` | smap 客户端 IPC 消息契约 |
+
+三个插件 devel 子包均依赖同版本 `ubturbo-devel`；ubdma 无对外客户端头文件，不提供 devel 子包。
+外部进程只需安装 `ubturbo-devel` 并链接 `libubturbo_client.so`；调用插件接口时按需补装对应插件
+devel 子包：
+
+```bash
+sudo dnf install -y ubturbo-devel ubturbo-rmrs-devel
+```
+
 ## 关闭冲突的内存管理机制
 
 启动 SMAP 前必须关闭 Linux 的 NUMA Balance：

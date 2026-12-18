@@ -22,7 +22,9 @@ aarch64 openEuler 上受支持，因为顶层 CMake 会读取 `/etc/openEuler-re
 
 ## 外部进程调用
 
-外部程序包含 `turbo_ipc_client.h` 和 `turbo_def.h`，链接 `libubturbo_client.so`。调用流程：
+外部程序包含 `turbo_ipc_client.h` 和 `turbo_def.h`，链接 `libubturbo_client.so`。RPM 安装场景下
+这些头文件来自 `ubturbo-devel` 包（`/usr/include/ubturbo/`），插件接口契约头由对应的
+`ubturbo-rmrs-devel` / `ubturbo-ucache-devel` / `ubturbo-smap-devel` 子包提供。调用流程：
 
 1. 使用 `SetIpcTimeLimit` 设置本进程的 IPC 超时时间（如需覆盖默认值）。
 2. 将请求数据放入 `TurboByteBuffer`。
