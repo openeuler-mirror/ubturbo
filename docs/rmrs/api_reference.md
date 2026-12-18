@@ -692,8 +692,9 @@ int main()
 
 ### 接口边界
 
-RMRS 客户端接口声明在 `src/sdk/turbo_rmrs_interface.h`，位于 `turbo::rmrs` 命名空间。接口参数包含
-STL 容器和 C++ 类，因此只面向与发布件 ABI 兼容的 C++ 调用方。
+RMRS 客户端接口声明在 `src/sdk/turbo_rmrs_interface.h`，位于 `turbo::rmrs` 命名空间。RPM 安装
+场景下该头文件由 `ubturbo-rmrs-devel` 包安装至 `/usr/include/ubturbo/`（依赖同版本
+`ubturbo-devel`）。接口参数包含 STL 容器和 C++ 类，因此只面向与发布件 ABI 兼容的 C++ 调用方。
 
 接口返回值首先表示 IPC 调用、handler 返回和响应反序列化是否成功。常见 IPC 错误码为 1–6，分别
 对应通用错误、socket 创建失败、连接失败、服务不存在、handler 失败和响应无效。返回 `0` 不一定

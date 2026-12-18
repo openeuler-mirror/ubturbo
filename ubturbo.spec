@@ -1,5 +1,5 @@
 %global version    1.0.0
-%global release_version 23
+%global release_version 24
 %global __strip /bin/true
 
 # Kernel used to build the prebuilt (-kmod) modules. Prefer the running
@@ -211,9 +211,39 @@ Summary: ubturbo development headers
 Requires: ubturbo = %{version}-%{release}
 
 %description devel
-This package contains the ubturbo framework development headers for
-building external consumers of the ubturbo client SDK and the rmrs /
-ucache / smap plugin interfaces.
+This package contains the ubturbo development headers: the client SDK
+headers for building external consumers of libubturbo_client.so, and the
+daemon-internal headers (config / IPC server / logger) for building
+in-process plugins loaded by ub_turbo_exec. Plugin-specific client
+interface data contracts ship in the per-plugin devel subpackages
+(ubturbo-smap-devel / ubturbo-rmrs-devel / ubturbo-ucache-devel).
+
+%package smap-devel
+Summary: ubturbo SMAP client interface development headers
+Requires: ubturbo-devel = %{version}-%{release}
+
+%description smap-devel
+This package contains the SMAP client interface data contract header
+(smap_interface.h) for building external consumers of the SMAP client
+API exposed by libubturbo_client.so.
+
+%package rmrs-devel
+Summary: ubturbo rmrs client interface development headers
+Requires: ubturbo-devel = %{version}-%{release}
+
+%description rmrs-devel
+This package contains the rmrs client interface data contract header
+(turbo_rmrs_interface.h) for building external consumers of the rmrs
+client API exposed by libubturbo_client.so.
+
+%package ucache-devel
+Summary: ubturbo ucache client interface development headers
+Requires: ubturbo-devel = %{version}-%{release}
+
+%description ucache-devel
+This package contains the ucache client interface data contract header
+(turbo_ucache_interface.h) for building external consumers of the ucache
+client API exposed by libubturbo_client.so.
 
 # Prebuilt vs DKMS packages are mutually exclusive (both install modules
 # for the same module family)
@@ -393,7 +423,17 @@ ln -s libucache_os_turbo_plugin.so.1 \
 install -m 0600 %{_builddir}/%{build_subdir}/plugins/ucache/cmake-build-release/conf/plugin_turbo_ucache.conf \
     ${RPM_BUILD_ROOT}%{ubturbo_conf_dir}/
 
-# ─── devel subpackage ───
+# ─── devel subpackages ───
+# Client SDK headers: their symbols live in libubturbo_client.so (or are
+# pure data contracts). turbo_serialize.h is kept as the header-only IPC
+# payload (de)serialization contract.
+# Daemon-internal headers (turbo_conf.h / turbo_ipc_server.h /
+# turbo_logger.h) are shipped for in-process plugin development: their
+# symbols are exported only by ub_turbo_exec (-Wl,-E) and resolved at
+# dlopen time, so plugins must be built against the same daemon version.
+# Core SDK headers -> ubturbo-devel (owns the include dir); per-plugin
+# interface contracts -> ubturbo-<plugin>-devel. ubdma has no public
+# client header, hence no ubdma-devel subpackage.
 mkdir -p -m 0755 ${RPM_BUILD_ROOT}%{ubturbo_include_dir}
 install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_conf.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
@@ -407,11 +447,14 @@ install -m 0644 %{_builddir}/%{build_subdir}/include/turbo_logger.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
 install -m 0644 %{_builddir}/%{build_subdir}/src/sdk/include/turbo_serialize.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
+# smap-devel
+install -m 0644 %{_builddir}/%{build_subdir}/src/smap/smap_interface.h \
+    ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
+# rmrs-devel
 install -m 0644 %{_builddir}/%{build_subdir}/src/sdk/turbo_rmrs_interface.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
+# ucache-devel
 install -m 0644 %{_builddir}/%{build_subdir}/src/sdk/turbo_ucache_interface.h \
-    ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
-install -m 0644 %{_builddir}/%{build_subdir}/src/smap/smap_interface.h \
     ${RPM_BUILD_ROOT}%{ubturbo_include_dir}/
 
 %clean
@@ -483,9 +526,15 @@ rm -rf ${RPM_BUILD_ROOT}
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_ipc_server.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_logger.h
 %attr(0644,root,root) %{ubturbo_include_dir}/turbo_serialize.h
-%attr(0644,root,root) %{ubturbo_include_dir}/turbo_rmrs_interface.h
-%attr(0644,root,root) %{ubturbo_include_dir}/turbo_ucache_interface.h
+
+%files smap-devel
 %attr(0644,root,root) %{ubturbo_include_dir}/smap_interface.h
+
+%files rmrs-devel
+%attr(0644,root,root) %{ubturbo_include_dir}/turbo_rmrs_interface.h
+
+%files ucache-devel
+%attr(0644,root,root) %{ubturbo_include_dir}/turbo_ucache_interface.h
 
 # ─── Main package ubturbo ───
 %pre

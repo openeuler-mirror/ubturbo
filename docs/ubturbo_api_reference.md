@@ -13,13 +13,17 @@ UBTurbo 对外接口分为四类：IPC 通信（客户端调用 / 服务端注�
 
 | 头文件 | 安装路径 | 所属库 | 用途 |
 | :--- | :--- | :--- | :--- |
-| turbo_def.h | /usr/include | libubturbo_client.so / 框架内部 | 公共数据类型与 IPC 错误码 |
-| turbo_ipc_client.h | /usr/include | /usr/lib64/libubturbo_client.so | 外部进程调用 IPC |
-| turbo_ipc_server.h | /usr/include | 守护进程内部 | 插件注册/注销 IPC 回调 |
-| turbo_conf.h | /usr/include | 守护进程内部 | 插件读取配置 |
-| turbo_logger.h | /usr/include | 守护进程内部 | 模块日志输出 |
+| turbo_def.h | /usr/include/ubturbo/（ubturbo-devel 包） | libubturbo_client.so / 框架内部 | 公共数据类型与 IPC 错误码 |
+| turbo_ipc_client.h | /usr/include/ubturbo/（ubturbo-devel 包） | /usr/lib64/libubturbo_client.so | 外部进程调用 IPC |
+| turbo_serialize.h | /usr/include/ubturbo/（ubturbo-devel 包） | 纯头文件（IPC 载荷序列化契约） | IPC 请求/响应的 (反)序列化 |
+| turbo_rmrs_interface.h | /usr/include/ubturbo/（ubturbo-rmrs-devel 包） | /usr/lib64/libubturbo_client.so | rmrs 客户端接口数据契约 |
+| turbo_ucache_interface.h | /usr/include/ubturbo/（ubturbo-ucache-devel 包） | /usr/lib64/libubturbo_client.so | ucache 客户端接口数据契约 |
+| smap_interface.h | /usr/include/ubturbo/（ubturbo-smap-devel 包） | /usr/lib64/libubturbo_client.so | smap 客户端 IPC 消息契约（非 libsmap.so 用户 API 头） |
+| turbo_ipc_server.h | /usr/include/ubturbo/（ubturbo-devel 包） | 守护进程内部（ub_turbo_exec 导出） | 插件注册/注销 IPC 回调 |
+| turbo_conf.h | /usr/include/ubturbo/（ubturbo-devel 包） | 守护进程内部（ub_turbo_exec 导出） | 插件读取配置 |
+| turbo_logger.h | /usr/include/ubturbo/（ubturbo-devel 包） | 守护进程内部（ub_turbo_exec 导出） | 模块日志输出 |
 
-外部进程仅需链接 libubturbo_client.so 并包含 turbo_ipc_client.h；插件开发者随插件源码引入其余头文件。
+外部进程安装 ubturbo-devel 包、链接 libubturbo_client.so 并包含 turbo_ipc_client.h 即可；调用插件接口时按需补装对应的 ubturbo-rmrs-devel / ubturbo-ucache-devel / ubturbo-smap-devel，三者均依赖同版本 ubturbo-devel。ubdma 无对外客户端头文件，不提供 devel 子包。守护进程内部头文件（turbo_conf.h / turbo_ipc_server.h / turbo_logger.h）同样随 ubturbo-devel 发布，供进程内插件开发使用：其符号仅由 ub_turbo_exec 导出（-Wl,-E），插件 .so 在 dlopen 时从宿主解析，不链接 libubturbo_client.so，且必须与守护进程同版本构建。
 
 ## UBTurboGetUInt32: 获取指定的uint32类型配置项
 
