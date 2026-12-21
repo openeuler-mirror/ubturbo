@@ -60,6 +60,9 @@ SET(GTEST_CMAKE_ARGS
 EXTERNALPROJECT_ADD(gtest
   SOURCE_DIR ${GTEST_SOURCE_DIR}
   CMAKE_ARGS ${GTEST_CMAKE_ARGS}
+  # googletest 的 internal_utils.cmake 对 Debug 构建加 "d" 后缀（libgtestd.a），
+  # 与 TARGET_GTEST 的链接名 libgtest.a 不符；测试依赖统一用 Release 构建
+  -DCMAKE_BUILD_TYPE=Release
   DOWNLOAD_COMMAND ${GTEST_DOWNLOAD_COMMAND}
   LOG_DOWNLOAD On
   LOG_CONFIGURE On

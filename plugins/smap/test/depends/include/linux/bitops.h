@@ -22,9 +22,16 @@
 
 #define __set_bit(nr, addr)		bitop(___set_bit, nr, addr)
 
+#define clear_bit(nr, addr)		bitop(___clear_bit, nr, addr)
+
 static void ___set_bit(long nr, volatile unsigned long *addr)
 {
 	addr[nr / __BITS_PER_LONG] |= 1UL << (nr % __BITS_PER_LONG);
+}
+
+static void ___clear_bit(long nr, volatile unsigned long *addr)
+{
+	addr[nr / __BITS_PER_LONG] &= ~(1UL << (nr % __BITS_PER_LONG));
 }
 
 #define CLOCK_MONOTONIC 1

@@ -8,8 +8,10 @@
 
 #include <linux/mm_types.h>
 #include <linux/pfn.h>
+#include <linux/bitops.h>
 
 #define PageReserved(p) 0
+#define PageTail(p) 0
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,8 +63,9 @@ static inline bool folio_test_swapcache(struct folio *folio)
     return false;
 }
 
-static inline void folio_set_young(struct folio *folio)
+static inline bool folio_test_lru(struct folio *folio)
 {
+	return folio && test_bit(2, &folio->flags);
 }
 
 static inline bool folio_test_lru(struct folio *folio)

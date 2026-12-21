@@ -648,8 +648,8 @@ static void ham_actc_data_add(int pid, phys_addr_t paddr, u32 page_size)
 	}
 	spin_unlock(&ham_lock);
 }
-
-static int hva_to_hpa_ham(struct kvm *kvm, u64 host_va, pid_t pid)
+static int hva_to_hpa_ham(struct kvm *kvm, u64 host_va, struct access_pid *ap,
+			  bool is_young)
 {
 	struct hstate *h;
 	struct vm_area_struct *vma;
@@ -658,6 +658,7 @@ static int hva_to_hpa_ham(struct kvm *kvm, u64 host_va, pid_t pid)
 	pte_t *ptep;
 	pte_t pte;
 	phys_addr_t paddr;
+	struct page *page;
 
 	if (!kvm)
 		return -EINVAL;
@@ -686,7 +687,10 @@ static int hva_to_hpa_ham(struct kvm *kvm, u64 host_va, pid_t pid)
 	}
 
 	paddr = PFN_PHYS(pte_pfn(pte));
-	ham_actc_data_add(pid, paddr, g_pagesize_huge);
+	page = pfn_to_online_page(pte_pfn(pte));
+	if (is_young && page)
+		folio_set_young(page_folio(page));
+	ham_actc_data_add(ap->pid, paddr, g_pagesize_huge);
 	return 0;
 }
 
@@ -726,7 +730,7 @@ static int hva_to_hpa(struct kvm *kvm, u64 host_va, struct access_pid *ap,
 	 */
 	if (is_vm_hugetlb_page(vma)) {
 		if (ap->type == HAM_SCAN) {
-			hva_to_hpa_ham(kvm, host_va, ap->pid);
+			hva_to_hpa_ham(kvm, host_va, ap, is_young);
 		} else {
 			ret = hva_to_hpa_hugetlb(kvm, host_va, ap, is_young);
 		}
@@ -1872,13 +1876,39 @@ static inline void smap_flush_tlb_mm(struct mm_struct *mm)
 	dsb(ish);
 }
 
+static inline struct folio *smap_scan_get_folio(phys_addr_t paddr)
+{
+	struct page *page = pfn_to_online_page(PHYS_PFN(paddr));
+	struct folio *folio;
+
+	if (!page)
+		return NULL;
+	folio = page_folio(page);
+	if (!folio_try_get(folio) || !folio_test_lru(folio)) {
+		folio_put(folio);
+		return NULL;
+	}
+	return folio;
+}
+
+/* Caller must read folio_test_idle before calling. */
+static inline void smap_scan_folio_mkold(struct folio *folio, bool hot)
+{
+	if (hot)
+		folio_set_young(folio);
+	folio_set_idle(folio);
+}
+
 static int check_pte_young(pte_t *pte, unsigned long addr, unsigned long next,
 			   struct mm_walk *walk)
 {
 	struct pte_walk *pte_walk = walk->private;
 	pte_t ptent = ptep_get(pte);
 	phys_addr_t paddr = (phys_addr_t)__pte_to_phys(ptent);
-	bool is_young = pte_young(ptent);
+	struct folio *folio;
+	bool was_idle = false;
+	bool is_first_scan;
+	bool is_young;
 
 	if (paddr == 0 || is_swap_pte(ptent) || !pte_present(ptent))
 		return 0;
@@ -1909,6 +1939,11 @@ static int check_pte_young(pte_t *pte, unsigned long addr, unsigned long next,
 		__ptep_test_and_clear_young(NULL, 0, pte);
 #endif
 		pte_walk->flag = true;
+	}
+
+	if (folio) {
+		smap_scan_folio_mkold(folio, is_young);
+		folio_put(folio);
 	}
 
 save_res:
@@ -1991,8 +2026,9 @@ static void process_scan_results(struct pte_walk *pte_walk)
 								  PAGE_SIZE);
 			}
 		}
-		if (ret)
+		if (ret) {
 			continue;
+		}
 		entry->nid = nid;
 		if (entry->hot) {
 			/* Pure HW mode: remote freq comes from hardware only;

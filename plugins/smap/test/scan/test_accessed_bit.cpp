@@ -7,6 +7,7 @@
 #include "mockcpp/mokc.h"
 
 #include <asm/pgtable.h>
+#include <linux/page_idle.h>
 
 #include <linux/hugetlb.h>
 #include <linux/list.h>
@@ -423,17 +424,21 @@ TEST_F(AccessedBitTest, scanKvmMemslotsWithNullKvm)
 
 TEST_F(AccessedBitTest, hva_to_hpa_ham)
 {
-    int ret = hva_to_hpa_ham(nullptr, 0, 0);
+    int ret = hva_to_hpa_ham(nullptr, 0, nullptr, false);
     EXPECT_EQ(-EINVAL, ret);
 
     struct kvm kvm;
     struct vm_area_struct vma;
+    struct access_pid ap;
     pte_t ptep;
     struct ham_tracking_info info;
     u64 paddr1;
     u64 paddr2;
     u16 freq1;
     u16 freq2;
+    memset(&ap, 0, sizeof(ap));
+    ap.pid = 1;
+    ap.cur_times = 0;
     info.pid = 1;
     info.l1_node = 0;
     info.l2_node = 1;
@@ -450,10 +455,10 @@ TEST_F(AccessedBitTest, hva_to_hpa_ham)
     MOCKER(huge_page_size).stubs().will(returnValue(0x200000UL));
     MOCKER(huge_pte_offset).stubs().will(returnValue((pte_t *)&ptep));
     list_add(&info.node, &ham_pid_list);
-    ret = hva_to_hpa_ham(&kvm, 0, 1);
+    ret = hva_to_hpa_ham(&kvm, 0, &ap, true);
     EXPECT_EQ(0, ret);
 
-    ret = hva_to_hpa_ham(&kvm, 0, 1);
+    ret = hva_to_hpa_ham(&kvm, 0, &ap, false);
     EXPECT_EQ(0, ret);
     list_del(&info.node);
     g_pagesize_huge = oldPageSize;
