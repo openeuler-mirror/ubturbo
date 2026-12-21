@@ -1593,7 +1593,7 @@ extern "C" void smap_on_pte_young_cb(u64 gpa, bool is_young, bool pte_valid, voi
 extern "C" void smap_on_hole_cb(u64 gpa_start, u64 gpa_end, void *arg);
 extern "C" int process_memslot_pages(struct kvm *kvm, struct kvm_memory_slot *memslot, struct access_pid *ap,
                                      int page_size, struct smap_statistic_collect *stat);
-extern "C" int add_to_bm_hugepage(u64 vaddr, struct page *page, struct access_pid *ap);
+extern "C" int add_to_bm_hugepage(struct page *page, struct access_pid *ap);
 
 TEST_F(AccessedBitTest, OnPteYoungCbNotYoungNotLastScanning)
 {

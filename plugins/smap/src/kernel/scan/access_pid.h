@@ -67,17 +67,8 @@ struct access_pid_struct {
 };
 extern struct access_pid_struct ap_data;
 
-struct va_segment {
-	u64 base_gfn;
-	u64 start;
-	u64 end;
-	u64 hugepages;
-};
-
 struct vm_mapping_info {
-	u8 nr_segs;
 	u32 vm_size;
-	struct va_segment segs[MAX_NODE_NUM];
 	u8 *priors;
 };
 
@@ -141,6 +132,8 @@ int access_add_statistic_pid(int len, struct access_add_pid_payload *payload,
 int access_add_pid(int len, struct access_add_pid_payload *payload, u32 stride);
 void access_remove_pid(int len, struct access_remove_pid_payload *payload);
 void access_remove_all_pid(void);
+void access_pid_procfs_detach_all(void);
+void access_pid_procfs_attach_all(void);
 void change_ap_type(pid_t pid);
 void clean_last_ap_data(struct access_pid *ap);
 int convert_pos_to_paddr_sorted(pid_t pid, int nid, u64 len, u64 *addr);
@@ -198,12 +191,6 @@ static inline u8 ap_cycle_cold_secs(struct access_pid *ap)
 	ms = ktime_to_ms(ktime_sub(ktime_get(), ap->cycle_start));
 	secs = (ms + 999) / 1000; /* ceil to seconds */
 	return (u8)max_t(u64, 1, min_t(u64, secs, MAX_L3_COLD_THRESHOLD));
-}
-
-static inline void clear_vm_mapping(u8 *priors, u32 len)
-{
-	if (priors)
-		memset(priors, 0xff, len * sizeof(u8));
 }
 
 #endif /* _SRC_ACCESS_PID_H */

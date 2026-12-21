@@ -28,7 +28,6 @@
 #undef pr_fmt
 #define pr_fmt(fmt) "access_pid: " fmt
 
-#define VM_MEMSLOT_PRIOR_THRE (3 * (1 << GB_TO_NORMAL_PAGE_SHIFT))
 #define SCAN_TIMES_NEEDED_BY_NEW_PID 2
 #define DEFAULT_PERIOD_MS 50
 
@@ -314,34 +313,11 @@ static void destroy_access_statistic_pid(struct statistics_tracking_info *elem)
 	kfree(elem);
 }
 
-static void add_kvm_seg(struct vm_mapping_info *info,
-			struct kvm_memory_slot *memslot, u64 gfn_start,
-			u64 gfn_end)
-{
-	int i = info->nr_segs;
-	int shift = __builtin_ctz(g_pagesize_huge);
-
-	if (i >= MAX_NODE_NUM) {
-		pr_warn_ratelimited(
-			"vm mapping segs full(%d), skip memslot base_gfn %llu\n",
-			i, memslot->base_gfn);
-		return;
-	}
-	info->segs[i].base_gfn = memslot->base_gfn + gfn_start;
-	info->segs[i].start =
-		memslot->userspace_addr + (gfn_start << PAGE_SHIFT);
-	info->segs[i].end = memslot->userspace_addr + (gfn_end << PAGE_SHIFT);
-	info->segs[i].hugepages = (info->segs[i].end - info->segs[i].start) >>
-				  shift;
-	info->nr_segs++;
-}
-
 static int scan_kvm_gfn(struct kvm *kvm, struct vm_mapping_info *info)
 {
 	struct kvm_memslots *slots;
-	struct kvm_memory_slot *memslot, *tmp_slot = NULL;
+	struct kvm_memory_slot *memslot;
 	int bkt;
-	u64 gfn_thre = VM_MEMSLOT_PRIOR_THRE;
 
 	if (!kvm || !kvm->arch.mmu.pgt) {
 		pr_err("null kvm or kvm pagetable passed to kvm scan gfn\n");
@@ -359,18 +335,7 @@ static int scan_kvm_gfn(struct kvm *kvm, struct vm_mapping_info *info)
 			continue;
 		if (memslot->base_gfn < (1 << GB_TO_NORMAL_PAGE_SHIFT))
 			continue;
-		if (memslot->base_gfn == (1 << GB_TO_NORMAL_PAGE_SHIFT) &&
-		    memslot->npages > gfn_thre) {
-			tmp_slot = memslot;
-			add_kvm_seg(info, memslot, gfn_thre, memslot->npages);
-		} else {
-			add_kvm_seg(info, memslot, 0, memslot->npages);
-		}
 		info->vm_size += (memslot->npages >> HUGE_TO_NORMAL_PAGE_SHIFT);
-	}
-	if (tmp_slot) {
-		u64 gfn = MIN(gfn_thre, tmp_slot->npages);
-		add_kvm_seg(info, tmp_slot, 0, gfn);
 	}
 	return 0;
 }
@@ -396,7 +361,6 @@ int init_vm_mapping(struct vm_mapping_info *info)
 			pr_err("unable to allocate memory for VM mapping\n");
 			return -ENOMEM;
 		}
-		clear_vm_mapping(info->priors, info->vm_size);
 		return 0;
 	}
 	info->priors = NULL;
@@ -444,6 +408,9 @@ static int init_vm_mapping_info(pid_t pid, struct vm_mapping_info *info)
 	put_pid(pid_s);
 	if (!ret) {
 		ret = init_vm_mapping(info);
+	}
+	if (!ret) {
+		fill_vm_prior(info);
 	}
 	return ret;
 }
@@ -753,6 +720,50 @@ static int create_procfs(struct access_pid *ap)
 		return ret;
 	}
 	return 0;
+}
+
+/*
+ * Drop the /proc/smap/<pid> entries of every tracked pid before the root is
+ * replaced. proc_remove() waits for in-flight mem_freq callbacks, as in
+ * ap_slot_remove(); the slot's initial reference keeps the ap alive. Called
+ * with pid_table_mutex held, so no slot is added or removed meanwhile, and
+ * proc_root/proc_freq of INUSE slots are only touched under that mutex.
+ */
+void access_pid_procfs_detach_all(void)
+{
+	int i;
+
+	for (i = 0; i < AP_MAX_SLOTS; i++) {
+		struct ap_slot *s = ap_get_slot_at(i);
+
+		if (!s)
+			continue;
+		if (s->ap->proc_root) {
+			proc_remove(s->ap->proc_root);
+			s->ap->proc_root = NULL;
+			s->ap->proc_freq = NULL;
+		}
+		ap_put_slot(s);
+	}
+}
+
+/* Recreate the entries dropped above under the new root, owned by the new
+ * procfs user. A pid whose entry cannot be created stays tracked without one.
+ */
+void access_pid_procfs_attach_all(void)
+{
+	int i;
+
+	for (i = 0; i < AP_MAX_SLOTS; i++) {
+		struct ap_slot *s = ap_get_slot_at(i);
+
+		if (!s)
+			continue;
+		if (!s->ap->proc_root && create_procfs(s->ap))
+			pr_warn("pid %d stays tracked without /proc/%s/%d\n",
+				s->pid, SMAP_PROC_ROOT, s->pid);
+		ap_put_slot(s);
+	}
 }
 
 int init_access_pid(struct access_add_pid_payload *payload,
@@ -1509,14 +1520,9 @@ int access_walk_pagemap_prepare(struct access_pid *ap)
 		pr_err("unable to init access bitmap for pid: %d\n", ap->pid);
 		return ret;
 	}
-	ret = init_vm_mapping(&ap->info);
-	if (ret) {
-		kfree(nodes_page_count);
-		pr_err("unable to init vm mapping for pid: %d\n", ap->pid);
-		free_ap_bm(ap);
-		return ret;
-	}
 	kfree(nodes_page_count);
+	/* prior 已在 add 时由 init_vm_mapping_info -> fill_vm_prior 一次性构建，
+	 * 此处无需再每周期 init_vm_mapping 重建 priors。 */
 	return 0;
 }
 

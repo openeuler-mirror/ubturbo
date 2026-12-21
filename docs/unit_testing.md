@@ -28,9 +28,25 @@ sudo dnf install -y make gcc gcc-c++ cmake ninja-build dos2unix chrpath \
 | findutils | 提供 `find`、`xargs`，测试脚本需要 | 测试脚本 |
 | git | 初始化子模块并应用 mockcpp 补丁 | 测试脚本 |
 | GoogleTest、mockcpp | 单元测试框架 | Git 子模块 |
+| lcov、genhtml | 生成覆盖率报告；SMAP 的 `run_dt.sh` 强依赖 | 源码安装，见下文 |
+| perl、perl-Capture-Tiny、perl-DateTime | lcov 运行依赖 | openEuler 软件源 |
 
-测试脚本会继续生成覆盖率报告。尤其是 SMAP 的 `run_dt.sh` 会在缺少 `lcov` 或 `genhtml` 时返回失败；
-如需让完整脚本成功结束，应在运行测试前按[代码覆盖率](#代码覆盖率)一节安装覆盖率工具。
+### 覆盖率工具（lcov）
+
+`test/run_ut.sh` 和 `plugins/smap/test/run_dt.sh` 都会在测试结束后调用 `lcov` 与 `genhtml` 生成覆盖率
+报告；其中 SMAP 的 `run_dt.sh` 在缺少 `lcov` 时会直接失败。lcov 不在 openEuler 24.03 官方软件源中，
+需要从源码安装：
+
+```bash
+sudo dnf install -y perl perl-Capture-Tiny perl-DateTime
+git clone https://github.com/linux-test-project/lcov.git
+cd lcov
+sudo make install PREFIX=/usr/local
+lcov --version
+```
+
+`lcov --version` 能输出版本号即安装成功；如果提示命令不存在，请确认 `/usr/local/bin` 已加入 `PATH`。
+版本兼容性问题见[代码覆盖率](#代码覆盖率)。
 
 单元测试使用 mockcpp 修改代码段进行打桩，只能在系统页大小为 4K 的环境实际运行。执行以下命令检查：
 
@@ -135,19 +151,8 @@ cd ../../..
 
 ## 代码覆盖率
 
-`test/run_ut.sh` 和 `plugins/smap/test/run_dt.sh` 会在测试后调用 `lcov` 和 `genhtml` 生成覆盖率报告。
-lcov 不在 openEuler 24.03 官方仓库中，需要单独安装；可从
-[Linux Test Project lcov 仓库](https://github.com/linux-test-project/lcov)获取源码，进入源码目录后安装：
-
-```bash
-make install PREFIX=/usr/local
-```
-
-lcov 的运行还需要 Perl 及相关模块：
-
-```bash
-sudo dnf install -y perl perl-Capture-Tiny perl-DateTime
-```
+`test/run_ut.sh` 和 `plugins/smap/test/run_dt.sh` 会在测试后调用 `lcov` 和 `genhtml` 生成覆盖率报告，
+两者的安装方式见[覆盖率工具（lcov）](#覆盖率工具lcov)。
 
 已知 `lcov 2.3` 与 `gcc 12.3.1` 可能出现 `mismatched exception tag` 兼容问题。遇到覆盖率错误时，必须
 先查看三个 GoogleTest 可执行文件的结果：GoogleTest 全部通过而 lcov 失败，表示单元测试通过、覆盖率

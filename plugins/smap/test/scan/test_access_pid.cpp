@@ -104,18 +104,6 @@ TEST_F(DriversAccessPidTest, DestroyAccessStatisticPid)
     EXPECT_EQ(nullptr, elem.sliding_windows);
 }
 
-extern "C" void add_kvm_seg(struct vm_mapping_info *info, struct kvm_memory_slot *memslot, u64 gfn_start, u64 gfn_end);
-TEST_F(DriversAccessPidTest, AddKvmSeg)
-{
-    struct vm_mapping_info info;
-    struct kvm_memory_slot memslot;
-    info.nr_segs = 0;
-    memslot.base_gfn = 0;
-    memslot.userspace_addr = 0;
-    add_kvm_seg(&info, &memslot, 0, 1);
-    EXPECT_EQ(1, info.nr_segs);
-}
-
 extern "C" int scan_kvm_gfn(struct kvm *kvm, struct vm_mapping_info *info);
 TEST_F(DriversAccessPidTest, ScanKvmGfn)
 {
@@ -133,7 +121,6 @@ TEST_F(DriversAccessPidTest, ScanKvmGfn)
     slots.used_slots = 1;
     memslots.npages = 0;
     MOCKER(kvm_memslots).stubs().will(returnValue((struct kvm_memslots *)&slots));
-    MOCKER(add_kvm_seg).stubs();
     ret = scan_kvm_gfn(&kvm, &info);
     EXPECT_EQ(0, ret);
 }
@@ -197,7 +184,7 @@ TEST_F(DriversAccessPidTest, InitVmMappingInfoTwo)
     EXPECT_EQ(1, ret);
 
     GlobalMockObject::verify();
-    struct vm_mapping_info info;
+    struct vm_mapping_info info = {};
     MOCKER(find_get_pid).stubs().will(returnValue((struct pid *)&pid_s));
     MOCKER(get_pid_task).stubs().will(returnValue((struct task_struct *)&task));
     MOCKER(get_kvm_file_from_task).stubs().will(returnValue((struct file *)&filp));
@@ -729,9 +716,7 @@ TEST_F(DriversAccessPidTest, AccessWalkPagemapPrepareFail)
     tmp.info.priors = nullptr;
     set_node_page_count(0, 1);
     MOCKER(clean_last_ap_data).stubs();
-    MOCKER(init_ap_bm).stubs().will(returnValue(0));
-    MOCKER(init_vm_mapping).stubs().will(returnValue(-ENOMEM));
-    MOCKER(free_ap_bm).stubs();
+    MOCKER(init_ap_bm).stubs().will(returnValue(-ENOMEM));
     ret = access_walk_pagemap_prepare(ap);
     EXPECT_EQ(-ENOMEM, ret);
     set_node_page_count(0, 0);
@@ -1674,4 +1659,61 @@ TEST_F(DriversAccessPidTest, AccessAddPidDuplicateKeepsScanParams)
     /* 重复 ADD_PID 只更新扫描参数 */
     EXPECT_EQ(100, existing.scan_time);
     EXPECT_EQ(2, existing.ntimes);
+}
+
+extern "C" int create_procfs(struct access_pid *ap);
+
+/* Before /proc/smap is replaced, INUSE slots drop their entries (and only
+ * they: a REMOVING slot already dropped its own in ap_slot_remove). */
+TEST_F(DriversAccessPidTest, AccessPidProcfsDetachAllInUseSlots)
+{
+    struct proc_dir_entry root = {};
+    struct proc_dir_entry freq = {};
+    struct proc_dir_entry other = {};
+    struct access_pid live = {};
+    struct access_pid gone = {};
+
+    ap_test_reset_slots();
+    live.pid = 100;
+    live.proc_root = &root;
+    live.proc_freq = &freq;
+    gone.pid = 200;
+    gone.proc_root = &other;
+    ASSERT_GE(ap_slot_add(&live), 0);
+    ASSERT_GE(ap_slot_add(&gone), 0);
+    atomic_set(&gone.slot->state, AP_SLOT_REMOVING);
+
+    /* proc_remove() is an inline no-op in the test headers; check the effect */
+    access_pid_procfs_detach_all();
+    EXPECT_EQ(nullptr, live.proc_root);
+    EXPECT_EQ(nullptr, live.proc_freq);
+    EXPECT_EQ(&other, gone.proc_root);
+    EXPECT_EQ(1u, refcount_read(&live.slot->refs));
+    ap_test_reset_slots();
+}
+
+/* After the new root exists, every INUSE slot without an entry gets one;
+ * a failure leaves the pid tracked. */
+TEST_F(DriversAccessPidTest, AccessPidProcfsAttachAllInUseSlots)
+{
+    struct proc_dir_entry root = {};
+    struct access_pid a = {};
+    struct access_pid b = {};
+    struct access_pid has = {};
+
+    ap_test_reset_slots();
+    a.pid = 100;
+    b.pid = 101;
+    has.pid = 102;
+    has.proc_root = &root;
+    ASSERT_GE(ap_slot_add(&a), 0);
+    ASSERT_GE(ap_slot_add(&b), 0);
+    ASSERT_GE(ap_slot_add(&has), 0);
+
+    MOCKER(create_procfs).expects(exactly(2)).will(returnValue(0)).then(returnValue(-ENOMEM));
+    access_pid_procfs_attach_all();
+    GlobalMockObject::verify();
+    EXPECT_EQ(AP_SLOT_INUSE, atomic_read(&b.slot->state));
+    EXPECT_EQ(1u, refcount_read(&a.slot->refs));
+    ap_test_reset_slots();
 }
