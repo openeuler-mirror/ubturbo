@@ -706,8 +706,7 @@ int main()
 
 ### 接口边界
 
-RMRS客户端接口声明在`src/sdk/turbo_rmrs_interface.h`，位于`turbo::rmrs`命名空间。接口参数包含
-STL容器和C++类，因此只面向与发布件ABI兼容的C++调用方。
+RMRS 客户端接口声明在 `src/sdk/turbo_rmrs_interface.h`，位于 `turbo::rmrs` 命名空间。RPM 安装场景下该头文件由 `ubturbo-rmrs-devel` 包安装至 `/usr/include/ubturbo/`（依赖同版本`ubturbo-devel`）。接口参数包含 STL 容器和 C++ 类，因此只面向与发布件 ABI 兼容的 C++ 调用方。
 
 接口返回值首先表示IPC调用、handler返回和响应反序列化是否成功。常见IPC错误码为1–6，分别对应通用错误、socket创建失败、连接失败、服务不存在、handler失败和响应无效。返回`0`不一定代表业务目标已经完成：带`resCode`、`result`等业务字段的响应必须继续检查这些字段；迁出策略接口即使未生成可执行方案也可能成功返回序列化结果，调用方还必须验证结果内容。
 
