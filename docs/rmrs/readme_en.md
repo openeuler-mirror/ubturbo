@@ -32,8 +32,7 @@ git submodule update --init --recursive
 ./build.sh
 ```
 
-After installing `librmrs_ubturbo_plugin.so` and `plugin_rmrs.conf`, enable `rmrs=777` in
-`/opt/ubturbo/conf/ubturbo_plugin_admission.conf` and restart UBTurbo.
+After installing `librmrs_ubturbo_plugin.so` and `plugin_rmrs.conf`, enable `rmrs=777` in `/opt/ubturbo/conf/ubturbo_plugin_admission.conf` and restart UBTurbo.
 
 ## Documentation
 
