@@ -28,6 +28,7 @@ uint64_t GetNrFreePagesByNode(int nid)
     char fmt[BUFFER_SIZE] = "/sys/devices/system/node/node%d/meminfo";
     char seps[] = " ";
     char *token = NULL;
+    char *context = NULL;
     int tmpCnt = FREE_BYTES_INDEX;
 
     ret = snprintf_s(filename, BUFFER_SIZE, BUFFER_SIZE, fmt, nid);
@@ -45,9 +46,9 @@ uint64_t GetNrFreePagesByNode(int nid)
         if (strstr(line, "MemFree") == NULL) {
             continue;
         }
-        token = strtok(line, seps);
+        token = strtok_s(line, seps, &context);
         while (token && tmpCnt--) {
-            token = strtok(NULL, seps);
+            token = strtok_s(NULL, seps, &context);
         }
         if (sscanf_s(token, "%lu", &nr) <= 0) {
             SMAP_LOGGER_ERROR("sscanf_s failed.");
@@ -98,9 +99,9 @@ uint64_t GetNrFreeHugePagesByNode(int nid)
     return nr;
 }
 
-int RunStrategy(ProcessAttr *process, struct MigList mlist[MAX_NODES][MAX_NODES], size_t mlistSize)
+int RunStrategy(ProcessAttr *process, struct MigList *mlist, size_t mlistSize)
 {
-    if (mlistSize < MAX_NODES) {
+    if (mlistSize < (size_t)GetNumaCap()) {
         SMAP_LOGGER_ERROR("Miglist size is small, size:%zu.", mlistSize);
         return -EINVAL;
     }

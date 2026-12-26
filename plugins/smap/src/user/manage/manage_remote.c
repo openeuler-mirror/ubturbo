@@ -32,6 +32,7 @@
 #include "strategy/strategy.h"
 #include "strategy/migration.h"
 #include "manage.h"
+#include "node_matrix.h"
 #include "manage_internal.h"
 
 void InitProcessTargetConfig(ProcessTargetConfig *config)
@@ -40,7 +41,9 @@ void InitProcessTargetConfig(ProcessTargetConfig *config)
         return;
     }
 
-    *config = (ProcessTargetConfig){ 0 };
+    *config = (ProcessTargetConfig){
+        .sourceLocalNid = NUMA_NO_NODE,
+    };
 }
 
 void ClearProcessTargetConfig(ProcessTargetConfig *config)
@@ -50,7 +53,7 @@ void ClearProcessTargetConfig(ProcessTargetConfig *config)
 
 int CopyProcessTargetConfig(ProcessTargetConfig *dest, const ProcessTargetConfig *src)
 {
-    if (!dest || !src || src->count > REMOTE_NUMA_NUM ||
+    if (!dest || !src || src->count > SMAP_MAX_NUMNODES ||
         (src->migrateMode != MIG_RATIO_MODE && src->migrateMode != MIG_MEMSIZE_MODE)) {
         return -EINVAL;
     }
@@ -61,7 +64,7 @@ int CopyProcessTargetConfig(ProcessTargetConfig *dest, const ProcessTargetConfig
 
 bool RemoveProcessRemoteTarget(ProcessTargetConfig *config, int remoteNid)
 {
-    if (!config || config->count > REMOTE_NUMA_NUM) {
+    if (!config || config->count > SMAP_MAX_NUMNODES) {
         return false;
     }
 
@@ -73,6 +76,9 @@ bool RemoveProcessRemoteTarget(ProcessTargetConfig *config, int remoteNid)
             config->targets[j - 1] = config->targets[j];
         }
         config->targets[--config->count] = (ProcessRemoteTarget){ 0 };
+        if (config->count == 0) {
+            config->sourceLocalNid = NUMA_NO_NODE;
+        }
         return true;
     }
     return false;
@@ -80,7 +86,7 @@ bool RemoveProcessRemoteTarget(ProcessTargetConfig *config, int remoteNid)
 
 int MoveProcessRemoteTarget(ProcessTargetConfig *config, int srcNid, int destNid, uint64_t memSizeKB, int ratio)
 {
-    if (!config || config->count > REMOTE_NUMA_NUM || srcNid == destNid ||
+    if (!config || config->count > SMAP_MAX_NUMNODES || srcNid == destNid ||
         (config->migrateMode != MIG_RATIO_MODE && config->migrateMode != MIG_MEMSIZE_MODE) || ratio < 0) {
         return -EINVAL;
     }
@@ -114,7 +120,7 @@ int MoveProcessRemoteTarget(ProcessTargetConfig *config, int srcNid, int destNid
         return 0;
     }
     if (destIndex < 0) {
-        if (config->count == REMOTE_NUMA_NUM) {
+        if (config->count == SMAP_MAX_NUMNODES) {
             return -ENOSPC;
         }
         destIndex = (int)config->count++;
@@ -151,6 +157,10 @@ int ValidateProcessTargetConfig(const ProcessTargetConfig *config)
     if (CopyProcessTargetConfig(&copy, config)) {
         return -EINVAL;
     }
+    int nrLocalNuma = GetNrLocalNuma();
+    if (copy.sourceLocalNid < NUMA_NO_NODE || copy.sourceLocalNid >= nrLocalNuma) {
+        return -EINVAL;
+    }
 
     uint64_t totalRatio = 0;
     uint64_t pageSizeKB = (IsHugeMode() ? PAGESIZE_2M : PAGESIZE_4K) / KIB;
@@ -182,7 +192,7 @@ int ValidateProcessTargetConfig(const ProcessTargetConfig *config)
 
 const ProcessRemoteTarget *FindProcessRemoteTarget(const ProcessTargetConfig *config, int remoteNid)
 {
-    if (!config || config->count > REMOTE_NUMA_NUM) {
+    if (!config || config->count > SMAP_MAX_NUMNODES) {
         return NULL;
     }
 
@@ -192,17 +202,6 @@ const ProcessRemoteTarget *FindProcessRemoteTarget(const ProcessTargetConfig *co
         }
     }
     return NULL;
-}
-
-int RemoteNidToIndex(int remoteNid, int nrLocalNuma, int *remoteIndex)
-{
-    if (!remoteIndex || nrLocalNuma <= 0 || nrLocalNuma > LOCAL_NUMA_NUM || remoteNid < nrLocalNuma ||
-        remoteNid - nrLocalNuma >= REMOTE_NUMA_NUM) {
-        return -EINVAL;
-    }
-
-    *remoteIndex = remoteNid - nrLocalNuma;
-    return 0;
 }
 
 void InitProcessMigrationTargetState(ProcessAttr *attr)
@@ -216,13 +215,15 @@ void InitProcessMigrationTargetState(ProcessAttr *attr)
     attr->ignoreRemoteCapacity = false;
     attr->pendingTargetConfigValid = false;
     attr->pendingIgnoreRemoteCapacity = false;
-    attr->pendingTargetNumaNodes = 0;
+    attr->pendingSeq = 0;
+    attr->syncWaitRemoteEmpty = false;
+    attr->syncWaitRemoteEmptySnapshotValid = false;
     attr->managedLocalState = (ManagedLocalState){ 0 };
 }
 
 int BuildProcessTargetConfigFromParam(const ProcessParam *param, ProcessTargetConfig *config)
 {
-    if (!param || !config || param->count < 0 || param->count > REMOTE_NUMA_NUM) {
+    if (!param || !config || param->count < 0 || param->count > SMAP_MAX_NUMNODES) {
         return -EINVAL;
     }
 
@@ -253,45 +254,46 @@ int BuildProcessTargetConfigFromParam(const ProcessParam *param, ProcessTargetCo
 }
 
 /* Migrate additional pages to remote NUMA in forward order (NUMA0 -> NUMA1 -> ...) */
-void MigratePagesToRemote(ProcessAttr *attr, int l2Index, const uint64_t pagesPerNuma[MAX_NODES], uint64_t pages)
+void MigratePagesToRemote(ProcessAttr *attr, int remoteNid, const uint64_t pagesPerNuma[SMAP_MAX_NUMNODES],
+                          uint64_t pages)
 {
     uint32_t pageSize = IsHugeMode() ? GetHugePageSize() : GetNormalPageSize();
     int nrLocalNuma = GetNrLocalNuma();
     uint64_t pagesToMigrate = pages;
 
-    for (int i = 0; i < nrLocalNuma && i < LOCAL_NUMA_NUM && pagesToMigrate > 0; i++) {
+    for (int i = 0; i < nrLocalNuma && pagesToMigrate > 0; i++) {
         if (InAttrL1(attr, i)) {
             uint64_t allocPages = MIN(pagesPerNuma[i], pagesToMigrate);
-            attr->strategyAttr.memSize[i][l2Index] += allocPages * (pageSize / KIB);
+            NM_AT(attr->strategyAttr.memSize, i, remoteNid) += allocPages * (pageSize / KIB);
             pagesToMigrate -= allocPages;
         }
     }
 }
 
-static void ClearSingleRemoteTarget(ProcessAttr *attr, int l2Index, int nrLocalNuma)
+static void ClearSingleRemoteTarget(ProcessAttr *attr, int remoteNid, int nrLocalNuma)
 {
-    for (int i = 0; i < nrLocalNuma && i < LOCAL_NUMA_NUM; i++) {
-        attr->strategyAttr.memSize[i][l2Index] = 0;
-        attr->strategyAttr.remoteNrPagesAfterMigrate[i][l2Index] = 0;
+    for (int i = 0; i < nrLocalNuma; i++) {
+        NM_AT(attr->strategyAttr.memSize, i, remoteNid) = 0;
+        NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, i, remoteNid) = 0;
     }
 }
 
-static void AccountExistingRemotePagesByOldAccount(ProcessAttr *attr, int l2Index, uint64_t remotePages,
+static void AccountExistingRemotePagesByOldAccount(ProcessAttr *attr, int remoteNid, uint64_t remotePages,
                                                    uint64_t oldTotal, int nrLocalNuma)
 {
     uint64_t nrLeft = remotePages;
 
-    for (int i = 0; i < nrLocalNuma && i < LOCAL_NUMA_NUM; i++) {
+    for (int i = 0; i < nrLocalNuma; i++) {
         if (!InAttrL1(attr, i)) {
             continue;
         }
 
-        uint64_t oldPages = attr->strategyAttr.remoteNrPagesAfterMigrate[i][l2Index];
+        uint64_t oldPages = NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, i, remoteNid);
         uint64_t nrPages = oldTotal == 0 ? 0 : remotePages * oldPages / oldTotal;
         if (nrPages > nrLeft) {
             nrPages = nrLeft;
         }
-        attr->strategyAttr.remoteNrPagesAfterMigrate[i][l2Index] = nrPages;
+        NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, i, remoteNid) = nrPages;
         nrLeft -= nrPages;
     }
 
@@ -299,25 +301,25 @@ static void AccountExistingRemotePagesByOldAccount(ProcessAttr *attr, int l2Inde
         if (!InAttrL1(attr, i)) {
             continue;
         }
-        attr->strategyAttr.remoteNrPagesAfterMigrate[i][l2Index] += nrLeft;
+        NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, i, remoteNid) += nrLeft;
         break;
     }
 }
 
-static void AccountExistingRemotePagesByLocalPages(ProcessAttr *attr, int l2Index,
-                                                   const uint64_t pagesPerNuma[MAX_NODES], uint64_t remotePages,
+static void AccountExistingRemotePagesByLocalPages(ProcessAttr *attr, int remoteNid,
+                                                   const uint64_t pagesPerNuma[SMAP_MAX_NUMNODES], uint64_t remotePages,
                                                    int nrLocalNuma)
 {
     uint64_t localTotal = 0;
     uint64_t nrLeft = remotePages;
 
-    for (int i = 0; i < nrLocalNuma && i < LOCAL_NUMA_NUM; i++) {
+    for (int i = 0; i < nrLocalNuma; i++) {
         if (InAttrL1(attr, i)) {
             localTotal += pagesPerNuma[i];
         }
     }
 
-    for (int i = 0; i < nrLocalNuma && i < LOCAL_NUMA_NUM; i++) {
+    for (int i = 0; i < nrLocalNuma; i++) {
         if (!InAttrL1(attr, i)) {
             continue;
         }
@@ -329,7 +331,7 @@ static void AccountExistingRemotePagesByLocalPages(ProcessAttr *attr, int l2Inde
         if (nrPages > nrLeft) {
             nrPages = nrLeft;
         }
-        attr->strategyAttr.remoteNrPagesAfterMigrate[i][l2Index] = nrPages;
+        NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, i, remoteNid) = nrPages;
         nrLeft -= nrPages;
     }
 
@@ -337,12 +339,12 @@ static void AccountExistingRemotePagesByLocalPages(ProcessAttr *attr, int l2Inde
         if (!InAttrL1(attr, i)) {
             continue;
         }
-        attr->strategyAttr.remoteNrPagesAfterMigrate[i][l2Index] += nrLeft;
+        NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, i, remoteNid) += nrLeft;
         break;
     }
 }
 
-static void AccountExistingRemotePages(ProcessAttr *attr, int l2Index, const uint64_t pagesPerNuma[MAX_NODES],
+static void AccountExistingRemotePages(ProcessAttr *attr, int remoteNid, const uint64_t pagesPerNuma[SMAP_MAX_NUMNODES],
                                        uint64_t remotePages, int nrLocalNuma)
 {
     uint64_t oldTotal = 0;
@@ -351,46 +353,46 @@ static void AccountExistingRemotePages(ProcessAttr *attr, int l2Index, const uin
         return;
     }
 
-    for (int i = 0; i < nrLocalNuma && i < LOCAL_NUMA_NUM; i++) {
+    for (int i = 0; i < nrLocalNuma; i++) {
         if (InAttrL1(attr, i)) {
-            oldTotal += attr->strategyAttr.remoteNrPagesAfterMigrate[i][l2Index];
+            oldTotal += NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, i, remoteNid);
         }
     }
 
     if (oldTotal > 0) {
-        AccountExistingRemotePagesByOldAccount(attr, l2Index, remotePages, oldTotal, nrLocalNuma);
+        AccountExistingRemotePagesByOldAccount(attr, remoteNid, remotePages, oldTotal, nrLocalNuma);
     } else {
-        AccountExistingRemotePagesByLocalPages(attr, l2Index, pagesPerNuma, remotePages, nrLocalNuma);
+        AccountExistingRemotePagesByLocalPages(attr, remoteNid, pagesPerNuma, remotePages, nrLocalNuma);
     }
 }
 
-static void SetSingleRemoteTargetPages(ProcessAttr *attr, int l2Index, const uint64_t pagesPerNuma[MAX_NODES],
+static void SetSingleRemoteTargetPages(ProcessAttr *attr, int remoteNid, const uint64_t pagesPerNuma[SMAP_MAX_NUMNODES],
                                        uint64_t targetPages, int nrLocalNuma)
 {
     uint32_t pageSize = IsHugeMode() ? GetHugePageSize() : GetNormalPageSize();
     uint64_t nrLeft = targetPages;
     int lastLocal = NUMA_NO_NODE;
 
-    for (int i = 0; i < nrLocalNuma && i < LOCAL_NUMA_NUM && nrLeft > 0; i++) {
+    for (int i = 0; i < nrLocalNuma && nrLeft > 0; i++) {
         if (!InAttrL1(attr, i)) {
             continue;
         }
 
-        uint64_t accounted = attr->strategyAttr.remoteNrPagesAfterMigrate[i][l2Index];
+        uint64_t accounted = NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, i, remoteNid);
         uint64_t capacity = accounted + pagesPerNuma[i];
         uint64_t nrPages = MIN(capacity, nrLeft);
-        attr->strategyAttr.memSize[i][l2Index] = nrPages * (pageSize / KIB);
+        NM_AT(attr->strategyAttr.memSize, i, remoteNid) = nrPages * (pageSize / KIB);
         nrLeft -= nrPages;
         lastLocal = i;
     }
 
     if (nrLeft > 0 && lastLocal != NUMA_NO_NODE) {
-        attr->strategyAttr.memSize[lastLocal][l2Index] += nrLeft * (pageSize / KIB);
+        NM_AT(attr->strategyAttr.memSize, lastLocal, remoteNid) += nrLeft * (pageSize / KIB);
     }
 }
 
 /* Recall pages from remote NUMA in reverse order (NUMA(n-1) -> ... -> NUMA1 -> NUMA0) */
-void RecallPagesFromRemote(ProcessAttr *attr, int l2Index, uint64_t pages)
+void RecallPagesFromRemote(ProcessAttr *attr, int remoteNid, uint64_t pages)
 {
     uint32_t pageSize = IsHugeMode() ? GetHugePageSize() : GetNormalPageSize();
     int nrLocalNuma = GetNrLocalNuma();
@@ -398,9 +400,9 @@ void RecallPagesFromRemote(ProcessAttr *attr, int l2Index, uint64_t pages)
 
     for (int i = nrLocalNuma - 1; i >= 0 && pagesToRecall > 0; i--) {
         if (InAttrL1(attr, i)) {
-            uint64_t existingMemSizePages = attr->strategyAttr.memSize[i][l2Index] / (pageSize / KIB);
+            uint64_t existingMemSizePages = NM_AT(attr->strategyAttr.memSize, i, remoteNid) / (pageSize / KIB);
             uint64_t recallPages = MIN(existingMemSizePages, pagesToRecall);
-            attr->strategyAttr.memSize[i][l2Index] -= recallPages * (pageSize / KIB);
+            NM_AT(attr->strategyAttr.memSize, i, remoteNid) -= recallPages * (pageSize / KIB);
             pagesToRecall -= recallPages;
         }
     }
@@ -408,7 +410,7 @@ void RecallPagesFromRemote(ProcessAttr *attr, int l2Index, uint64_t pages)
 
 /* Handle single remote NUMA scenario: single local+single remote, or multi-local+single remote */
 int SetSingleRemoteNumaConfig(ProcessAttr *attr, ProcessParam *param, int nrLocalNuma,
-                              const uint64_t pagesPerNuma[MAX_NODES])
+                              const uint64_t pagesPerNuma[SMAP_MAX_NUMNODES])
 {
     if (!pagesPerNuma) {
         return -EINVAL;
@@ -417,12 +419,10 @@ int SetSingleRemoteNumaConfig(ProcessAttr *attr, ProcessParam *param, int nrLoca
     int remoteNid = param->numaParam[0].nid;
 
     /* Validate remote NUMA node */
-    if (remoteNid < nrLocalNuma || remoteNid >= nrLocalNuma + REMOTE_NUMA_NUM) {
+    if (!IsRemoteNidValid(remoteNid)) {
         SMAP_LOGGER_WARNING("Invalid remote numa %d for pid %d, nrLocalNuma: %d.", remoteNid, attr->pid, nrLocalNuma);
         return -EINVAL;
     }
-
-    int l2Index = remoteNid - nrLocalNuma;
 
     /* Calculate target pages and pages already on remote NUMA */
     uint64_t targetPages = IsHugeMode() ? KBToHugePage(param->numaParam[0].memSize) :
@@ -430,13 +430,13 @@ int SetSingleRemoteNumaConfig(ProcessAttr *attr, ProcessParam *param, int nrLoca
     uint64_t remoteExistingPages = pagesPerNuma[remoteNid];
 
     /* Set ratio for all local NUMAs */
-    for (int i = 0; i < nrLocalNuma && i < LOCAL_NUMA_NUM; i++) {
-        attr->strategyAttr.initRemoteMemRatio[i][l2Index] = param->numaParam[0].ratio;
+    for (int i = 0; i < nrLocalNuma; i++) {
+        NM_AT(attr->strategyAttr.initRemoteMemRatio, i, remoteNid) = param->numaParam[0].ratio;
     }
 
-    ClearSingleRemoteTarget(attr, l2Index, nrLocalNuma);
-    AccountExistingRemotePages(attr, l2Index, pagesPerNuma, remoteExistingPages, nrLocalNuma);
-    SetSingleRemoteTargetPages(attr, l2Index, pagesPerNuma, targetPages, nrLocalNuma);
+    ClearSingleRemoteTarget(attr, remoteNid, nrLocalNuma);
+    AccountExistingRemotePages(attr, remoteNid, pagesPerNuma, remoteExistingPages, nrLocalNuma);
+    SetSingleRemoteTargetPages(attr, remoteNid, pagesPerNuma, targetPages, nrLocalNuma);
 
     attr->migrateParam[0].memSize = param->numaParam[0].memSize;
     attr->migrateParam[0].nid = remoteNid;
@@ -450,20 +450,29 @@ int SetSingleRemoteNumaConfig(ProcessAttr *attr, ProcessParam *param, int nrLoca
 
 static void ClearCompatibleProcessTargets(ProcessAttr *attr)
 {
-    for (int i = 0; i < REMOTE_NUMA_NUM; i++) {
+    int nrLocalNuma = GetNrLocalNuma();
+    int cap = (int)GetNumaCap();
+    for (int i = 0; i < cap; i++) {
         attr->migrateParam[i].nid = DEFAULT_L2_NODE;
         attr->migrateParam[i].memSize = 0;
-        for (int j = 0; j < LOCAL_NUMA_NUM; j++) {
-            attr->strategyAttr.initRemoteMemRatio[j][i] = 0;
-            attr->strategyAttr.memSize[j][i] = 0;
-            attr->strategyAttr.allocRemoteNrPages[j][i] = 0;
-            attr->strategyAttr.l2RemoteMemRatio[j][i] = 0;
-            attr->strategyAttr.l3RemoteMemRatio[j][i] = 0;
+        /* initRemoteMemRatio 等 5 个数组的第一维仅分配 nrLocalNuma 行 */
+        for (int j = 0; j < nrLocalNuma; j++) {
+            NM_AT(attr->strategyAttr.initRemoteMemRatio, j, i) = 0;
+            NM_AT(attr->strategyAttr.memSize, j, i) = 0;
+            NM_AT(attr->strategyAttr.allocRemoteNrPages, j, i) = 0;
+            NM_AT(attr->strategyAttr.l2RemoteMemRatio, j, i) = 0;
+            NM_AT(attr->strategyAttr.l3RemoteMemRatio, j, i) = 0;
         }
     }
-    for (int i = 0; i < MAX_NODES; i++) {
-        for (int j = 0; j < MAX_NODES; j++) {
-            attr->strategyAttr.nrMigratePages[i][j] = 0;
+    /*
+     * 迁移量方向矩阵第一维按 nrLocalNuma 分配，按 [local][remote] 清零。
+     * 该路径只在 pid 非迁移态或 settle 之后执行，且 settle 已改用 plan 快照，
+     * 清零不影响在途回收；矩阵每轮规划都会整体重写。
+     */
+    for (int j = 0; j < nrLocalNuma; j++) {
+        for (int i = 0; i < cap; i++) {
+            NM_AT(attr->strategyAttr.nrMigratePages, j, i) = 0;
+            NM_AT(attr->strategyAttr.nrMigrateBackPages, j, i) = 0;
         }
     }
 }
@@ -483,14 +492,11 @@ static void TargetConfigToProcessParam(const ProcessAttr *attr, const ProcessTar
     }
 }
 
-/* Generate compatibility runtime fields from the requested target. */
-static int UpdateProcessMigrateConfig(ProcessAttr *attr, const ProcessTargetConfig *config,
-                                      const ManagedLocalObservation *observation)
+/* UpdateProcessMigrateConfig 的实现体：param 由调用方堆分配，避免 ProcessParam 栈实例 */
+static int UpdateProcessMigrateConfigInner(ProcessAttr *attr, const ProcessTargetConfig *config,
+                                           const ManagedLocalObservation *observation, ProcessParam *param,
+                                           int nrLocalNuma, int localNumaCnt)
 {
-    int nrLocalNuma = GetNrLocalNuma();
-    int localNumaCnt = GetL1Count(attr->numaAttr.numaNodes);
-    ProcessParam param;
-
     attr->migrateMode = config->migrateMode;
     attr->remoteNumaCnt = config->count;
     int localRatio = HUNDRED;
@@ -505,16 +511,34 @@ static int UpdateProcessMigrateConfig(ProcessAttr *attr, const ProcessTargetConf
         return 0;
     }
 
-    TargetConfigToProcessParam(attr, config, &param);
+    TargetConfigToProcessParam(attr, config, param);
     if (config->count > 1 || localNumaCnt > 1) {
-        SetMultiNumaConfig(attr, &param, nrLocalNuma);
+        SetMultiNumaConfig(attr, param, nrLocalNuma);
         return 0;
     }
     if (!observation || !observation->residentValid) {
         SMAP_LOGGER_ERROR("Pid %d page residency is unavailable.", attr->pid);
         return -EINVAL;
     }
-    return SetSingleRemoteNumaConfig(attr, &param, nrLocalNuma, observation->numaPages);
+    return SetSingleRemoteNumaConfig(attr, param, nrLocalNuma, observation->numaPages);
+}
+
+/* Generate compatibility runtime fields from the requested target. */
+static int UpdateProcessMigrateConfig(ProcessAttr *attr, const ProcessTargetConfig *config,
+                                      const ManagedLocalObservation *observation)
+{
+    int nrLocalNuma = GetNrLocalNuma();
+    int localNumaCnt = NumaGetL1Count(&attr->numaAttr.numaNodes, GetNrLocalNuma());
+    /* ProcessParam 含节点定维数组（约数十KB），超过栈使用约束，改堆分配 */
+    ProcessParam *param = calloc(1, sizeof(*param));
+    int ret;
+
+    if (param == NULL) {
+        return -ENOMEM;
+    }
+    ret = UpdateProcessMigrateConfigInner(attr, config, observation, param, nrLocalNuma, localNumaCnt);
+    free(param);
+    return ret;
 }
 
 static bool IsZeroProcessTargetConfig(const ProcessTargetConfig *config)
@@ -556,69 +580,108 @@ static void UpdateAutoRemoveRemoteEmptyFlag(ProcessAttr *attr, const ProcessTarg
     }
 }
 
-static uint32_t BuildCandidateRemoteDrainNodes(ProcessAttr *candidate, const ProcessTargetConfig *config,
-                                               const ManagedLocalObservation *observation)
+/* 将 src 的置位并入 dst（两者均由运行期 cap 分配，长度一致） */
+static void OrNumaBitmap(NumaBitmap *dst, const NumaBitmap *src)
 {
-    if (!candidate || !config || !observation || !observation->residentValid) {
-        return 0;
+    if (dst == NULL || src == NULL || dst->bits == NULL || src->bits == NULL) {
+        return;
+    }
+    uint32_t nWords = dst->nWords < src->nWords ? dst->nWords : src->nWords;
+    for (uint32_t w = 0; w < nWords; w++) {
+        dst->bits[w] |= src->bits[w];
+    }
+}
+
+static void BuildCandidateRemoteDrainNodes(ProcessAttr *candidate, const ProcessTargetConfig *config,
+                                           const ManagedLocalObservation *observation, NumaBitmap *drainNodes)
+{
+    if (!candidate || !config || !observation || !observation->residentValid || drainNodes == NULL) {
+        return;
     }
 
-    uint32_t drainNodes = 0;
     int nrLocalNuma = GetNrLocalNuma();
-    for (int remoteNid = nrLocalNuma; remoteNid < nrLocalNuma + REMOTE_NUMA_NUM; remoteNid++) {
+    int cap = (int)GetNumaCap();
+    for (int remoteNid = nrLocalNuma; remoteNid < cap; remoteNid++) {
         if (observation->numaPages[remoteNid] == 0 || FindProcessRemoteTarget(config, remoteNid)) {
             continue;
         }
-        AddL2ByNid(&drainNodes, remoteNid);
+        NumaBitmapSet(drainNodes, remoteNid);
         if (!InAttrL2(candidate, remoteNid)) {
             SMAP_LOGGER_INFO("Pid %d remote node %d has unmanaged resident pages; add it to drain tracking.",
                              candidate->pid, remoteNid);
         }
     }
-    return drainNodes;
 }
 
 static int PrepareProcessTargetCandidate(ProcessAttr *candidate, const ProcessTargetConfig *config,
                                          const ManagedLocalObservation *observation, bool skipRemoteResidencyCheck)
 {
     ProcessTargetConfig targetConfig;
-    uint32_t drainNodes = 0;
+    NumaBitmap drainNodes = { 0 };
+    bool drainNodesAllocated = false;
     int ret = CopyProcessTargetConfig(&targetConfig, config);
     if (ret) {
         return ret;
     }
     if (!skipRemoteResidencyCheck) {
-        drainNodes = BuildCandidateRemoteDrainNodes(candidate, &targetConfig, observation);
+        if (!NumaBitmapAlloc(&drainNodes)) {
+            return -ENOMEM;
+        }
+        drainNodesAllocated = true;
+        BuildCandidateRemoteDrainNodes(candidate, &targetConfig, observation, &drainNodes);
     }
 
     candidate->targetConfig = targetConfig;
     ret = ApplyManagedLocalObservation(candidate, observation, true);
-    if (ret) {
-        return ret;
+    if (ret != 0) {
+        goto OUT;
     }
-    candidate->numaAttr.numaNodes = BuildManagedTrackingNodes(candidate) | drainNodes;
     ret = UpdateProcessMigrateConfig(candidate, &targetConfig, observation);
-    if (ret) {
-        return ret;
+    if (ret != 0) {
+        goto OUT;
     }
+    /* 内核不维护 numa_nodes 位图；用户态仍需记住待迁回的远端驻留节点。 */
+    OrNumaBitmap(&candidate->numaAttr.numaNodes, &drainNodes);
     UpdateAutoRemoveRemoteEmptyFlag(candidate, &targetConfig);
-    return 0;
+OUT:
+    if (drainNodesAllocated) {
+        NumaBitmapFree(&drainNodes);
+    }
+    return ret;
 }
 
 void PublishProcessTargetCandidate(ProcessAttr *attr, const ProcessAttr *candidate)
 {
+    ResetPidAdaptivePeriod(attr);
     attr->targetConfig = candidate->targetConfig;
     attr->migrateMode = candidate->migrateMode;
     attr->remoteNumaCnt = candidate->remoteNumaCnt;
     attr->initLocalMemRatio = candidate->initLocalMemRatio;
     attr->autoRemoveWhenRemoteEmpty = candidate->autoRemoveWhenRemoteEmpty;
+    attr->syncWaitRemoteEmpty = candidate->syncWaitRemoteEmpty;
+    attr->syncWaitRemoteEmptySnapshotValid = candidate->syncWaitRemoteEmptySnapshotValid;
     attr->ignoreRemoteCapacity = candidate->ignoreRemoteCapacity;
-    attr->numaAttr = candidate->numaAttr;
+    /* numaAttr 含变长位图堆缓冲区：禁止整体赋值（会把候选的 bits 指针搬给 active，
+     * 候选销毁时成悬垂并二次释放）；cpuMask 逐字节拷贝，numaNodes 由下方
+     * CopyProcessAttrArrays 按内容深拷贝（指针相同即栈候选共享时跳过） */
+    (void)memcpy_s(attr->numaAttr.cpuMask, sizeof(attr->numaAttr.cpuMask), candidate->numaAttr.cpuMask,
+                   sizeof(attr->numaAttr.cpuMask));
     attr->managedLocalState = candidate->managedLocalState;
-    attr->strategyAttr = candidate->strategyAttr;
+    /* strategyAttr 含堆指针成员，禁止整体赋值（会把候选的指针搬给 active，
+     * 候选销毁时成悬垂）；标量与内嵌数组逐项拷贝，指针数组按内容拷贝 */
+    attr->strategyAttr.separateParam = candidate->strategyAttr.separateParam;
+    (void)memcpy_s(attr->strategyAttr.nrPagesPerLocalNuma, sizeof(attr->strategyAttr.nrPagesPerLocalNuma),
+                   candidate->strategyAttr.nrPagesPerLocalNuma, sizeof(attr->strategyAttr.nrPagesPerLocalNuma));
+    (void)memcpy_s(attr->strategyAttr.dir, sizeof(attr->strategyAttr.dir), candidate->strategyAttr.dir,
+                   sizeof(attr->strategyAttr.dir));
+    (void)memcpy_s(attr->strategyAttr.ubBwRestrict, sizeof(attr->strategyAttr.ubBwRestrict),
+                   candidate->strategyAttr.ubBwRestrict, sizeof(attr->strategyAttr.ubBwRestrict));
+    CopyProcessAttrArrays(attr, candidate);
     attr->isFirstScan = candidate->isFirstScan;
     attr->scanTime = candidate->scanTime;
-    for (int i = 0; i < REMOTE_NUMA_NUM; i++) {
+    attr->migPeriod = candidate->migPeriod;
+    int cap = (int)GetNumaCap();
+    for (int i = 0; i < cap; i++) {
         attr->migrateParam[i] = candidate->migrateParam[i];
     }
 }
@@ -647,19 +710,15 @@ int StagePendingMigrationTargets(ProcessAttr *attr, const ProcessTargetConfig *c
         return -EINVAL;
     }
 
-    ProcessAttr trackingCandidate = *attr;
-    trackingCandidate.targetConfig = targetConfig;
-    if (trackingCandidate.managedLocalState.managedLocalMask == 0) {
-        uint32_t allLocalMask = BuildAllLocalNumaMask();
-        trackingCandidate.managedLocalState.managedLocalMask = attr->numaAttr.numaNodes & allLocalMask;
-        if (trackingCandidate.managedLocalState.managedLocalMask == 0) {
-            trackingCandidate.managedLocalState.managedLocalMask = allLocalMask;
-        }
-    }
+    /*
+     * The kernel tracks pages per node without a numa_nodes bitmap; staging a
+     * target config must not touch tracking scope. Nothing to seed here.
+     */
     attr->pendingTargetConfig = targetConfig;
     attr->pendingTargetConfigValid = true;
     attr->pendingIgnoreRemoteCapacity = ignoreRemoteCapacity;
-    attr->pendingTargetNumaNodes = BuildManagedTrackingNodes(&trackingCandidate);
+    /* 注册槽位的调用方持有 attrLock。序号用于识别应用期间的新写入。 */
+    attr->pendingSeq++;
     SMAP_LOGGER_INFO("Save pending migration target for pid %d.", attr->pid);
     return 0;
 }
@@ -690,44 +749,71 @@ int ConfigureMigrationTargets(ProcessAttr *attr, const ProcessTargetConfig *conf
 
 int ApplyPendingMigrationTargets(ProcessAttr *attr)
 {
-    if (!attr || !attr->pendingTargetConfigValid) {
+    if (!attr) {
         return 0;
     }
 
+    struct PidSlot *slot = PidSlotGetRefByAttr(attr);
+    if (slot) {
+        EnvMutexLock(&slot->attrLock);
+    }
+    if (!attr->pendingTargetConfigValid) {
+        if (slot) {
+            EnvMutexUnlock(&slot->attrLock);
+            PidSlotReleaseRefs(&slot, 1);
+        }
+        return 0;
+    }
     ProcessTargetConfig config = attr->pendingTargetConfig;
+    bool ignoreRemoteCapacity = attr->pendingIgnoreRemoteCapacity;
+    uint32_t pendingSeq = attr->pendingSeq;
+    if (slot) {
+        EnvMutexUnlock(&slot->attrLock);
+    }
     ManagedLocalObservation observation;
+
     int ret = CollectProcessCandidateObservation(attr->pid, attr->type == VM_TYPE, &observation);
     if (ret) {
+        if (slot) {
+            PidSlotReleaseRefs(&slot, 1);
+        }
         return ret;
     }
 
     ProcessAttr candidate = *attr;
+    candidate.ignoreRemoteCapacity = ignoreRemoteCapacity;
     ret = PrepareProcessTargetCandidate(&candidate, &config, &observation, false);
     if (ret) {
+        if (slot) {
+            PidSlotReleaseRefs(&slot, 1);
+        }
         return ret;
     }
 
-    struct AccessAddPidPayload payload = {
-        .type = NORMAL_SCAN,
-        .pid = attr->pid,
-        .scanTime = attr->scanTime,
-        .duration = attr->duration,
-        .numaNodes = candidate.numaAttr.numaNodes,
-        .pidType = attr->type,
-    };
-    ret = AccessIoctlAddPid(1, &payload);
-    if (ret) {
-        SMAP_LOGGER_ERROR("Update pending pid %d tracking failed: %d.", attr->pid, ret);
-        return ret;
+    /*
+     * No tracking-scope ioctl needed here: the kernel tracks pages per node
+     * without a numa_nodes bitmap and the pid is already tracked, so ADD_PID
+     * would be a no-op re-seed.
+     */
+    if (slot) {
+        EnvMutexLock(&slot->attrLock);
     }
-
+    bool stageUnchanged = attr->pendingSeq == pendingSeq;
     PublishProcessTargetCandidate(attr, &candidate);
-
-    attr->ignoreRemoteCapacity = attr->pendingIgnoreRemoteCapacity;
-    ClearProcessTargetConfig(&attr->pendingTargetConfig);
-    attr->pendingTargetConfigValid = false;
-    attr->pendingIgnoreRemoteCapacity = false;
-    attr->pendingTargetNumaNodes = 0;
+    if (attr->syncWaitRemoteEmpty) {
+        attr->syncWaitRemoteEmptySnapshotValid = false;
+    }
+    if (stageUnchanged) {
+        ClearProcessTargetConfig(&attr->pendingTargetConfig);
+        attr->pendingTargetConfigValid = false;
+        attr->pendingIgnoreRemoteCapacity = false;
+    } else {
+        SMAP_LOGGER_INFO("Pending migration target of pid %d restaged during apply, defer to next cycle.", attr->pid);
+    }
+    if (slot) {
+        EnvMutexUnlock(&slot->attrLock);
+        PidSlotReleaseRefs(&slot, 1);
+    }
     ret = SyncAllProcessConfig();
     if (ret) {
         SMAP_LOGGER_WARNING("Synchronize pending pid %d config maybe failed: %d.", attr->pid, ret);
@@ -761,7 +847,6 @@ int SetProcessConfig(ProcessAttr *attr, ProcessParam *param, bool skipRemoteResi
 int SetRemoteNumaInfo(int srcNid, int destNid, uint64_t size)
 {
     int ret;
-    int column = destNid - GetProcessManager()->nrLocalNuma;
     struct RemoteNumaInfo *numaInfo = &GetProcessManager()->remoteNumaInfo;
     EnvMutexLock(&numaInfo->lock);
     ret = SyncOneNumaConfig(srcNid, destNid, size);
@@ -772,30 +857,33 @@ int SetRemoteNumaInfo(int srcNid, int destNid, uint64_t size)
     }
     SMAP_LOGGER_INFO("SetRemoteNumaInfo %d-%d to %llu.", srcNid, destNid, size);
     if (srcNid == NUMA_NO_NODE) {
-        numaInfo->sharedSize[column] = size;
+        numaInfo->sharedSize[destNid] = size;
     } else {
-        numaInfo->privateSize[srcNid][column] = size;
+        NM_AT(numaInfo->privateSize, srcNid, destNid) = size;
     }
-    for (int j = 0; j < REMOTE_NUMA_NUM; j++) {
-        int l2Nid = j + GetProcessManager()->nrLocalNuma;
-        numaInfo->usedInfo[j].ifUsedFreshed = false;
-        numaInfo->usedInfo[j].size = MBToPage(numaInfo->sharedSize[j]);
-        if (numaInfo->usedInfo[j].size) {
-            SMAP_LOGGER_INFO("Node%d shared pages: %llu.", l2Nid, numaInfo->usedInfo[j].size);
+    int cap = (int)GetNumaCap();
+    for (int nid = 0; nid < cap; nid++) {
+        numaInfo->usedInfo[nid].ifUsedFreshed = false;
+        numaInfo->usedInfo[nid].size = MBToPage(numaInfo->sharedSize[nid]);
+        if (numaInfo->usedInfo[nid].size) {
+            SMAP_LOGGER_INFO("Node%d shared pages: %llu.", nid, numaInfo->usedInfo[nid].size);
         }
         for (int i = 0; i < GetProcessManager()->nrLocalNuma; i++) {
-            numaInfo->usedInfo[j].size += MBToPage(numaInfo->privateSize[i][j]);
-            numaInfo->privateUsedInfo[i][j].ifUsedFreshed = false;
-            numaInfo->privateUsedInfo[i][j].size = MBToPage(numaInfo->privateSize[i][j]);
-            if (numaInfo->privateUsedInfo[i][j].size) {
-                SMAP_LOGGER_INFO("local %d borrow remote %d private pages: %llu.", i, l2Nid,
-                                 numaInfo->privateUsedInfo[i][j].size);
+            numaInfo->usedInfo[nid].size += MBToPage(NM_AT(numaInfo->privateSize, i, nid));
+            NM_AT(numaInfo->privateUsedInfo, i, nid).ifUsedFreshed = false;
+            NM_AT(numaInfo->privateUsedInfo, i, nid).size = MBToPage(NM_AT(numaInfo->privateSize, i, nid));
+            if (NM_AT(numaInfo->privateUsedInfo, i, nid).size) {
+                SMAP_LOGGER_INFO("local %d borrow remote %d private pages: %llu.", i, nid,
+                                 NM_AT(numaInfo->privateUsedInfo, i, nid).size);
             }
         }
-        if (numaInfo->usedInfo[j].size) {
-            SMAP_LOGGER_INFO("Node%d total borrow pages: %llu.", l2Nid, numaInfo->usedInfo[j].size);
+        if (numaInfo->usedInfo[nid].size) {
+            SMAP_LOGGER_INFO("Node%d total borrow pages: %llu.", nid, numaInfo->usedInfo[nid].size);
         }
     }
+    /* 配额变更后同步刷新 used/fresh，供紧随其后的迁回就绪检查使用。 */
+    ClearRemoteMemUsed();
+    CalRemoteMemUsed();
     EnvMutexUnlock(&numaInfo->lock);
     return 0;
 }
@@ -803,13 +891,12 @@ int SetRemoteNumaInfo(int srcNid, int destNid, uint64_t size)
 bool CheckPrivateBorrowUsed(int destNid)
 {
     int nrLocalNuma = GetNrLocalNuma();
-    int column = destNid - nrLocalNuma;
     struct RemoteNumaInfo *numaInfo = &GetProcessManager()->remoteNumaInfo;
 
     for (int count = 0; count < MAX_FRESH_USED_TIME; count++) {
         EnvMutexLock(&numaInfo->lock);
         for (int i = 0; i < nrLocalNuma; i++) {
-            struct RemoteNumaUsedInfo *usedInfo = &numaInfo->privateUsedInfo[i][column];
+            struct RemoteNumaUsedInfo *usedInfo = &NM_AT(numaInfo->privateUsedInfo, i, destNid);
             SMAP_LOGGER_INFO("[private_borrow] local=%d remote=%d used_pages=%llu total_pages=%llu fresh=%d", i,
                              destNid, usedInfo->used, usedInfo->size, usedInfo->ifUsedFreshed);
 
@@ -817,6 +904,16 @@ bool CheckPrivateBorrowUsed(int destNid)
                 EnvMutexUnlock(&numaInfo->lock);
                 EnvMsleep(WAIT_FRESH_USED_PERIOD);
                 break;
+            }
+
+            // 远端配额已取消（size=0）：残留 used 须由 migrate_back 清理，
+            // 不应再用 used>size 卡住 ready，否则 size 被提前清零后永远 not ready。
+            if (usedInfo->size == 0) {
+                if (i == nrLocalNuma - 1) {
+                    EnvMutexUnlock(&numaInfo->lock);
+                    return true;
+                }
+                continue;
             }
 
             if (usedInfo->used > usedInfo->size) {
@@ -836,12 +933,11 @@ bool CheckPrivateBorrowUsed(int destNid)
 
 bool CheckBorrowUsed(int destNid)
 {
-    int column = destNid - GetProcessManager()->nrLocalNuma;
     struct RemoteNumaInfo *numaInfo = &GetProcessManager()->remoteNumaInfo;
 
     for (int count = 0; count < MAX_FRESH_USED_TIME; count++) {
         EnvMutexLock(&numaInfo->lock);
-        struct RemoteNumaUsedInfo *usedInfo = &numaInfo->usedInfo[column];
+        struct RemoteNumaUsedInfo *usedInfo = &numaInfo->usedInfo[destNid];
         SMAP_LOGGER_INFO("[total_borrow] remote=%d used_pages=%llu total_pages=%llu freshed=%d", destNid,
                          usedInfo->used, usedInfo->size, usedInfo->ifUsedFreshed);
 
@@ -849,6 +945,10 @@ bool CheckBorrowUsed(int destNid)
             EnvMutexUnlock(&numaInfo->lock);
             EnvMsleep(WAIT_FRESH_USED_PERIOD);
             continue;
+        }
+        if (usedInfo->size == 0) {
+            EnvMutexUnlock(&numaInfo->lock);
+            return true;
         }
         if (usedInfo->used > usedInfo->size) {
             EnvMutexUnlock(&numaInfo->lock);
@@ -860,30 +960,113 @@ bool CheckBorrowUsed(int destNid)
     return false;
 }
 
+/* 普通扫描 PID 的远端账本、快照和在途迁移均为空时返回 true。 */
+static bool IsRemoteNodeDrained(int destNid)
+{
+    int nrLocalNuma = GetNrLocalNuma();
+
+    uint64_t accountSum = 0;
+    bool inFlight = false;
+    struct RemoteNumaInfo *numaInfo = &GetProcessManager()->remoteNumaInfo;
+    EnvMutexLock(&numaInfo->lock);
+    for (int i = 0; i < nrLocalNuma && !inFlight; i++) {
+        inFlight = NM_AT(numaInfo->privateInFlight, i, destNid) != 0;
+    }
+    EnvMutexUnlock(&numaInfo->lock);
+
+    bool migrating = false;
+    uint64_t snapshotSum = 0;
+    struct PidSlot *all[MAX_PID_SLOTS];
+    size_t n = PidSlotCollectRefs(GetProcessManager(), all, MAX_PID_SLOTS);
+    for (size_t k = 0; k < n; k++) {
+        ProcessAttr *attr = all[k]->attr;
+        if (!InAttrL2(attr, destNid)) {
+            continue;
+        }
+        if (attr->state == PROC_MIGRATE || attr->state == PROC_MOVE) {
+            SMAP_LOGGER_INFO("Remote node %d still has pid %d in state %d.", destNid, attr->pid, attr->state);
+            migrating = true;
+            break;
+        }
+        if (attr->groupPolicy.enabled || attr->scanType != NORMAL_SCAN) {
+            continue;
+        }
+        for (int l = 0; l < nrLocalNuma; l++) {
+            accountSum += NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, l, destNid);
+        }
+        snapshotSum += attr->walkPage.nrPages[destNid];
+    }
+    PidSlotReleaseRefs(all, n);
+
+    if (inFlight) {
+        SMAP_LOGGER_INFO("Remote node %d still has in-flight migrate outbound pages.", destNid);
+        return false;
+    }
+    if (migrating) {
+        return false;
+    }
+    if (accountSum != 0 || snapshotSum != 0) {
+        SMAP_LOGGER_INFO("Remote node %d not drained: account pages %llu, snapshot pages %llu.", destNid, accountSum,
+                         snapshotSum);
+        return false;
+    }
+    return true;
+}
+
+/* 检查远端节点的 shared/private 配额是否均为零。 */
+static bool IsRemoteQuotaCleared(int destNid)
+{
+    int nrLocalNuma = GetNrLocalNuma();
+    if (!IsRemoteNidValid(destNid)) {
+        return false;
+    }
+    struct RemoteNumaInfo *numaInfo = &GetProcessManager()->remoteNumaInfo;
+    EnvMutexLock(&numaInfo->lock);
+    bool cleared = numaInfo->sharedSize[destNid] == 0;
+    for (int i = 0; i < nrLocalNuma && cleared; i++) {
+        cleared = NM_AT(numaInfo->privateSize, i, destNid) == 0;
+    }
+    EnvMutexUnlock(&numaInfo->lock);
+    return cleared;
+}
+
 bool CheckReadyMigrateBack(int destNid)
 {
+    if (!IsRemoteNidValid(destNid)) {
+        SMAP_LOGGER_ERROR("Invalid remote node %d for migrate back readiness check.", destNid);
+        return false;
+    }
+
     // 如果已经没有管理中的虚机，则默认可以执行迁回
     if (PidSlotEmpty(GetProcessManager())) {
         SMAP_LOGGER_INFO("CheckReadyMigrateBack no process, destNid %d.", destNid);
         return true;
     }
     struct RemoteNumaInfo *numaInfo = &GetProcessManager()->remoteNumaInfo;
-    int column = destNid - GetProcessManager()->nrLocalNuma;
+    // 配额清零后，还需检查普通扫描 PID 的远端账本和快照。
+    bool quotaCleared = IsRemoteQuotaCleared(destNid);
 
     int nrWait = 0;
     while (nrWait < MAX_MIGRATE_BACK_WAIT_TIME) {
         SMAP_LOGGER_INFO("Wait until ready to migrate back, destNid: %d, nrWait: %d.", destNid, nrWait);
         EnvMutexLock(&numaInfo->lock);
-        bool flag = numaInfo->sharedSize[column] > 0;
+        bool flag = numaInfo->sharedSize[destNid] > 0;
         EnvMutexUnlock(&numaInfo->lock);
+        bool ready;
         if (flag) {
-            if (CheckBorrowUsed(destNid)) {
-                return true;
-            }
+            ready = CheckBorrowUsed(destNid);
         } else {
-            if (CheckPrivateBorrowUsed(destNid)) {
-                return true;
+            ready = CheckPrivateBorrowUsed(destNid);
+        }
+        if (ready && quotaCleared) {
+            // 设0后必须等 per-pid 流水把远端清空（账本结算+在途归零+无活跃流水），
+            // 否则显式迁回 ioctl 会与在途迁出竞争内核页面，导致概率性迁不回
+            if (!IsRemoteNodeDrained(destNid)) {
+                ready = false;
             }
+        }
+        if (ready) {
+            return true;
         }
         EnvMsleep(MIGRATE_BACK_CHECK_PERIOD);
         nrWait++;
@@ -999,6 +1182,14 @@ bool IsAllL2NodePidInState(enum ProcessState state, int l2Node)
     return result;
 }
 
+/* 回收本文件 payload 数组内深拷贝出的变长位图（幂等；与 smap_interface 同名会重复定义，故独立命名） */
+static void FreeRemotePayloadBitmaps(struct AccessAddPidPayload *payload, int count)
+{
+    for (int i = 0; i < count; i++) {
+        NumaBitmapFree(&payload[i].numaNodes);
+    }
+}
+
 static void SetChangePidRemoteMsgPayload(int srcNid, int destNid, int *i, int maxProcessCnt,
                                          struct AccessAddPidPayload *payload)
 {
@@ -1011,7 +1202,8 @@ static void SetChangePidRemoteMsgPayload(int srcNid, int destNid, int *i, int ma
         }
         SMAP_LOGGER_INFO("ready to change pid %d L2 from %d to %d.", attr->pid, srcNid, destNid);
         payload[*i].pid = attr->pid;
-        payload[*i].numaNodes = attr->numaAttr.numaNodes;
+        /* 需在副本上改位图，必须深拷贝，避免污染 attr 自身位图 */
+        (void)NumaBitmapCopy(&payload[*i].numaNodes, &attr->numaAttr.numaNodes);
         SetL2ByNid(&payload[*i].numaNodes, destNid);
         payload[*i].scanTime = attr->scanTime;
         payload[*i].duration = attr->duration;
@@ -1022,45 +1214,55 @@ static void SetChangePidRemoteMsgPayload(int srcNid, int destNid, int *i, int ma
     PidSlotReleaseRefs(all, n);
 }
 
-static void ChangePidRemoteMemory(ProcessAttr *attr, int srcNodeIndex, int destNodeIndex, uint64_t memSize, int ratio)
+static void ChangePidRemoteMemory(ProcessAttr *attr, int srcNid, int destNid, uint64_t memSize, int ratio)
 {
     int nrLocalNuma = GetNrLocalNuma();
     int l1node;
     if (GetRunMode() == WATERLINE_MODE) {
         l1node = GetAttrL1(attr);
         if (attr->migrateMode == MIG_MEMSIZE_MODE) {
-            ClearNodeBit(&attr->numaAttr.numaNodes, srcNodeIndex + LOCAL_NUMA_BITS);
-            attr->migrateParam[0].nid = destNodeIndex + nrLocalNuma;
+            attr->migrateParam[0].nid = destNid;
         } else {
-            if (ratio >= attr->strategyAttr.initRemoteMemRatio[l1node][srcNodeIndex]) {
-                ClearNodeBit(&attr->numaAttr.numaNodes, srcNodeIndex + LOCAL_NUMA_BITS);
+            /* l1node 未命中 L1 时返回 NUMA_NO_NODE，不可作 initRemoteMemRatio 下标 */
+            if (l1node >= 0 && l1node < nrLocalNuma &&
+                ratio >= NM_AT(attr->strategyAttr.initRemoteMemRatio, l1node, srcNid)) {
+                NumaBitmapClear(&attr->numaAttr.numaNodes, srcNid);
             }
         }
+        bool migOutAll = true;
         for (int i = 0; i < GetProcessManager()->nrLocalNuma; i++) {
             if (!InAttrL1(attr, i)) {
                 continue;
             }
-            if (attr->migrateMode == MIG_MEMSIZE_MODE && attr->strategyAttr.memSize[i][srcNodeIndex] == 0) {
+            if (attr->migrateMode == MIG_MEMSIZE_MODE && NM_AT(attr->strategyAttr.memSize, i, srcNid) == 0) {
                 continue;
             }
-            attr->strategyAttr.initRemoteMemRatio[i][destNodeIndex] += ratio;
-            attr->strategyAttr.initRemoteMemRatio[i][srcNodeIndex] -= ratio;
-            attr->strategyAttr.memSize[i][destNodeIndex] += memSize;
-            if (attr->strategyAttr.memSize[i][srcNodeIndex] >= memSize) {
-                attr->strategyAttr.memSize[i][srcNodeIndex] -= memSize;
+            NM_AT(attr->strategyAttr.initRemoteMemRatio, i, destNid) += ratio;
+            NM_AT(attr->strategyAttr.initRemoteMemRatio, i, srcNid) -= ratio;
+            NM_AT(attr->strategyAttr.memSize, i, destNid) += memSize;
+            if (NM_AT(attr->strategyAttr.memSize, i, srcNid) >= memSize) {
+                NM_AT(attr->strategyAttr.memSize, i, srcNid) -= memSize;
             } else {
-                attr->strategyAttr.memSize[i][srcNodeIndex] = 0;
+                NM_AT(attr->strategyAttr.memSize, i, srcNid) = 0;
+            }
+            if (attr->migrateMode == MIG_MEMSIZE_MODE && NM_AT(attr->strategyAttr.memSize, i, srcNid) != 0) {
+                migOutAll = false;
             }
 
             SMAP_LOGGER_INFO("[change_remote] pid=%d local=%d old_remote=%d new_remote=%d old_sz=%llu new_sz=%llu",
-                             attr->pid, i, srcNodeIndex, destNodeIndex, attr->strategyAttr.memSize[i][srcNodeIndex],
-                             attr->strategyAttr.memSize[i][destNodeIndex]);
+                             attr->pid, i, srcNid, destNid, NM_AT(attr->strategyAttr.memSize, i, srcNid),
+                             NM_AT(attr->strategyAttr.memSize, i, destNid));
+        }
+        /* 部分迁移时保留原节点L2位，否则同源节点后续迁移请求可能会被拒绝 */
+        if (attr->migrateMode == MIG_MEMSIZE_MODE && migOutAll) {
+            NumaBitmapClear(&attr->numaAttr.numaNodes, srcNid);
         }
     } else if (GetRunMode() == MEM_POOL_MODE) {
         uint64_t srcMemSize = 0;
-        int remoteNidIndex;
+        /* srcNid 可能不在 migrateParam 中（remoteNumaCnt 为 0 或 stale 失配），
+         * 未命中时保持 -1，跳过对 migrateParam 的写入 */
+        int remoteNidIndex = -1;
         for (int i = 0; i < attr->remoteNumaCnt; i++) {
-            int srcNid = srcNodeIndex + nrLocalNuma;
             if (srcNid == attr->migrateParam[i].nid) {
                 srcMemSize = attr->migrateParam[i].memSize;
                 remoteNidIndex = i;
@@ -1068,10 +1270,12 @@ static void ChangePidRemoteMemory(ProcessAttr *attr, int srcNodeIndex, int destN
             }
         }
         if (memSize >= srcMemSize) {
-            ClearNodeBit(&attr->numaAttr.numaNodes, srcNodeIndex + LOCAL_NUMA_BITS);
-            attr->migrateParam[remoteNidIndex].nid = 0;
-            attr->migrateParam[remoteNidIndex].memSize = 0;
-        } else {
+            NumaBitmapClear(&attr->numaAttr.numaNodes, srcNid);
+            if (remoteNidIndex >= 0) {
+                attr->migrateParam[remoteNidIndex].nid = 0;
+                attr->migrateParam[remoteNidIndex].memSize = 0;
+            }
+        } else if (remoteNidIndex >= 0) {
             attr->migrateParam[remoteNidIndex].memSize -= memSize;
         }
 
@@ -1079,28 +1283,28 @@ static void ChangePidRemoteMemory(ProcessAttr *attr, int srcNodeIndex, int destN
             if (!InAttrL1(attr, i)) {
                 continue;
             }
-            attr->strategyAttr.memSize[i][destNodeIndex] += memSize;
-            if (attr->strategyAttr.memSize[i][srcNodeIndex] >= memSize) {
-                attr->strategyAttr.memSize[i][srcNodeIndex] -= memSize;
+            NM_AT(attr->strategyAttr.memSize, i, destNid) += memSize;
+            if (NM_AT(attr->strategyAttr.memSize, i, srcNid) >= memSize) {
+                NM_AT(attr->strategyAttr.memSize, i, srcNid) -= memSize;
             } else {
-                attr->strategyAttr.memSize[i][srcNodeIndex] = 0;
+                NM_AT(attr->strategyAttr.memSize, i, srcNid) = 0;
             }
         }
     }
 
-    AddAttrL2(attr, destNodeIndex + nrLocalNuma);
+    AddAttrL2(attr, destNid);
 
     if (GetRunMode() == WATERLINE_MODE && attr->migrateMode == MIG_MEMSIZE_MODE) {
         return;
     }
 
-    attr->remoteNumaCnt = GetL2Count(attr->numaAttr.numaNodes);
+    attr->remoteNumaCnt = NumaGetL2Count(&attr->numaAttr.numaNodes, GetNrLocalNuma());
     SMAP_LOGGER_INFO("========= remoteNumaCnt %d", attr->remoteNumaCnt);
     int targetIdx = -1;
     int zeroIdx = -1;
 
     for (int i = 0; i < attr->remoteNumaCnt; i++) {
-        if (attr->migrateParam[i].nid == (destNodeIndex + nrLocalNuma)) {
+        if (attr->migrateParam[i].nid == destNid) {
             targetIdx = i;
             break;
         }
@@ -1112,29 +1316,31 @@ static void ChangePidRemoteMemory(ProcessAttr *attr, int srcNodeIndex, int destN
     if (targetIdx != -1) {
         attr->migrateParam[targetIdx].memSize += memSize;
     } else if (zeroIdx != -1) {
-        attr->migrateParam[zeroIdx].nid = destNodeIndex + nrLocalNuma;
+        attr->migrateParam[zeroIdx].nid = destNid;
         attr->migrateParam[zeroIdx].memSize = memSize;
     }
 }
 
-static void ChangePidRemoteMemoryByNuma(ProcessAttr *attr, int srcNode, int destNode)
+static void ChangePidRemoteMemoryByNuma(ProcessAttr *attr, int srcNid, int destNid)
 {
     int nrLocalNuma = GetProcessManager()->nrLocalNuma;
     for (int i = 0; i < nrLocalNuma; i++) {
-        attr->strategyAttr.initRemoteMemRatio[i][destNode] = attr->strategyAttr.initRemoteMemRatio[i][srcNode];
-        attr->strategyAttr.initRemoteMemRatio[i][srcNode] = 0;
-        attr->strategyAttr.memSize[i][destNode] = attr->strategyAttr.memSize[i][srcNode];
-        attr->strategyAttr.memSize[i][srcNode] = 0;
+        NM_AT(attr->strategyAttr.initRemoteMemRatio, i, destNid) =
+            NM_AT(attr->strategyAttr.initRemoteMemRatio, i, srcNid);
+        NM_AT(attr->strategyAttr.initRemoteMemRatio, i, srcNid) = 0;
+        NM_AT(attr->strategyAttr.memSize, i, destNid) = NM_AT(attr->strategyAttr.memSize, i, srcNid);
+        NM_AT(attr->strategyAttr.memSize, i, srcNid) = 0;
     }
     for (int i = 0; i < attr->remoteNumaCnt; i++) {
-        if (attr->migrateParam[i].nid == srcNode + nrLocalNuma)
-            attr->migrateParam[i].nid = destNode + nrLocalNuma;
+        if (attr->migrateParam[i].nid == srcNid)
+            attr->migrateParam[i].nid = destNid;
     }
 }
 
 /*
- * Move the targetConfig entry from srcNid to destNid so that
- * BuildManagedTrackingNodes does not re-add the stale srcNid.
+ * Move the targetConfig entry from srcNid to destNid so that the stale srcNid
+ * is no longer a migration target; kernel tracking of srcNid drains naturally
+ * via idle reclaim once its pages are gone.
  */
 static void MoveProcessTargetConfig(ProcessAttr *attr, int srcNid, int destNid)
 {
@@ -1159,10 +1365,8 @@ int ChangePidRemoteByNuma(int srcNid, int destNid)
 {
     int i = 0;
     int maxProcessCnt = GetCurrentMaxNrPid();
-    int srcNode = srcNid - GetProcessManager()->nrLocalNuma;
-    int destNode = destNid - GetProcessManager()->nrLocalNuma;
     ProcessAttr *attr;
-    struct AccessAddPidPayload *payload = malloc(sizeof(struct AccessAddPidPayload) * maxProcessCnt);
+    struct AccessAddPidPayload *payload = calloc(maxProcessCnt, sizeof(struct AccessAddPidPayload));
     if (!payload) {
         SMAP_LOGGER_ERROR("ChangePidRemoteByNuma malloc payload failed.");
         return -ENOMEM;
@@ -1171,11 +1375,13 @@ int ChangePidRemoteByNuma(int srcNid, int destNid)
     SetChangePidRemoteMsgPayload(srcNid, destNid, &i, maxProcessCnt, payload);
     if (i == 0) {
         SMAP_LOGGER_INFO("ChangePidRemoteByNuma len: %d, no need to change.", i);
+        FreeRemotePayloadBitmaps(payload, maxProcessCnt);
         free(payload);
         return 0;
     }
     SMAP_LOGGER_INFO("ChangePidRemoteByNuma ioctl begin, len: %d.", i);
     int ret = AccessIoctlAddPid(i, payload);
+    FreeRemotePayloadBitmaps(payload, maxProcessCnt);
     free(payload);
     if (ret) {
         SMAP_LOGGER_ERROR("ChangePidRemoteByNuma ioctl failed: %d.", ret);
@@ -1190,11 +1396,11 @@ int ChangePidRemoteByNuma(int srcNid, int destNid)
         }
         SMAP_LOGGER_INFO("change pid %d L2 from %d to %d.", attr->pid, srcNid, destNid);
         for (int j = 0; j < GetProcessManager()->nrLocalNuma; j++) {
-            attr->strategyAttr.remoteNrPagesAfterMigrate[j][destNode] +=
-                attr->strategyAttr.remoteNrPagesAfterMigrate[j][srcNode];
-            attr->strategyAttr.remoteNrPagesAfterMigrate[j][srcNode] = 0;
+            NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, j, destNid) +=
+                NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, j, srcNid);
+            NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, j, srcNid) = 0;
         }
-        ChangePidRemoteMemoryByNuma(attr, srcNode, destNode);
+        ChangePidRemoteMemoryByNuma(attr, srcNid, destNid);
         MoveProcessTargetConfig(attr, srcNid, destNid);
         SetAttrL2(attr, destNid);
     }
@@ -1303,23 +1509,25 @@ int IsRemoteNumaMoveAllowed(int nid)
 
 static bool IsRemoteTargetMigOutDone(ProcessAttr *attr, int remoteNid, uint64_t targetPages)
 {
-    if (remoteNid < 0 || remoteNid >= MAX_NODES) {
+    if (!IsRemoteNidValid(remoteNid)) {
         SMAP_LOGGER_ERROR("Invalid remote node %d of pid %d.", remoteNid, attr->pid);
         return false;
     }
 
-    int remoteIdx = remoteNid - GetNrLocalNuma();
     uint64_t accountedPages = 0;
-    if (remoteIdx >= 0 && remoteIdx < REMOTE_NUMA_NUM) {
-        for (int local = 0; local < LOCAL_NUMA_NUM; local++) {
-            accountedPages += attr->strategyAttr.remoteNrPagesAfterMigrate[local][remoteIdx];
-        }
+    /* remoteNrPagesAfterMigrate 第一维仅分配 nrLocalNuma 行 */
+    int nrLocalNuma = GetNrLocalNuma();
+    for (int local = 0; local < nrLocalNuma; local++) {
+        accountedPages += NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, local, remoteNid);
     }
     uint64_t remotePages = attr->walkPage.nrPages[remoteNid];
     SMAP_LOGGER_INFO("Pid: %d, remote node: %d, target pages: %llu, accounted pages: %llu, current remote pages: %llu.",
                      attr->pid, remoteNid, targetPages, accountedPages, remotePages);
 
-    if (targetPages > 0 && accountedPages == targetPages) {
+    if (targetPages == 0) {
+        return accountedPages == 0 && remotePages == 0;
+    }
+    if (accountedPages == targetPages) {
         return true;
     }
     return remotePages == targetPages;
@@ -1345,12 +1553,16 @@ bool MigOutIsDone(ProcessAttr *attr, bool *isMultiNumaPid)
     pid_t pid = attr->pid;
 
     attr->enableSwap = false;
+    *isMultiNumaPid = IsMultiNumaVm(attr);
     /* 新迁移目标已暂存未生效：migrateParam 仍是上一轮配置，用它判定完成会在上一次
      * sync 刚结束时误判成功（旧账本/旧远端页数恰好等于旧目标），导致上层提前
      * remove。等待迁移周期 ApplyPendingMigrationTargets 生效后再判定。 */
     if (attr->pendingTargetConfigValid) {
-        *isMultiNumaPid = IsMultiNumaVm(attr);
         SMAP_LOGGER_INFO("Pid %d has a pending migration target, mig out is not done yet.", pid);
+        return false;
+    }
+    if (attr->syncWaitRemoteEmpty && !attr->syncWaitRemoteEmptySnapshotValid) {
+        SMAP_LOGGER_INFO("Pid %d is waiting for a fresh remote-empty page snapshot.", pid);
         return false;
     }
     if (IsMultiNumaVm(attr)) {
@@ -1366,7 +1578,7 @@ bool MigOutIsDone(ProcessAttr *attr, bool *isMultiNumaPid)
         ret = true;
     } else {
         int l2Node = GetAttrL2(attr);
-        if (l2Node < GetProcessManager()->nrLocalNuma || l2Node >= MAX_NODES) {
+        if (!IsRemoteNidValid(l2Node)) {
             SMAP_LOGGER_ERROR("Invalid l2Node %d of pid %d.", l2Node, pid);
             return false;
         }
@@ -1411,7 +1623,8 @@ static int SetPayloadValue(struct AccessAddPidPayload *payload, struct MigPidRem
         if (found < 0) {
             found = outCnt++;
             payload[found].pid = attr->pid;
-            payload[found].numaNodes = attr->numaAttr.numaNodes;
+            /* 需在副本上改位图，必须深拷贝，避免污染 attr 自身位图 */
+            (void)NumaBitmapCopy(&payload[found].numaNodes, &attr->numaAttr.numaNodes);
             payload[found].scanTime = attr->scanTime;
             payload[found].duration = attr->duration;
             payload[found].type = attr->scanType;
@@ -1419,13 +1632,28 @@ static int SetPayloadValue(struct AccessAddPidPayload *payload, struct MigPidRem
         }
         l1node = GetAttrL1(attr);
         l2node = msg->payloads[i].srcNid;
+        /* l1node 未命中返回 NUMA_NO_NODE；l2node 为外部输入的绝对 nid，
+         * 均须校验后才能作为 initRemoteMemRatio/memSize 的下标 */
+        if (l1node < 0 || l1node >= nrLocalNuma || !IsRemoteNidValid(l2node)) {
+            SMAP_LOGGER_ERROR("Pid %d invalid l1node %d or srcNid %d.", attr->pid, l1node, l2node);
+            PutProcessAttr(attr);
+            continue;
+        }
+        // 远端单numa->远端多numa，使用AddL2ByNid
         if (runMode == WATERLINE_MODE) {
-            if (msg->payloads[i].ratio >= attr->strategyAttr.initRemoteMemRatio[l1node][l2node - nrLocalNuma]) {
-                ClearNodeBit(&payload[found].numaNodes, l2node + (LOCAL_NUMA_BITS - nrLocalNuma));
+            bool clearSrc;
+            if (attr->migrateMode == MIG_MEMSIZE_MODE) {
+                clearSrc = msg->payloads[i].memSize >= NM_AT(attr->strategyAttr.memSize, l1node, l2node);
+            } else {
+                int initRatio = NM_AT(attr->strategyAttr.initRemoteMemRatio, l1node, l2node);
+                clearSrc = msg->payloads[i].ratio >= initRatio;
+            }
+            if (clearSrc) {
+                NumaBitmapClear(&payload[found].numaNodes, l2node);
             }
         } else {
-            if (msg->payloads[i].memSize >= attr->strategyAttr.memSize[l1node][l2node - nrLocalNuma]) {
-                ClearNodeBit(&payload[found].numaNodes, l2node + (LOCAL_NUMA_BITS - nrLocalNuma));
+            if (msg->payloads[i].memSize >= NM_AT(attr->strategyAttr.memSize, l1node, l2node)) {
+                NumaBitmapClear(&payload[found].numaNodes, l2node);
             }
         }
         AddL2ByNid(&payload[found].numaNodes, msg->payloads[i].destNid);
@@ -1442,7 +1670,8 @@ int ChangePidRemoteByPid(struct MigPidRemoteNumaIoctlMsg *msg)
         return -EINVAL;
     }
 
-    struct AccessAddPidPayload *payload = malloc(sizeof(struct AccessAddPidPayload) * maxProcessCnt);
+    /* calloc 清零：SetPayloadValue 存在 continue 跳过路径，被跳过条目的其余字段不得携带堆残留垃圾下发内核 */
+    struct AccessAddPidPayload *payload = calloc(maxProcessCnt, sizeof(struct AccessAddPidPayload));
     if (!payload) {
         SMAP_LOGGER_ERROR("ChangePidRemoteByPid malloc payload failed.");
         return -ENOMEM;
@@ -1450,12 +1679,14 @@ int ChangePidRemoteByPid(struct MigPidRemoteNumaIoctlMsg *msg)
 
     int payloadCnt = SetPayloadValue(payload, msg, msg->pidCnt);
     if (payloadCnt == 0) {
+        FreeRemotePayloadBitmaps(payload, maxProcessCnt);
         free(payload);
         SMAP_LOGGER_INFO("ChangePidRemoteByPid no valid payload.");
         return 0;
     }
     SMAP_LOGGER_INFO("ChangePidRemoteByPid ioctl begin, len: %d.", payloadCnt);
     int ret = AccessIoctlAddPid(payloadCnt, payload);
+    FreeRemotePayloadBitmaps(payload, maxProcessCnt);
     free(payload);
     if (ret) {
         SMAP_LOGGER_ERROR("ChangePidRemoteByNuma ioctl failed: %d.", ret);
@@ -1468,29 +1699,30 @@ int ChangePidRemoteByPid(struct MigPidRemoteNumaIoctlMsg *msg)
             PutProcessAttr(attr);
             continue;
         }
-        int srcNode = msg->payloads[i].srcNid - GetProcessManager()->nrLocalNuma;
-        int destNode = msg->payloads[i].destNid - GetProcessManager()->nrLocalNuma;
-        SMAP_LOGGER_INFO("change pid %d L2 from %d to %d.", attr->pid, msg->payloads[i].srcNid,
-                         msg->payloads[i].destNid);
-        if (GetL1Count(attr->numaAttr.numaNodes) > 1) { // 容器本地多numa
+        int srcNid = msg->payloads[i].srcNid;
+        int destNid = msg->payloads[i].destNid;
+        SMAP_LOGGER_INFO("change pid %d L2 from %d to %d.", attr->pid, srcNid, destNid);
+        if (NumaGetL1Count(&attr->numaAttr.numaNodes, GetNrLocalNuma()) > 1) { // 容器本地多numa
             for (int j = 0; j < GetProcessManager()->nrLocalNuma; j++) {
-                attr->strategyAttr.remoteNrPagesAfterMigrate[j][destNode] +=
-                    attr->strategyAttr.remoteNrPagesAfterMigrate[j][srcNode];
-                attr->strategyAttr.remoteNrPagesAfterMigrate[j][srcNode] = 0;
+                NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, j, destNid) +=
+                    NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, j, srcNid);
+                NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, j, srcNid) = 0;
             }
         } else {
             int l1node = GetAttrL1(attr);
-            attr->strategyAttr.remoteNrPagesAfterMigrate[l1node][destNode] += msg->payloads[i].successCnt;
-            attr->strategyAttr.remoteNrPagesAfterMigrate[l1node][srcNode] -= msg->payloads[i].successCnt;
+            /* l1node 未命中 L1 时返回 NUMA_NO_NODE，不可作 remoteNrPagesAfterMigrate 行下标 */
+            if (l1node >= 0 && l1node < GetNrLocalNuma()) {
+                NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, l1node, destNid) += msg->payloads[i].successCnt;
+                NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, l1node, srcNid) -= msg->payloads[i].successCnt;
+            }
         }
 
-        ChangePidRemoteMemory(attr, srcNode, destNode, msg->payloads[i].memSize, msg->payloads[i].ratio);
+        ChangePidRemoteMemory(attr, srcNid, destNid, msg->payloads[i].memSize, msg->payloads[i].ratio);
         /* Pair planning and V1 persistence both use targetConfig as their source of truth. */
-        ret = MoveProcessRemoteTarget(&attr->targetConfig, msg->payloads[i].srcNid, msg->payloads[i].destNid,
-                                      msg->payloads[i].memSize, msg->payloads[i].ratio);
+        ret = MoveProcessRemoteTarget(&attr->targetConfig, srcNid, destNid, msg->payloads[i].memSize,
+                                      msg->payloads[i].ratio);
         if (ret) {
-            SMAP_LOGGER_WARNING("Pid %d move Pair target %d to %d failed: %d.", attr->pid, msg->payloads[i].srcNid,
-                                msg->payloads[i].destNid, ret);
+            SMAP_LOGGER_WARNING("Pid %d move Pair target %d to %d failed: %d.", attr->pid, srcNid, destNid, ret);
         } else {
             attr->remoteNumaCnt = attr->targetConfig.count;
             /* Sync migrateParam from targetConfig so the strategy layer reads

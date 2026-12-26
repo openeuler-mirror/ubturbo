@@ -13,9 +13,11 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
+#include "securec.h"
 #include "smap_log_core.h"
 
 static SmapLogFile g_smapLogFile;
@@ -52,6 +54,7 @@ static int GetTimestamp(char *buffer, size_t bufSize)
 static FILE *OpenLogFile(const char *basePath)
 {
     char filePath[SMAP_LOG_MAX_PATH_LEN];
+    int fd;
     FILE *fp = NULL;
     int ret;
 
@@ -60,8 +63,18 @@ static FILE *OpenLogFile(const char *basePath)
         return NULL;
     }
 
-    fp = fopen(filePath, "a");
+    fd = open(filePath, O_CREAT | O_WRONLY | O_APPEND, 0600);
+    if (fd < 0) {
+        return NULL;
+    }
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        return NULL;
+    }
+
+    fp = fdopen(fd, "a");
     if (fp == NULL) {
+        close(fd);
         return NULL;
     }
 
@@ -148,6 +161,7 @@ int SmapLogCoreInit(const SmapLogConfig *config)
     ret = snprintf_s(g_smapLogFile.basePath, sizeof(g_smapLogFile.basePath), sizeof(g_smapLogFile.basePath) - 1, "%s",
                      config->filePath);
     if (ret == -1) {
+        pthread_mutex_destroy(&g_smapLogFile.lock);
         return -EINVAL;
     }
 
@@ -236,7 +250,7 @@ int SmapLogCoreWrite(int level, const char *prefix, const char *message)
         }
     }
 
-    if (fprintf(g_smapLogFile.fileHandle, logLine) != lineLen) {
+    if (fprintf(g_smapLogFile.fileHandle, "%s", logLine) != lineLen) {
         pthread_mutex_unlock(&g_smapLogFile.lock);
         return -EIO;
     }

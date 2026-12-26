@@ -10,9 +10,14 @@
 #include "turbo_module_smap.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#include <filesystem>
+#include <cerrno>
+#include <cstdint>
 #include <fstream>
+#include <mutex>
+#include <shared_mutex>
 
 #include "client/ulog.h"
 #include "smap_handler_msg.h"
@@ -24,11 +29,13 @@ using namespace turbo::smap::codec;
 using namespace turbo::ipc::server;
 using namespace turbo::smap::ulog;
 
-namespace fs = std::filesystem;
-
 namespace turbo::smap {
 
 const std::string FILE_NAME = "/dev/shm/ubturbo_page_type.dat";
+
+// freq查询数组长度上限: 支持 8GB 的 4K 页虚机全量查询(8GB / 4KB = 2M 页),
+// 同时防止未校验 lengthIn 造成 GB 级分配
+constexpr uint32_t SMAP_QUERY_FREQ_LENGTH_MAX = 2U * 1024 * 1024;
 
 constexpr const char *LIB_SMAP_PATH = "/usr/lib64/libsmap.so";
 
@@ -53,6 +60,12 @@ static SmapMigrateRemoteNumaFunc g_smapMigrateRemoteNuma = nullptr;
 static SmapMigratePidRemoteNumaFunc g_smapMigratePidRemoteNuma = nullptr;
 static SmapQueryProcessConfigFunc g_smapQueryProcessConfig = nullptr;
 static SmapQueryRemoteNumaFreqFunc g_smapQueryRemoteNumaFreq = nullptr;
+
+// libsmap.so 延迟加载：启动时缺库不致命，首次 IPC 请求时补充加载函数指针。
+// 请求路径持共享锁直至 handler 执行结束，加载/卸载持独占锁，
+// 避免 Stop 卸载 so 时仍有在途请求执行已解除映射的代码；g_smapReady 为指针可用的唯一判据
+static std::shared_mutex g_smapLoadMutex;
+static bool g_smapReady = false;
 
 RetCode SmapMigrateOutHandler(const TurboByteBuffer &inputBuffer, TurboByteBuffer &outputBuffer)
 {
@@ -353,6 +366,10 @@ RetCode SmapQueryFreqHandler(const TurboByteBuffer &inputBuffer, TurboByteBuffer
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] SmapQueryFreqHandler DecodeRequest error " << ret;
         return TURBO_ERROR;
     }
+    if (lengthIn == 0 || lengthIn > SMAP_QUERY_FREQ_LENGTH_MAX) {
+        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] SmapQueryFreqHandler invalid lengthIn " << lengthIn;
+        return TURBO_ERROR;
+    }
     uint16_t *data = (uint16_t *)malloc(sizeof(uint16_t) * lengthIn);
     if (!data) {
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] SmapQueryFreqHandler malloc date error ";
@@ -471,7 +488,8 @@ RetCode SmapQueryProcessConfigHandler(const TurboByteBuffer &inputBuffer, TurboB
             << "[Smap] SmapQueryProcessConfigHandler DecodeRequest error " << ret;
         return TURBO_ERROR;
     }
-    if (inLen <= 0) {
+    // inLen 上限与客户端 SDK 侧校验保持一致，防止超大值 VLA 导致栈溢出
+    if (inLen <= 0 || inLen > MAX_4K_PROCESSES_CNT) {
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE)
             << "[Smap] SmapQueryProcessConfigHandler DecodeRequest invalid inLen " << inLen;
         return TURBO_ERROR;
@@ -497,6 +515,12 @@ RetCode SmapQueryRemoteNumaFreqHandler(const TurboByteBuffer &inputBuffer, Turbo
     if (ret) {
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE)
             << "[Smap] SmapQueryRemoteNumaFreqHandler DecodeRequest error " << ret;
+        return TURBO_ERROR;
+    }
+    // len 上限与客户端 SDK 侧校验保持一致，防止超大值 VLA 导致栈溢出
+    if (len == 0 || len > SMAP_MAX_NUMNODES) {
+        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] SmapQueryRemoteNumaFreqHandler invalid len " << len;
+        delete[] numa;
         return TURBO_ERROR;
     }
     uint64_t freq[len];
@@ -635,6 +659,7 @@ void StubSmapPtr()
     g_smapMigratePidRemoteNuma = StubSmapMigratePidRemoteNuma;
     g_smapQueryProcessConfig = StubSmapQueryProcessConfig;
     g_smapQueryRemoteNumaFreq = StubSmapQueryRemoteNumaFreq;
+    g_smapReady = true;
 }
 #endif
 
@@ -644,6 +669,7 @@ int OpenSmapHandler()
     g_smapHandler = dlopen(LIB_SMAP_PATH, RTLD_LAZY);
     if (!g_smapHandler) {
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] Cannot load library";
+        g_smapReady = false;
         return -ENOENT;
     }
 
@@ -680,13 +706,16 @@ int OpenSmapHandler()
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] Smap function not found";
         dlclose(g_smapHandler);
         g_smapHandler = nullptr;
+        g_smapReady = false;
         return -EINVAL;
     }
+    g_smapReady = true;
     return 0;
 }
 
 void CloseSmapHandler()
 {
+    g_smapReady = false;
     if (g_smapHandler) {
         dlclose(g_smapHandler);
         g_smapHandler = nullptr;
@@ -694,28 +723,114 @@ void CloseSmapHandler()
     }
 }
 
+// 卸载 libsmap.so 前先停止 smap，join 掉内部扫描线程，避免残留线程跳进已解除映射的代码段导致 SIGSEGV
+// 仅在 smap 已成功加载时调用；若之前已停止，ubturbo_smap_stop 返回 -EPERM 属正常情况
+static void StopAndCloseSmap()
+{
+    if (g_smapHandler != nullptr && g_smapStop != nullptr) {
+        int res = g_smapStop();
+        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] ubturbo_smap_stop before unload, ret: " << res;
+    }
+    CloseSmapHandler();
+}
+
+// 按 pageType 状态文件恢复 SMAP 初始化，启动与延迟加载共用
+static RetCode InitSmapFromPageTypeFile()
+{
+    if (!TurboModuleSmap::PageTypeFileExists()) {
+        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] PageType file does not exist, not initializating smap.";
+        return TURBO_OK;
+    }
+    uint32_t pageType;
+    RetCode ret = TurboModuleSmap::LoadPageType(pageType);
+    if (ret != TURBO_OK) {
+        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE)
+            << "[Smap] PageType file exists but could not be loaded, not initializating smap.";
+        return TURBO_OK;
+    }
+
+    int res = g_smapInit(pageType, SmapToTurboLog);
+    if (res == 0) {
+        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] ubturbo_smap_start scucess from pageType file.";
+    } else if (res == -1) {
+        UBTURBO_LOG_WARN(MODULE_NAME, MODULE_CODE) << "[Smap] ubturbo_smap_start already initialized.";
+    } else if (res < -1) {
+        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] ubturbo_smap_start failed, ret : " << res;
+        return TURBO_ERROR;
+    }
+
+    return TURBO_OK;
+}
+
+// 首次请求时补充加载 libsmap.so 并解析函数指针；已加载则直接放行。
+// 调用方须持有共享锁；加载时升级为独占锁，完成后恢复共享锁，
+// 使互斥范围覆盖整个 handler 执行期，Stop 的独占锁不会与在途请求重叠
+static bool EnsureSmapLoaded(std::shared_lock<std::shared_mutex> &lock)
+{
+    if (g_smapReady) {
+        return true;
+    }
+    lock.unlock();
+    std::unique_lock<std::shared_mutex> uniqueLock(g_smapLoadMutex);
+    if (!g_smapReady) {
+        if (OpenSmapHandler() != 0) {
+            UBTURBO_LOG_WARN(MODULE_NAME, MODULE_CODE)
+                << "[Smap] libsmap.so still not available, retry on next request.";
+            return false;
+        }
+        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] libsmap.so loaded on demand.";
+        if (InitSmapFromPageTypeFile() != TURBO_OK) {
+            // 初始化失败前可能已产生内部线程，与 Stop 约定一致：先停止 smap 再卸载
+            StopAndCloseSmap();
+            return false;
+        }
+    }
+    uniqueLock.unlock();
+    lock.lock();
+    return true;
+}
+
+// IPC 注册包装器：请求到达时确保函数指针已加载，再转发给真实 handler
+template <RetCode (*Handler)(const TurboByteBuffer &, TurboByteBuffer &)>
+RetCode SmapLazyLoadHandler(const TurboByteBuffer &inputBuffer, TurboByteBuffer &outputBuffer)
+{
+    // 共享锁覆盖 handler 执行全程，阻止 Stop 在请求执行期间 dlclose
+    std::shared_lock<std::shared_mutex> lock(g_smapLoadMutex);
+    if (!EnsureSmapLoaded(lock)) {
+        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] libsmap.so not loaded, request rejected.";
+        return TURBO_ERROR;
+    }
+    return Handler(inputBuffer, outputBuffer);
+}
+
 void RegSmapHandler()
 {
-    uint32_t ret = UBTurboRegIpcService("ubturbo_smap_migrate_out", SmapMigrateOutHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_migrate_out_grouped", SmapMigrateOutGroupedHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_migrate_back", SmapMigrateBackHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_remove", SmapRemoveHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_node_enable", SmapEnableNodeHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_start", SmapInitHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_stop", SmapStopHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_urgent_migrate_out", SmapUrgentMigrateOutHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_process_tracking_add", SmapAddProcessTrackingHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_process_tracking_remove", SmapRemoveProcessTrackingHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_process_migrate_enable", SmapEnableProcessMigrateHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_remote_numa_info_set", SetSmapRemoteNumaInfoHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_freq_query", SmapQueryFreqHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_run_mode_set", SetSmapRunModeHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_is_running", SmapIsRunningHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_migrate_out_sync", SmapMigrateOutSyncHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_remote_numa_migrate", SmapMigrateRemoteNumaHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_pid_remote_numa_migrate", SmapMigratePidRemoteNumaHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_process_config_query", SmapQueryProcessConfigHandler);
-    ret |= UBTurboRegIpcService("ubturbo_smap_remote_numa_freq_query", SmapQueryRemoteNumaFreqHandler);
+    uint32_t ret = UBTurboRegIpcService("ubturbo_smap_migrate_out", SmapLazyLoadHandler<SmapMigrateOutHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_migrate_out_grouped", SmapLazyLoadHandler<SmapMigrateOutGroupedHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_migrate_back", SmapLazyLoadHandler<SmapMigrateBackHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_remove", SmapLazyLoadHandler<SmapRemoveHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_node_enable", SmapLazyLoadHandler<SmapEnableNodeHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_start", SmapLazyLoadHandler<SmapInitHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_stop", SmapLazyLoadHandler<SmapStopHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_urgent_migrate_out", SmapLazyLoadHandler<SmapUrgentMigrateOutHandler>);
+    ret |=
+        UBTurboRegIpcService("ubturbo_smap_process_tracking_add", SmapLazyLoadHandler<SmapAddProcessTrackingHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_process_tracking_remove",
+                                SmapLazyLoadHandler<SmapRemoveProcessTrackingHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_process_migrate_enable",
+                                SmapLazyLoadHandler<SmapEnableProcessMigrateHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_remote_numa_info_set", SmapLazyLoadHandler<SetSmapRemoteNumaInfoHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_freq_query", SmapLazyLoadHandler<SmapQueryFreqHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_run_mode_set", SmapLazyLoadHandler<SetSmapRunModeHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_is_running", SmapLazyLoadHandler<SmapIsRunningHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_migrate_out_sync", SmapLazyLoadHandler<SmapMigrateOutSyncHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_remote_numa_migrate", SmapLazyLoadHandler<SmapMigrateRemoteNumaHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_pid_remote_numa_migrate",
+                                SmapLazyLoadHandler<SmapMigratePidRemoteNumaHandler>);
+    ret |=
+        UBTurboRegIpcService("ubturbo_smap_process_config_query", SmapLazyLoadHandler<SmapQueryProcessConfigHandler>);
+    ret |= UBTurboRegIpcService("ubturbo_smap_remote_numa_freq_query",
+                                SmapLazyLoadHandler<SmapQueryRemoteNumaFreqHandler>);
     if (ret != 0) {
         UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] UBTurboRegIpcService failed.";
     }
@@ -756,40 +871,25 @@ RetCode TurboModuleSmap::Init()
 RetCode TurboModuleSmap::Start()
 {
     if (OpenSmapHandler()) {
-        return TURBO_ERROR;
+        // 缺库时降级启动：IPC 服务照常注册，首次请求时由 SmapLazyLoadHandler 补充加载
+        UBTURBO_LOG_WARN(MODULE_NAME, MODULE_CODE)
+            << "[Smap] libsmap.so not available at startup, smap handlers will load it on first request.";
     }
     RegSmapHandler();
     UpstreamSubscribeLogger(SmapHandlerMsgToTurboLog);
 
-    if (!PageTypeFileExists()) {
-        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] PageType file does not exist, not initializating smap.";
+    if (!g_smapReady) {
         return TURBO_OK;
     }
-    uint32_t pageType;
-    RetCode ret = LoadPageType(pageType);
-    if (ret != TURBO_OK) {
-        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE)
-            << "[Smap] PageType file exists but could not be loaded, not initializating smap.";
-        return TURBO_OK;
-    }
-
-    int res = g_smapInit(pageType, SmapToTurboLog);
-    if (res == 0) {
-        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] ubturbo_smap_start scucess from pageType file.";
-    } else if (res == -1) {
-        UBTURBO_LOG_WARN(MODULE_NAME, MODULE_CODE) << "[Smap] ubturbo_smap_start already initialized.";
-    } else if (res < -1) {
-        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] ubturbo_smap_start failed, ret : " << res;
-        return TURBO_ERROR;
-    }
-
-    return TURBO_OK;
+    return InitSmapFromPageTypeFile();
 }
 
 void TurboModuleSmap::Stop()
 {
     UnRegSmapHandler();
-    CloseSmapHandler();
+    // 独占锁等待所有在途请求执行结束，再停止并卸载，避免 handler 跳进已解除映射的代码段
+    std::unique_lock<std::shared_mutex> lock(g_smapLoadMutex);
+    StopAndCloseSmap();
 }
 
 void TurboModuleSmap::UnInit() {}
@@ -801,48 +901,49 @@ std::string TurboModuleSmap::Name()
 
 RetCode TurboModuleSmap::SavePageType(uint32_t pageType)
 {
-    std::ofstream outFile(FILE_NAME, std::ios::binary);
-    if (outFile) {
-        outFile.write(reinterpret_cast<const char *>(&pageType), sizeof(pageType));
-        outFile.close();
+    /*
+     * 文件位于 world-writable 的 /dev/shm，必须走 fd 级安全写入：
+     * - O_NOFOLLOW: 目标是符号链接时直接失败（ELOOP），消除链接跟随攻击；
+     * - O_CREAT|0600: 创建即 600，消除"先 0644 后收紧"的权限窗口；
+     * - fchmod(fd): 对已存在的旧文件（历史版本可能遗留 0644）在 fd 上纠正权限，
+     *   不经过路径，免疫"检查后替换"竞态。
+     */
+    int fd = open(FILE_NAME.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] Error opening file for writing: " << strerror(errno);
+        return TURBO_ERROR;
+    }
+    (void)fchmod(fd, S_IRUSR | S_IWUSR);
 
-        if (fs::is_symlink(FILE_NAME)) {
-            UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE)
-                << "[Smap] Cannot modify permissions of a symbolic link: " << FILE_NAME << ".";
-            return TURBO_ERROR;
-        }
-
-        // 设置权限为 600 (owner read + write)
-        std::error_code ec;
-        fs::permissions(FILE_NAME, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
-        if (ec) {
-            UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] Failed to set file permissions: " << ec.message();
-            return TURBO_ERROR;
-        }
-
-        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] PageType saved to file with permissions 600.";
-    } else {
-        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] Error opening file for writing.";
+    ssize_t written = write(fd, &pageType, sizeof(pageType));
+    close(fd);
+    if (written != sizeof(pageType)) {
+        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] Error writing pageType.";
         return TURBO_ERROR;
     }
 
+    UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] PageType saved to file with permissions 600.";
     return TURBO_OK;
 }
 
 RetCode TurboModuleSmap::LoadPageType(uint32_t &pageType)
 {
     pageType = 0;
-    std::ifstream inFile(FILE_NAME, std::ios::binary);
-    if (inFile) {
-        inFile.read(reinterpret_cast<char *>(&pageType), sizeof(pageType));
-        inFile.close();
-        UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] PageType loaded from file: " << pageType << "\n";
-    } else {
-        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE)
-            << "[Smap] Error opening file for reading or file does not exist.\n";
+    /* 与写入侧一致：O_NOFOLLOW 拒绝符号链接，避免读取被替换的文件内容 */
+    int fd = open(FILE_NAME.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] Error opening file for reading or file does not exist.";
         return TURBO_ERROR;
     }
 
+    ssize_t bytesRead = read(fd, &pageType, sizeof(pageType));
+    close(fd);
+    if (bytesRead != sizeof(pageType)) {
+        UBTURBO_LOG_ERROR(MODULE_NAME, MODULE_CODE) << "[Smap] Error reading pageType.";
+        return TURBO_ERROR;
+    }
+
+    UBTURBO_LOG_INFO(MODULE_NAME, MODULE_CODE) << "[Smap] PageType loaded from file: " << pageType;
     return TURBO_OK;
 }
 

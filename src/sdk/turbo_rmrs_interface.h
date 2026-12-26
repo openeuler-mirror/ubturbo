@@ -50,7 +50,7 @@ struct MigrateStrategyParamRMRS {
 
 struct VMMigrateOutParam {
     pid_t pid;
-    uint64_t memSize;   // 迁出预设比例
+    uint64_t memSize;   // 迁出预设大小
     uint16_t desNumaId; // 迁移远端numa
 };
 

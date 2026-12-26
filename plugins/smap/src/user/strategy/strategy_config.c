@@ -9,16 +9,15 @@
  */
 #include <stdio.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <limits.h>
-#include <sys/stat.h>
+#include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include "smap_user_log.h"
 #include "securec.h"
+#include "manage/thread_pool.h"
 #include "strategy_config.h"
 
-#define STRATEGY_CONFIG_ENTRY 18
 #define STRATEGY_CONFIG_BUFFSIZE 500
 
 #define RETURN_OK 0
@@ -57,20 +56,35 @@
 #define DEFAULT_GROUP_SWAP_LOCAL_WATERMARK_RATIO 95
 #define MIN_GROUP_SWAP_LOCAL_WATERMARK_RATIO 0
 
-#define MAX_MIGRATE_MODE 2
-#define DEFAULT_MIGRATE_MODE 1
+#define MAX_MIGRATE_MODE 1 /* only LD_ST/URMA modes */
+#define DEFAULT_MIGRATE_MODE 0
 #define MIN_MIGRATE_MODE 0
-
-#define DEFAULT_MIGRATE_MODE_ENABLE 0
 
 #define MAX_UB_BW_THRESHOLD 65535
 #define DEFAULT_UB_BW_THRESHOLD 0
+
+#define MAX_REMOTE_SCAN_MODE 2
+#define DEFAULT_REMOTE_SCAN_MODE 1 /* soft+hard */
+#define MIN_REMOTE_SCAN_MODE 0
+
+#define MAX_L3_COLD_THRESHOLD 62
+#define DEFAULT_L3_COLD_THRESHOLD 30
+#define MIN_L3_COLD_THRESHOLD 1
 
 #define RADIX_10 10UL
 
 #define SYS_CPU_POSSIBLE "/sys/devices/system/cpu/possible"
 
-/* 从 /sys/devices/system/cpu/possible 读取有效的 CPU 范围 */
+/* common config key prefix, for unknown-key detection */
+#define CONFIG_KEY_PREFIX "smap."
+#define CONFIG_KEY_PREFIX_LEN (sizeof(CONFIG_KEY_PREFIX) - 1)
+
+/* config file path is fixed in this module, installed by RPM, callers pass nothing */
+#define STRATEGY_CONFIG_PATH "/opt/ubturbo/conf/smap/smap_strategy.conf"
+
+#define MAX_CONFIG_VAL_LEN 64
+
+/* read valid cpu range from /sys/devices/system/cpu/possible */
 static void GetSystemCpuRange(uint32_t *cpuMin, uint32_t *cpuMax)
 {
     *cpuMin = 0;
@@ -90,7 +104,7 @@ static void GetSystemCpuRange(uint32_t *cpuMin, uint32_t *cpuMax)
     }
     (void)fclose(fp);
 
-    /* 解析 "min-max" 格式，例如 "0-127" */
+    /* parse "min-max" format, e.g. "0-127" */
     uint32_t min = 0, max = 0;
     if (sscanf_s(buf, "%u-%u", &min, &max) != 2) {
         SMAP_LOGGER_ERROR("Parse %s failed, content:%s, use default cpu range 0-0.", SYS_CPU_POSSIBLE, buf);
@@ -102,43 +116,61 @@ static void GetSystemCpuRange(uint32_t *cpuMin, uint32_t *cpuMax)
     SMAP_LOGGER_DEBUG("System cpu range: %u-%u.", *cpuMin, *cpuMax);
 }
 
-typedef struct {
-    uint32_t scanPeriod;
-    uint32_t migratePeriod;
-    uint32_t remoteFreqPercentile;
-    uint32_t slowThreshold;
-    uint64_t freqWt;
-    uint32_t remoteHotThreshold;
-    uint32_t groupSwapRatio;
-    uint32_t groupSwapMinRemoteFreq;
-    uint32_t groupSwapMinFreqGain;
-    uint32_t groupSwapLocalWatermarkRatio;
-    uint32_t migrateMode;
-    bool migrateModeChanged;
-    bool migrateModeEnable;
-    bool zeroFreqMigrateEnable;
-    bool adaptiveRatioEnable;
-    bool fileConfSwitch;
-    bool scanPeriodChanged;
-    bool migratePeriodChanged;
-    bool scanCpuChanged;
-    uint32_t scanCpuMin;
-    uint32_t scanCpuMax;
-    uint32_t ubBwThreshold;
-} StrategyConfig;
+/* struct StrategyConfig is defined in strategy_config.h (single source) */
 
 static StrategyConfig g_tmpStrategyConfig;
 
 static StrategyConfig g_strategyConfig;
 
-typedef int32_t (*StrategyConfigReadFunc)(char *substr, char *value);
+/* idempotency guard: InitStrategyConfig runs only once (first StrategyConfigRead),
+ * so periodic reload never resets runtime config to defaults */
+static bool g_strategyConfigInited = false;
 
-typedef struct {
+typedef struct StrategyConfigReadElem {
     char *substr;
-    StrategyConfigReadFunc func;
-    uint32_t needCfg;
-    uint32_t realCfg;
+    bool seen; /* seen in current pass, for duplicate-key detection */
+    int32_t (*func)(char *substr, char *value);
 } StrategyConfigReadElem;
+
+/* shared range check with unified logging */
+static int32_t ValidateIntRange(uint64_t value, uint64_t min, uint64_t max, const char *substr)
+{
+    if (value < min || value > max) {
+        SMAP_LOGGER_ERROR("Config value(%llu) invalid, range(%llu-%llu), key:%s.", (unsigned long long)value,
+                          (unsigned long long)min, (unsigned long long)max, substr);
+        return RETURN_ERROR;
+    }
+    return RETURN_OK;
+}
+
+/* immediate warn on parse error: never blocks, bad key keeps current value */
+static void WarnParseError(int lineNo, const char *fmt, ...)
+{
+    char msg[STRATEGY_CONFIG_BUFFSIZE];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf_s(msg, sizeof(msg), sizeof(msg) - 1, fmt, args);
+    va_end(args);
+    if (n < 0) {
+        msg[0] = '\0'; /* on format failure keep line-number-only log, avoid uninitialized output */
+    }
+    SMAP_LOGGER_WARNING("Line %d: %s", lineNo, msg);
+}
+
+bool GetAdaptivePeriodEnableConfig(void)
+{
+    return g_strategyConfig.adaptivePeriodEnable;
+}
+
+void GetAdaptivePeriods(bool slow, uint32_t *scan, uint32_t *migrate)
+{
+    *scan = slow ? DEFAULT_ADAPTIVE_SLOW_SCAN_PERIOD : DEFAULT_SCAN_PERIOD;
+    *migrate = slow ? DEFAULT_ADAPTIVE_SLOW_MIGRATE_PERIOD : DEFAULT_MIGRATE_PERIOD;
+    if (GetFileConfSwitchConfig()) {
+        *scan = slow ? g_strategyConfig.adaptiveSlowScanPeriod : g_strategyConfig.adaptiveFastScanPeriod;
+        *migrate = slow ? g_strategyConfig.adaptiveSlowMigratePeriod : g_strategyConfig.adaptiveFastMigratePeriod;
+    }
+}
 
 uint32_t GetScanPeriodConfig(void)
 {
@@ -194,6 +226,7 @@ uint32_t GetMigrateModeConfig(void)
 {
     return g_strategyConfig.migrateMode;
 }
+
 bool GetMigrateModeChanged(void)
 {
     return g_strategyConfig.migrateModeChanged;
@@ -202,11 +235,6 @@ bool GetMigrateModeChanged(void)
 void SetMigrateModeChanged(bool val)
 {
     g_strategyConfig.migrateModeChanged = val;
-}
-
-bool GetMigrateModeEnableConfig(void)
-{
-    return g_strategyConfig.migrateModeEnable;
 }
 
 uint32_t GetScanCpuMinConfig(void)
@@ -229,6 +257,11 @@ void SetScanCpuChanged(bool val)
     g_strategyConfig.scanCpuChanged = val;
 }
 
+bool GetScanCpuConfigured(void)
+{
+    return g_strategyConfig.scanCpuConfigured;
+}
+
 bool GetZeroFreqMigrateEnableConfig(void)
 {
     return g_strategyConfig.zeroFreqMigrateEnable;
@@ -244,33 +277,92 @@ bool GetFileConfSwitchConfig(void)
     return g_strategyConfig.fileConfSwitch;
 }
 
-bool GetScanPeriodChanged(void)
-{
-    return g_strategyConfig.scanPeriodChanged;
-}
-
-bool GetMigratePeriodChanged(void)
-{
-    return g_strategyConfig.migratePeriodChanged;
-}
-
-void SetScanPeriodChanged(bool val)
-{
-    g_strategyConfig.scanPeriodChanged = val;
-}
-
-void SetMigratePeriodChanged(bool val)
-{
-    g_strategyConfig.migratePeriodChanged = val;
-}
-
 uint32_t GetUbBwThresholdConfig(void)
 {
     return g_strategyConfig.ubBwThreshold;
 }
 
+uint32_t GetRemoteScanModeConfig(void)
+{
+    return g_strategyConfig.remoteScanMode;
+}
+
+bool GetRemoteScanModeChanged(void)
+{
+    return g_strategyConfig.remoteScanModeChanged;
+}
+
+void SetRemoteScanModeChanged(bool val)
+{
+    g_strategyConfig.remoteScanModeChanged = val;
+}
+
+bool GetSwapEnableConfig(void)
+{
+    return g_strategyConfig.swapEnable;
+}
+
+uint32_t GetL3ColdThresholdConfig(void)
+{
+    return g_strategyConfig.l3ColdThreshold;
+}
+
+bool GetSwapEnableChanged(void)
+{
+    return g_strategyConfig.swapEnableChanged;
+}
+
+void SetSwapEnableChanged(bool val)
+{
+    g_strategyConfig.swapEnableChanged = val;
+}
+
+bool GetL3ColdThresholdChanged(void)
+{
+    return g_strategyConfig.l3ColdThresholdChanged;
+}
+
+void SetL3ColdThresholdChanged(bool val)
+{
+    g_strategyConfig.l3ColdThresholdChanged = val;
+}
+
+/*
+ * Kernel hugetlb-swap support is a property of the running kernel; it shows
+ * up as a HugePages_Swap row in /proc/meminfo. Probed once at init time so
+ * the swap-config ioctl delivers the capability to the kernel.
+ */
+#define MEMINFO_PATH "/proc/meminfo"
+static bool DetectHugetlbSwapSupport(void)
+{
+    FILE *fp = fopen(MEMINFO_PATH, "r");
+    char line[256];
+    bool supported = false;
+
+    if (fp == NULL) {
+        SMAP_LOGGER_WARNING("Read %s failed, hugetlb swap disabled.", MEMINFO_PATH);
+        return false;
+    }
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, "HugePages_Swap", strlen("HugePages_Swap")) == 0) {
+            supported = true;
+            break;
+        }
+    }
+    (void)fclose(fp);
+    return supported;
+}
+
+bool GetHugetlbSwapSupported(void)
+{
+    return g_strategyConfig.hugetlbSwapSupported;
+}
+
 static int32_t ConfigReadValueToInt(char *pvalue, uint32_t *resultvalue)
 {
+    if (*pvalue == '\0') {
+        return RETURN_ERROR;
+    }
     uint64_t result = 0;
     while (*pvalue != '\0') {
         if (*pvalue >= '0' && *pvalue <= '9') {
@@ -288,87 +380,128 @@ static int32_t ConfigReadValueToInt(char *pvalue, uint32_t *resultvalue)
     return RETURN_OK;
 }
 
+static void ConfigReadTrim(char *str);
+
+static int32_t ConfigAdaptivePeriodEnable(char *substr, char *value)
+{
+    if (strcmp(value, "true") == 0) {
+        g_tmpStrategyConfig.adaptivePeriodEnable = true;
+    } else if (strcmp(value, "false") == 0) {
+        g_tmpStrategyConfig.adaptivePeriodEnable = false;
+    } else {
+        SMAP_LOGGER_ERROR("Invalid adaptive period switch, key:%s, value:%s.", substr, value);
+        return RETURN_ERROR;
+    }
+    return RETURN_OK;
+}
+
+static int32_t ConfigAdaptivePeriodValue(char *key, char *value, uint32_t *period, bool scan)
+{
+    uint32_t parsed;
+    if (ConfigReadValueToInt(value, &parsed) != RETURN_OK ||
+        ValidateIntRange(parsed, scan ? MIN_SCAN_PERIOD : MIN_MIGRATE_PERIOD,
+                         scan ? MAX_SCAN_PERIOD : MAX_MIGRATE_PERIOD, key) != RETURN_OK) {
+        return RETURN_ERROR;
+    }
+    *period = parsed;
+    return RETURN_OK;
+}
+
+static int32_t ConfigAdaptiveFastScanPeriod(char *key, char *value)
+{
+    return ConfigAdaptivePeriodValue(key, value, &g_tmpStrategyConfig.adaptiveFastScanPeriod, true);
+}
+
+static int32_t ConfigAdaptiveFastMigratePeriod(char *key, char *value)
+{
+    return ConfigAdaptivePeriodValue(key, value, &g_tmpStrategyConfig.adaptiveFastMigratePeriod, false);
+}
+
+static int32_t ConfigAdaptiveSlowScanPeriod(char *key, char *value)
+{
+    return ConfigAdaptivePeriodValue(key, value, &g_tmpStrategyConfig.adaptiveSlowScanPeriod, true);
+}
+
+static int32_t ConfigAdaptiveSlowMigratePeriod(char *key, char *value)
+{
+    return ConfigAdaptivePeriodValue(key, value, &g_tmpStrategyConfig.adaptiveSlowMigratePeriod, false);
+}
+
 static int32_t ConfigScanPeriod(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    int32_t ret = ConfigReadValueToInt(value, &g_tmpStrategyConfig.scanPeriod);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config scan period read failed, key:%s.", substr);
         return ret;
     }
-    if (g_tmpStrategyConfig.scanPeriod < MIN_SCAN_PERIOD || g_tmpStrategyConfig.scanPeriod > MAX_SCAN_PERIOD) {
-        SMAP_LOGGER_ERROR("Config scan period(%d) invalid, range(%d-%d), key:%s.", g_tmpStrategyConfig.scanPeriod,
-                          MIN_SCAN_PERIOD, MAX_SCAN_PERIOD, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(v, MIN_SCAN_PERIOD, MAX_SCAN_PERIOD, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
+    g_tmpStrategyConfig.scanPeriod = v;
     return RETURN_OK;
 }
 
 static int32_t ConfigMigratePeriod(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    int32_t ret = ConfigReadValueToInt(value, &g_tmpStrategyConfig.migratePeriod);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config migrate period read failed, key:%s.", substr);
         return ret;
     }
-    if (g_tmpStrategyConfig.migratePeriod < MIN_MIGRATE_PERIOD ||
-        g_tmpStrategyConfig.migratePeriod > MAX_MIGRATE_PERIOD) {
-        SMAP_LOGGER_ERROR("Config migrate period(%d) invalid, range(%d-%d), key:%s.", g_tmpStrategyConfig.migratePeriod,
-                          MIN_MIGRATE_PERIOD, MAX_MIGRATE_PERIOD, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(v, MIN_MIGRATE_PERIOD, MAX_MIGRATE_PERIOD, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
+    g_tmpStrategyConfig.migratePeriod = v;
     return RETURN_OK;
 }
 
 static int32_t ConfigRemoteFreqPercentile(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    int32_t ret = ConfigReadValueToInt(value, &g_tmpStrategyConfig.remoteFreqPercentile);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config remote freq percentile read failed, key:%s.", substr);
         return ret;
     }
-    if (g_tmpStrategyConfig.remoteFreqPercentile < MIN_REMOTE_FREQ_PERCENTILE ||
-        g_tmpStrategyConfig.remoteFreqPercentile > MAX_REMOTE_FREQ_PERCENTILE) {
-        SMAP_LOGGER_ERROR("Config remote freq percentile(%d) invalid, range(%d-%d), key:%s.",
-                          g_tmpStrategyConfig.remoteFreqPercentile, MIN_REMOTE_FREQ_PERCENTILE,
-                          MAX_REMOTE_FREQ_PERCENTILE, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(v, MIN_REMOTE_FREQ_PERCENTILE, MAX_REMOTE_FREQ_PERCENTILE, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
+    g_tmpStrategyConfig.remoteFreqPercentile = v;
     return RETURN_OK;
 }
 
 static int32_t ConfigSlowThreshold(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    int32_t ret = ConfigReadValueToInt(value, &g_tmpStrategyConfig.slowThreshold);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config slow threshold read failed, key:%s.", substr);
         return ret;
     }
-    if (g_tmpStrategyConfig.slowThreshold < MIN_SLOW_THRESHOLD ||
-        g_tmpStrategyConfig.slowThreshold > MAX_SLOW_THRESHOLD) {
-        SMAP_LOGGER_ERROR("Config slow threshold(%d) invalid, range(%d-%d), key:%s.", g_tmpStrategyConfig.slowThreshold,
-                          MIN_SLOW_THRESHOLD, MAX_SLOW_THRESHOLD, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(v, MIN_SLOW_THRESHOLD, MAX_SLOW_THRESHOLD, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
+    g_tmpStrategyConfig.slowThreshold = v;
     return RETURN_OK;
 }
 
 static int32_t ConfigFreqWt(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    uint32_t tempFreqWt = 0;
+    uint32_t tempFreqWt;
     int32_t ret = ConfigReadValueToInt(value, &tempFreqWt);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config freq wt read failed, key:%s.", substr);
         return ret;
     }
-    if (tempFreqWt < MIN_FREQ_WT || tempFreqWt > MAX_FREQ_WT) {
-        SMAP_LOGGER_ERROR("Config freq wt(%d) invalid, range(%d-%d), key:%s.", tempFreqWt, MIN_FREQ_WT, MAX_FREQ_WT,
-                          substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(tempFreqWt, MIN_FREQ_WT, MAX_FREQ_WT, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
     g_tmpStrategyConfig.freqWt = tempFreqWt;
     return RETURN_OK;
@@ -383,10 +516,8 @@ static int32_t ConfigRemoteHotThreshold(char *substr, char *value)
         SMAP_LOGGER_ERROR("Config remote hot threshold read failed, key:%s.", substr);
         return ret;
     }
-    if (remoteHotThreshold > MAX_REMOTE_HOT_THRESHOLD || remoteHotThreshold < MIN_REMOTE_FREQ_PERCENTILE) {
-        SMAP_LOGGER_ERROR("Config remote hot threshold(%d) invalid, range(%d-%d), key:%s.", remoteHotThreshold,
-                          MIN_REMOTE_FREQ_PERCENTILE, MAX_REMOTE_HOT_THRESHOLD, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(remoteHotThreshold, MIN_REMOTE_HOT_THRESHOLD, MAX_REMOTE_HOT_THRESHOLD, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
     g_tmpStrategyConfig.remoteHotThreshold = remoteHotThreshold;
     return RETURN_OK;
@@ -395,71 +526,65 @@ static int32_t ConfigRemoteHotThreshold(char *substr, char *value)
 static int32_t ConfigGroupSwapRatio(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    int32_t ret = ConfigReadValueToInt(value, &g_tmpStrategyConfig.groupSwapRatio);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config group swap ratio read failed, key:%s.", substr);
         return ret;
     }
-    if (g_tmpStrategyConfig.groupSwapRatio < MIN_GROUP_SWAP_RATIO ||
-        g_tmpStrategyConfig.groupSwapRatio > MAX_GROUP_SWAP_RATIO) {
-        SMAP_LOGGER_ERROR("Config group swap ratio(%u) invalid, range(%d-%d), key:%s.",
-                          g_tmpStrategyConfig.groupSwapRatio, MIN_GROUP_SWAP_RATIO, MAX_GROUP_SWAP_RATIO, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(v, MIN_GROUP_SWAP_RATIO, MAX_GROUP_SWAP_RATIO, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
+    g_tmpStrategyConfig.groupSwapRatio = v;
     return RETURN_OK;
 }
 
 static int32_t ConfigGroupSwapMinRemoteFreq(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    int32_t ret = ConfigReadValueToInt(value, &g_tmpStrategyConfig.groupSwapMinRemoteFreq);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config group swap min remote freq read failed, key:%s.", substr);
         return ret;
     }
-    if (g_tmpStrategyConfig.groupSwapMinRemoteFreq < MIN_GROUP_SWAP_MIN_REMOTE_FREQ ||
-        g_tmpStrategyConfig.groupSwapMinRemoteFreq > MAX_GROUP_SWAP_MIN_REMOTE_FREQ) {
-        SMAP_LOGGER_ERROR("Config group swap min remote freq(%u) invalid, range(%d-%d), key:%s.",
-                          g_tmpStrategyConfig.groupSwapMinRemoteFreq, MIN_GROUP_SWAP_MIN_REMOTE_FREQ,
-                          MAX_GROUP_SWAP_MIN_REMOTE_FREQ, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(v, MIN_GROUP_SWAP_MIN_REMOTE_FREQ, MAX_GROUP_SWAP_MIN_REMOTE_FREQ, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
+    g_tmpStrategyConfig.groupSwapMinRemoteFreq = v;
     return RETURN_OK;
 }
 
 static int32_t ConfigGroupSwapMinFreqGain(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    int32_t ret = ConfigReadValueToInt(value, &g_tmpStrategyConfig.groupSwapMinFreqGain);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config group swap min freq gain read failed, key:%s.", substr);
         return ret;
     }
-    if (g_tmpStrategyConfig.groupSwapMinFreqGain < MIN_GROUP_SWAP_MIN_FREQ_GAIN ||
-        g_tmpStrategyConfig.groupSwapMinFreqGain > MAX_GROUP_SWAP_MIN_FREQ_GAIN) {
-        SMAP_LOGGER_ERROR("Config group swap min freq gain(%u) invalid, range(%d-%d), key:%s.",
-                          g_tmpStrategyConfig.groupSwapMinFreqGain, MIN_GROUP_SWAP_MIN_FREQ_GAIN,
-                          MAX_GROUP_SWAP_MIN_FREQ_GAIN, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(v, MIN_GROUP_SWAP_MIN_FREQ_GAIN, MAX_GROUP_SWAP_MIN_FREQ_GAIN, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
+    g_tmpStrategyConfig.groupSwapMinFreqGain = v;
     return RETURN_OK;
 }
 
 static int32_t ConfigGroupSwapLocalWatermarkRatio(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    int32_t ret = ConfigReadValueToInt(value, &g_tmpStrategyConfig.groupSwapLocalWatermarkRatio);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config group swap local watermark ratio read failed, key:%s.", substr);
         return ret;
     }
-    if (g_tmpStrategyConfig.groupSwapLocalWatermarkRatio < MIN_GROUP_SWAP_LOCAL_WATERMARK_RATIO ||
-        g_tmpStrategyConfig.groupSwapLocalWatermarkRatio > MAX_GROUP_SWAP_LOCAL_WATERMARK_RATIO) {
-        SMAP_LOGGER_ERROR("Config group swap local watermark ratio(%u) invalid, range(%d-%d), key:%s.",
-                          g_tmpStrategyConfig.groupSwapLocalWatermarkRatio, MIN_GROUP_SWAP_LOCAL_WATERMARK_RATIO,
-                          MAX_GROUP_SWAP_LOCAL_WATERMARK_RATIO, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(v, MIN_GROUP_SWAP_LOCAL_WATERMARK_RATIO, MAX_GROUP_SWAP_LOCAL_WATERMARK_RATIO, substr) !=
+        RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
+    g_tmpStrategyConfig.groupSwapLocalWatermarkRatio = v;
     return RETURN_OK;
 }
 
@@ -472,32 +597,21 @@ static int32_t ConfigMigrateMode(char *substr, char *value)
         SMAP_LOGGER_ERROR("Config migrate mode read failed, key:%s.", substr);
         return ret;
     }
-    if (migrateMode < MIN_MIGRATE_MODE || migrateMode > MAX_MIGRATE_MODE) {
-        SMAP_LOGGER_ERROR("Config migrate mode(%u) invalid, range(%d-%d), key:%s.", migrateMode, MIN_MIGRATE_MODE,
-                          MAX_MIGRATE_MODE, substr);
-        return RETURN_ERROR;
+    if (ValidateIntRange(migrateMode, MIN_MIGRATE_MODE, MAX_MIGRATE_MODE, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
     }
     g_tmpStrategyConfig.migrateMode = migrateMode;
-    return RETURN_OK;
-}
-
-static int32_t ConfigMigrateModeEnable(char *substr, char *value)
-{
-    SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    if (strcmp(value, "true") == 0) {
-        g_tmpStrategyConfig.migrateModeEnable = true;
-    } else if (strcmp(value, "false") == 0) {
-        g_tmpStrategyConfig.migrateModeEnable = false;
-    } else {
-        SMAP_LOGGER_ERROR("Config migrate mode enable(%s) invalid, need true or false, key:%s.", value, substr);
-        return RETURN_ERROR;
-    }
     return RETURN_OK;
 }
 
 static int32_t ConfigScanCpu(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
+    /* empty value = unset: no kernel push, kernel default cpumask (all cpus) applies */
+    if (value[0] == '\0') {
+        g_tmpStrategyConfig.scanCpuConfigured = false;
+        return RETURN_OK;
+    }
     char *delim = strchr(value, '-');
     if (delim == NULL) {
         SMAP_LOGGER_ERROR("Config scan cpu(%s) invalid, need format min-max, key:%s.", value, substr);
@@ -506,6 +620,15 @@ static int32_t ConfigScanCpu(char *substr, char *value)
     *delim = '\0';
     char *minStr = value;
     char *maxStr = delim + 1;
+    /* tolerate "35 - 63": trim spaces then parse as plain digits */
+    while (*minStr == ' ') {
+        minStr++;
+    }
+    while (*maxStr == ' ') {
+        maxStr++;
+    }
+    ConfigReadTrim(minStr);
+    ConfigReadTrim(maxStr);
 
     uint32_t scanCpuMin;
     if (ConfigReadValueToInt(minStr, &scanCpuMin) != RETURN_OK) {
@@ -521,8 +644,20 @@ static int32_t ConfigScanCpu(char *substr, char *value)
         SMAP_LOGGER_ERROR("Config scan cpu min(%u) > max(%u), key:%s.", scanCpuMin, scanCpuMax, substr);
         return RETURN_ERROR;
     }
+    /* aligned with kernel ioctl_set_scan_cpu: both min/max must be within system
+     * possible cpu range, otherwise the kernel rejects with EINVAL and thread
+     * affinity falls through (min<=max checked above, so min<sysMin and
+     * max>sysMax cover the whole range) */
+    uint32_t sysCpuMin, sysCpuMax;
+    GetSystemCpuRange(&sysCpuMin, &sysCpuMax);
+    if (scanCpuMin < sysCpuMin || scanCpuMax > sysCpuMax) {
+        SMAP_LOGGER_ERROR("Config scan cpu range(%u-%u) out of system possible cpu range(%u-%u), key:%s.", scanCpuMin,
+                          scanCpuMax, sysCpuMin, sysCpuMax, substr);
+        return RETURN_ERROR;
+    }
     g_tmpStrategyConfig.scanCpuMin = scanCpuMin;
     g_tmpStrategyConfig.scanCpuMax = scanCpuMax;
+    g_tmpStrategyConfig.scanCpuConfigured = true;
     return RETURN_OK;
 }
 
@@ -572,121 +707,91 @@ static int32_t ConfigFileConfSwitch(char *substr, char *value)
 static int32_t ConfigUbBwThreshold(char *substr, char *value)
 {
     SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
-    int32_t ret = ConfigReadValueToInt(value, &g_tmpStrategyConfig.ubBwThreshold);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
     if (ret != RETURN_OK) {
         SMAP_LOGGER_ERROR("Config ub bw threshold read failed, key:%s.", substr);
         return ret;
     }
-    if (g_tmpStrategyConfig.ubBwThreshold > MAX_UB_BW_THRESHOLD) {
-        SMAP_LOGGER_ERROR("Config ub bw threshold(%u) invalid, range(%u-%u), key:%s.",
-                          g_tmpStrategyConfig.ubBwThreshold, 0, MAX_UB_BW_THRESHOLD, substr);
+    if (ValidateIntRange(v, 0U, MAX_UB_BW_THRESHOLD, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
+    }
+    g_tmpStrategyConfig.ubBwThreshold = v;
+    return RETURN_OK;
+}
+
+static int32_t ConfigRemoteScanMode(char *substr, char *value)
+{
+    SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
+    uint32_t remoteScanMode;
+    int32_t ret = ConfigReadValueToInt(value, &remoteScanMode);
+    if (ret != RETURN_OK) {
+        SMAP_LOGGER_ERROR("Config remote scan mode read failed, key:%s.", substr);
+        return ret;
+    }
+    if (ValidateIntRange(remoteScanMode, MIN_REMOTE_SCAN_MODE, MAX_REMOTE_SCAN_MODE, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
+    }
+    g_tmpStrategyConfig.remoteScanMode = remoteScanMode;
+    return RETURN_OK;
+}
+
+static int32_t ConfigSwapEnable(char *substr, char *value)
+{
+    SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
+    if (strcmp(value, "true") == 0) {
+        g_tmpStrategyConfig.swapEnable = true;
+    } else if (strcmp(value, "false") == 0) {
+        g_tmpStrategyConfig.swapEnable = false;
+    } else {
+        SMAP_LOGGER_ERROR("Config swap enable(%s) invalid, need true or false, key:%s.", value, substr);
         return RETURN_ERROR;
     }
     return RETURN_OK;
 }
 
-static StrategyConfigReadElem g_strategyConfigRead[] = { {
-                                                             "smap.scan.period",
-                                                             ConfigScanPeriod,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.migrate.period",
-                                                             ConfigMigratePeriod,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.remote.freq.percentile",
-                                                             ConfigRemoteFreqPercentile,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.slow.threshold",
-                                                             ConfigSlowThreshold,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.freq.wt",
-                                                             ConfigFreqWt,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.remote.hot.threshold",
-                                                             ConfigRemoteHotThreshold,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.group.swap.ratio",
-                                                             ConfigGroupSwapRatio,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.group.swap.min.remote.freq",
-                                                             ConfigGroupSwapMinRemoteFreq,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.group.swap.min.freq.gain",
-                                                             ConfigGroupSwapMinFreqGain,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.group.swap.local.watermark.ratio",
-                                                             ConfigGroupSwapLocalWatermarkRatio,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.migrate.mode",
-                                                             ConfigMigrateMode,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.migrate.mode.enable",
-                                                             ConfigMigrateModeEnable,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.zero.freq.migrate.enable",
-                                                             ConfigZeroFreqMigrateEnable,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.adaptive.ratio.enable",
-                                                             ConfigAdaptiveRatioEnable,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.period.file.config.switch",
-                                                             ConfigFileConfSwitch,
-                                                             1UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.ub.bw.threshold",
-                                                             ConfigUbBwThreshold,
-                                                             0UL,
-                                                             0UL,
-                                                         },
-                                                         {
-                                                             "smap.scan.cpu",
-                                                             ConfigScanCpu,
-                                                             1UL,
-                                                             0UL,
-                                                         } };
+static int32_t ConfigL3ColdThreshold(char *substr, char *value)
+{
+    SMAP_LOGGER_DEBUG("Read config key:%s, value:%s.", substr, value);
+    uint32_t v;
+    int32_t ret = ConfigReadValueToInt(value, &v);
+    if (ret != RETURN_OK) {
+        SMAP_LOGGER_ERROR("Config l3 cold threshold read failed, key:%s.", substr);
+        return ret;
+    }
+    if (ValidateIntRange(v, MIN_L3_COLD_THRESHOLD, MAX_L3_COLD_THRESHOLD, substr) != RETURN_OK) {
+        return RETURN_ERROR; /* bad key keeps current value, not written to tmp */
+    }
+    g_tmpStrategyConfig.l3ColdThreshold = v;
+    return RETURN_OK;
+}
+
+static StrategyConfigReadElem g_strategyConfigRead[] = {
+    { "smap.adaptive.period.enable", false, ConfigAdaptivePeriodEnable },
+    { "smap.adaptive.fast.scan.period", false, ConfigAdaptiveFastScanPeriod },
+    { "smap.adaptive.fast.migrate.period", false, ConfigAdaptiveFastMigratePeriod },
+    { "smap.adaptive.slow.scan.period", false, ConfigAdaptiveSlowScanPeriod },
+    { "smap.adaptive.slow.migrate.period", false, ConfigAdaptiveSlowMigratePeriod },
+    { "smap.scan.period", false, ConfigScanPeriod },
+    { "smap.migrate.period", false, ConfigMigratePeriod },
+    { "smap.remote.freq.percentile", false, ConfigRemoteFreqPercentile },
+    { "smap.slow.threshold", false, ConfigSlowThreshold },
+    { "smap.freq.wt", false, ConfigFreqWt },
+    { "smap.remote.hot.threshold", false, ConfigRemoteHotThreshold },
+    { "smap.group.swap.ratio", false, ConfigGroupSwapRatio },
+    { "smap.group.swap.min.remote.freq", false, ConfigGroupSwapMinRemoteFreq },
+    { "smap.group.swap.min.freq.gain", false, ConfigGroupSwapMinFreqGain },
+    { "smap.group.swap.local.watermark.ratio", false, ConfigGroupSwapLocalWatermarkRatio },
+    { "smap.migrate.mode", false, ConfigMigrateMode },
+    { "smap.zero.freq.migrate.enable", false, ConfigZeroFreqMigrateEnable },
+    { "smap.adaptive.ratio.enable", false, ConfigAdaptiveRatioEnable },
+    { "smap.period.file.config.switch", false, ConfigFileConfSwitch },
+    { "smap.ub.bw.threshold", false, ConfigUbBwThreshold },
+    { "smap.scan.cpu", false, ConfigScanCpu },
+    { "smap.remote.scan.mode", false, ConfigRemoteScanMode },
+    { "smap.swap.enable", false, ConfigSwapEnable },
+    { "smap.l3.cold.threshold", false, ConfigL3ColdThreshold },
+};
 
 static void ConfigReadTrim(char *str)
 {
@@ -717,26 +822,63 @@ static char *ConfigReadSearchSubString(const char *buf, const char *substr)
         isMatch = true;
         ret++;
     }
-    if (!isMatch || strlen(ret) == 0) {
+    /* empty value is legal (e.g. smap.scan.cpu = means unset), parsers decide */
+    if (!isMatch) {
         return NULL;
     }
     ConfigReadTrim(ret);
+    /* value whitelist + length limit: alnum/./_/-/space only, blocks injection and
+     * over-long values; space allowed for "35 - 63" style, parsers stay strict */
+    size_t vlen = strlen(ret);
+    if (vlen > MAX_CONFIG_VAL_LEN) {
+        SMAP_LOGGER_WARNING("Config value too long(%zu), max %d, key-prefix:%s.", vlen, MAX_CONFIG_VAL_LEN, substr);
+        return NULL;
+    }
+    for (size_t i = 0; i < vlen; i++) {
+        char c = ret[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+              c == '-' || c == ' ')) {
+            SMAP_LOGGER_WARNING("Config value has illegal char(0x%02x), key-prefix:%s.", (unsigned char)c, substr);
+            return NULL;
+        }
+    }
     return ret;
 }
 
-static int StrategyConfigAnalyze(const char *str)
+/* per-line parse: errors are warn-only (bad key keeps current value), no return */
+static void StrategyConfigAnalyze(const char *str, int lineNo)
 {
-    size_t len = sizeof(g_strategyConfigRead) / sizeof(StrategyConfigReadElem);
+    /* skip comments (#/;) and blank lines so smap. inside comments is not a false unknown-key */
+    const char *p = str;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#' || *p == ';') {
+        return;
+    }
 
+    size_t len = sizeof(g_strategyConfigRead) / sizeof(StrategyConfigReadElem);
     for (size_t index = 0; index < len; index++) {
         char *config = g_strategyConfigRead[index].substr;
         char *substr = ConfigReadSearchSubString(str, config);
         if (substr != NULL) {
-            g_strategyConfigRead[index].realCfg = 1;
-            return g_strategyConfigRead[index].func(config, substr);
+            /* duplicate key: warn only, keep first value */
+            if (g_strategyConfigRead[index].seen) {
+                WarnParseError(lineNo, "duplicate config key, keep first value: %s", config);
+                return;
+            }
+            g_strategyConfigRead[index].seen = true;
+            if (g_strategyConfigRead[index].func(config, substr) != RETURN_OK) {
+                /* bad key keeps current value (default/previous), other keys apply as usual */
+                WarnParseError(lineNo, "parse failed, keep current value, key=%s value=%s", config, substr);
+            }
+            return;
         }
     }
-    return 0;
+    /* unknown key: smap. prefixed but no table match, warn only */
+    if (strncmp(p, CONFIG_KEY_PREFIX, CONFIG_KEY_PREFIX_LEN) == 0) {
+        WarnParseError(lineNo, "unknown config key (ignored): %s", str);
+    }
 }
 
 static int32_t ConfigReadByLine(FILE *fp, char *buf, int32_t n)
@@ -756,7 +898,6 @@ static int ConfigReadReadFile(const char *filepath)
 {
     FILE *fp = NULL;
     char buf[STRATEGY_CONFIG_BUFFSIZE] = { 0 };
-    int ret = RETURN_OK;
     char path[PATH_MAX + 1] = { 0 };
 
     if (strlen(filepath) > PATH_MAX || realpath(filepath, path) == NULL) {
@@ -769,6 +910,9 @@ static int ConfigReadReadFile(const char *filepath)
         return RETURN_ERROR;
     }
 
+    /* keep reading after a bad line (bad key keeps current value), errors logged per line */
+    int lineNo = 0;
+    int ret;
     while (true) {
         ret = memset_s(buf, STRATEGY_CONFIG_BUFFSIZE, 0, STRATEGY_CONFIG_BUFFSIZE);
         if (ret != 0) {
@@ -778,32 +922,35 @@ static int ConfigReadReadFile(const char *filepath)
         if (ret == STRATEGY_CONFIG_READ_OVER) {
             ret = RETURN_OK;
             break;
-        } else if (ret == RETURN_ERROR) {
-            SMAP_LOGGER_ERROR("Read config failed.");
+        }
+        if (ret == RETURN_ERROR) {
+            SMAP_LOGGER_ERROR("Read config line %d failed.", lineNo + 1);
             break;
         }
-        ret = StrategyConfigAnalyze(buf);
-        if (ret != 0) {
-            SMAP_LOGGER_ERROR("Analyze config failed(%s), str(%s).", filepath, (char *)buf);
-            break;
-        }
+        lineNo++;
+        StrategyConfigAnalyze(buf, lineNo);
     }
 
     (void)fclose(fp);
     return ret;
 }
 
-static int32_t StrategyConfigReview(void)
+static bool AdaptivePeriodsValid(uint32_t scan, uint32_t migrate)
 {
-    size_t num = sizeof(g_strategyConfigRead) / sizeof(StrategyConfigReadElem);
-    size_t index;
+    return scan >= MIN_SCAN_PERIOD && scan <= MAX_SCAN_PERIOD && migrate >= MIN_MIGRATE_PERIOD &&
+           migrate <= MAX_MIGRATE_PERIOD && migrate % scan == 0;
+}
 
-    for (index = 0; index < num; index++) {
-        if (g_strategyConfigRead[index].needCfg == 1UL && g_strategyConfigRead[index].realCfg == 0UL) {
-            SMAP_LOGGER_ERROR("Read config key:%s, failed.", g_strategyConfigRead[index].substr);
-            return RETURN_ERROR;
-        }
+static int32_t ValidatePeriodConstraint(void)
+{
+    if (!AdaptivePeriodsValid(g_tmpStrategyConfig.adaptiveFastScanPeriod,
+                              g_tmpStrategyConfig.adaptiveFastMigratePeriod) ||
+        !AdaptivePeriodsValid(g_tmpStrategyConfig.adaptiveSlowScanPeriod,
+                              g_tmpStrategyConfig.adaptiveSlowMigratePeriod)) {
+        SMAP_LOGGER_ERROR("Invalid adaptive periods: each profile must satisfy period bounds and M %% S == 0.");
+        return RETURN_ERROR;
     }
+    /* absent key falls back to default, no required-key check; cross-field constraint only */
     if (g_tmpStrategyConfig.scanPeriod > g_tmpStrategyConfig.migratePeriod) {
         SMAP_LOGGER_ERROR("Scan period(%d) must be less than migrate period(%d).", g_tmpStrategyConfig.scanPeriod,
                           g_tmpStrategyConfig.migratePeriod);
@@ -818,12 +965,21 @@ static void PeriodConifgReset(void)
     size_t index;
 
     for (index = 0; index < num; index++) {
-        g_strategyConfigRead[index].realCfg = 0;
+        g_strategyConfigRead[index].seen = false;
     }
 }
 
 static void InitStrategyConfig(void)
 {
+    /* zero everything first (runtime flags default false), then assign per-member defaults */
+    if (memset_s(&g_strategyConfig, sizeof(StrategyConfig), 0, sizeof(StrategyConfig)) != EOK) {
+        SMAP_LOGGER_ERROR("memset_s strategy config failed.");
+        return;
+    }
+    g_strategyConfig.adaptiveFastScanPeriod = DEFAULT_SCAN_PERIOD;
+    g_strategyConfig.adaptiveFastMigratePeriod = DEFAULT_MIGRATE_PERIOD;
+    g_strategyConfig.adaptiveSlowScanPeriod = DEFAULT_ADAPTIVE_SLOW_SCAN_PERIOD;
+    g_strategyConfig.adaptiveSlowMigratePeriod = DEFAULT_ADAPTIVE_SLOW_MIGRATE_PERIOD;
     g_strategyConfig.scanPeriod = DEFAULT_SCAN_PERIOD;
     g_strategyConfig.migratePeriod = DEFAULT_MIGRATE_PERIOD;
     g_strategyConfig.remoteFreqPercentile = DEFAULT_REMOTE_FREQ_PERCENTILE;
@@ -835,336 +991,200 @@ static void InitStrategyConfig(void)
     g_strategyConfig.groupSwapMinFreqGain = DEFAULT_GROUP_SWAP_MIN_FREQ_GAIN;
     g_strategyConfig.groupSwapLocalWatermarkRatio = DEFAULT_GROUP_SWAP_LOCAL_WATERMARK_RATIO;
     g_strategyConfig.migrateMode = DEFAULT_MIGRATE_MODE;
-    g_strategyConfig.migrateModeChanged = false;
-    g_strategyConfig.migrateModeEnable = false;
     g_strategyConfig.zeroFreqMigrateEnable = true;
     g_strategyConfig.adaptiveRatioEnable = true;
     g_strategyConfig.fileConfSwitch = false;
-    g_strategyConfig.scanPeriodChanged = false;
-    g_strategyConfig.migratePeriodChanged = false;
-    uint32_t sysCpuMin, sysCpuMax;
-    GetSystemCpuRange(&sysCpuMin, &sysCpuMax);
-    g_strategyConfig.scanCpuMin = sysCpuMin;
-    g_strategyConfig.scanCpuMax = sysCpuMax;
-    g_strategyConfig.scanCpuChanged = false;
     g_strategyConfig.ubBwThreshold = DEFAULT_UB_BW_THRESHOLD;
+    g_strategyConfig.remoteScanMode = DEFAULT_REMOTE_SCAN_MODE;
+    g_strategyConfig.scanCpuConfigured = false;
+    g_strategyConfig.l3ColdThreshold = DEFAULT_L3_COLD_THRESHOLD;
+    g_strategyConfig.hugetlbSwapSupported = DetectHugetlbSwapSupport();
 }
 
-static int32_t EnsureDirectoryExists(const char *dirPath)
+/* apply table defaults at load time so early consumers (SmapStartULog) read
+ * defaults instead of zeros; no IO/kernel access, safe in constructor */
+__attribute__((constructor)) static void StrategyConfigConstructor(void)
 {
-    struct stat st;
-    if (stat(dirPath, &st) == 0) {
-        // 目录已存在
-        if (S_ISDIR(st.st_mode)) {
-            return RETURN_OK; // 是一个目录，返回成功
-        } else {
-            SMAP_LOGGER_ERROR("Error: %s exists but is not a directory.", dirPath);
-            return RETURN_ERROR; // 路径存在但不是目录
-        }
+    if (!g_strategyConfigInited) {
+        InitStrategyConfig();
+        g_strategyConfigInited = true;
     }
-
-    if (mkdir(dirPath, 0755) != 0) { // 0755 是权限设置
-        SMAP_LOGGER_ERROR("Error creating directory.");
-        return RETURN_ERROR;
-    }
-
-    return RETURN_OK;
 }
 
-static int32_t InitStrategyConfigFileBuffer(char strategyDefaultConfig[STRATEGY_CONFIG_ENTRY][STRATEGY_CONFIG_BUFFSIZE])
+/* log value changes without side effects, for field debugging */
+static void LogStrategyConfigValueChanges(const StrategyConfig *old)
 {
-    int32_t ret;
-
-    struct ConfigEntry {
-        const char *format;
-        int value;
-    } configs[] = { { "smap.scan.period = %d\n", DEFAULT_SCAN_PERIOD },
-                    { "smap.migrate.period = %d\n", DEFAULT_MIGRATE_PERIOD },
-                    { "smap.remote.freq.percentile = %d\n", DEFAULT_REMOTE_FREQ_PERCENTILE },
-                    { "smap.slow.threshold = %d\n", DEFAULT_SLOW_THRESHOLD },
-                    { "smap.freq.wt = %d\n", DEFAULT_FREQ_WT },
-                    { "smap.remote.hot.threshold = %d\n", DEFAULT_REMOTE_HOT_THRESHOLD },
-                    { "smap.group.swap.ratio = %d\n", DEFAULT_GROUP_SWAP_RATIO },
-                    { "smap.group.swap.min.remote.freq = %d\n", DEFAULT_GROUP_SWAP_MIN_REMOTE_FREQ },
-                    { "smap.group.swap.min.freq.gain = %d\n", DEFAULT_GROUP_SWAP_MIN_FREQ_GAIN },
-                    { "smap.group.swap.local.watermark.ratio = %d\n", DEFAULT_GROUP_SWAP_LOCAL_WATERMARK_RATIO },
-                    { "smap.ub.bw.threshold = %d\n", DEFAULT_UB_BW_THRESHOLD } };
-    size_t numConfigs = sizeof(configs) / sizeof(configs[0]);
-
-    for (size_t i = 0; i < numConfigs; i++) {
-        ret = snprintf_s(strategyDefaultConfig[i], STRATEGY_CONFIG_BUFFSIZE, STRATEGY_CONFIG_BUFFSIZE - 1,
-                         configs[i].format, configs[i].value);
-        if (ret < 0) {
-            SMAP_LOGGER_ERROR("Snprintf failed for config index %zu.", i);
-            return RETURN_ERROR;
-        }
+    if (old->remoteFreqPercentile != g_tmpStrategyConfig.remoteFreqPercentile) {
+        SMAP_LOGGER_INFO("Start update remote freq percentile from config to %u.",
+                         g_tmpStrategyConfig.remoteFreqPercentile);
     }
-
-    size_t idx = numConfigs;
-    errno_t res;
-
-    const char *zeroFreqMigrateEnableStr = "smap.zero.freq.migrate.enable = true\n";
-    res = strncpy_s(strategyDefaultConfig[idx++], STRATEGY_CONFIG_BUFFSIZE, zeroFreqMigrateEnableStr,
-                    strlen(zeroFreqMigrateEnableStr));
-    if (res != EOK) {
-        SMAP_LOGGER_ERROR("Strncpy smap zero freq migrate enable failed.");
-        return RETURN_ERROR;
+    if (old->slowThreshold != g_tmpStrategyConfig.slowThreshold) {
+        SMAP_LOGGER_INFO("Start update slow threshold from config to %u.", g_tmpStrategyConfig.slowThreshold);
     }
-    const char *adaptiveRatioEnableStr = "smap.adaptive.ratio.enable = true\n";
-    res = strncpy_s(strategyDefaultConfig[idx++], STRATEGY_CONFIG_BUFFSIZE, adaptiveRatioEnableStr,
-                    strlen(adaptiveRatioEnableStr));
-    if (res != EOK) {
-        SMAP_LOGGER_ERROR("Strncpy smap adaptive ratio enable failed.");
-        return RETURN_ERROR;
+    if (old->freqWt != g_tmpStrategyConfig.freqWt) {
+        SMAP_LOGGER_INFO("Start update freq wt from config to %lu.", g_tmpStrategyConfig.freqWt);
     }
-    const char *switchConfigStr = "smap.period.file.config.switch = false\n";
-    res = strncpy_s(strategyDefaultConfig[idx++], STRATEGY_CONFIG_BUFFSIZE, switchConfigStr, strlen(switchConfigStr));
-    if (res != EOK) {
-        SMAP_LOGGER_ERROR("Strncpy smap period switch failed.");
-        return RETURN_ERROR;
+    if (old->remoteHotThreshold != g_tmpStrategyConfig.remoteHotThreshold) {
+        SMAP_LOGGER_INFO("Start update remote hot threshold from config to %lu.",
+                         g_tmpStrategyConfig.remoteHotThreshold);
     }
-    const char *migrateModeEnableStr = "smap.migrate.mode.enable = false\n";
-    res = strncpy_s(strategyDefaultConfig[idx++], STRATEGY_CONFIG_BUFFSIZE, migrateModeEnableStr,
-                    strlen(migrateModeEnableStr));
-    if (res != EOK) {
-        SMAP_LOGGER_ERROR("Strncpy smap migrate mode enable failed.");
-        return RETURN_ERROR;
+    if (old->groupSwapRatio != g_tmpStrategyConfig.groupSwapRatio) {
+        SMAP_LOGGER_INFO("Start update group swap ratio from config to %u.", g_tmpStrategyConfig.groupSwapRatio);
     }
-    ret = snprintf_s(strategyDefaultConfig[idx++], STRATEGY_CONFIG_BUFFSIZE, STRATEGY_CONFIG_BUFFSIZE - 1,
-                     "smap.migrate.mode = %d\n", DEFAULT_MIGRATE_MODE);
-    if (ret < 0) {
-        SMAP_LOGGER_ERROR("Snprintf smap migrate mode failed.");
-        return RETURN_ERROR;
+    if (old->groupSwapMinRemoteFreq != g_tmpStrategyConfig.groupSwapMinRemoteFreq) {
+        SMAP_LOGGER_INFO("Start update group swap min remote freq from config to %u.",
+                         g_tmpStrategyConfig.groupSwapMinRemoteFreq);
     }
-
-    uint32_t cpuMin, cpuMax;
-    GetSystemCpuRange(&cpuMin, &cpuMax);
-    ret = snprintf_s(strategyDefaultConfig[idx], STRATEGY_CONFIG_BUFFSIZE, STRATEGY_CONFIG_BUFFSIZE - 1,
-                     "smap.scan.cpu = %u-%u\n", cpuMin, cpuMax);
-    if (ret < 0) {
-        SMAP_LOGGER_ERROR("Snprintf smap scan cpu range failed.");
-        return RETURN_ERROR;
+    if (old->groupSwapMinFreqGain != g_tmpStrategyConfig.groupSwapMinFreqGain) {
+        SMAP_LOGGER_INFO("Start update group swap min freq gain from config to %u.",
+                         g_tmpStrategyConfig.groupSwapMinFreqGain);
     }
-
-    return RETURN_OK;
-}
-
-int32_t GenerateStrategyConfigFile(const char *configFile)
-{
-    InitStrategyConfig();
-    char strategyDefaultConfig[STRATEGY_CONFIG_ENTRY][STRATEGY_CONFIG_BUFFSIZE] = { 0 };
-    int32_t res = InitStrategyConfigFileBuffer(strategyDefaultConfig);
-    if (res != RETURN_OK) {
-        return res;
+    if (old->groupSwapLocalWatermarkRatio != g_tmpStrategyConfig.groupSwapLocalWatermarkRatio) {
+        SMAP_LOGGER_INFO("Start update group swap local watermark ratio from config to %u.",
+                         g_tmpStrategyConfig.groupSwapLocalWatermarkRatio);
     }
-
-    if (strlen(configFile) > PATH_MAX) {
-        SMAP_LOGGER_ERROR("Config period file path too long.");
-        return RETURN_ERROR;
+    if (old->zeroFreqMigrateEnable != g_tmpStrategyConfig.zeroFreqMigrateEnable) {
+        SMAP_LOGGER_INFO("Start update zero freq migrate enable from config to %s.",
+                         g_tmpStrategyConfig.zeroFreqMigrateEnable ? "true" : "false");
     }
-
-    // 提取目录路径
-    char dirPath[PATH_MAX + 1] = { 0 };
-    errno_t ret = strncpy_s(dirPath, sizeof(dirPath), configFile, strlen(configFile));
-    if (ret != EOK) {
-        SMAP_LOGGER_ERROR("strncpy_s failed, ret(%d).", ret);
-        return RETURN_ERROR;
+    if (old->adaptiveRatioEnable != g_tmpStrategyConfig.adaptiveRatioEnable) {
+        SMAP_LOGGER_INFO("Start update adaptive ratio enable from config to %s.",
+                         g_tmpStrategyConfig.adaptiveRatioEnable ? "true" : "false");
     }
-    char *lastSlash = strrchr(dirPath, '/');
-    if (lastSlash == NULL) {
-        SMAP_LOGGER_ERROR("Invalid config file path.");
-        return RETURN_ERROR;
+    if (old->ubBwThreshold != g_tmpStrategyConfig.ubBwThreshold) {
+        SMAP_LOGGER_INFO("Start update ub bandwidth threshold from config to %u.", g_tmpStrategyConfig.ubBwThreshold);
     }
-    *lastSlash = '\0';
-
-    if (EnsureDirectoryExists(dirPath) != RETURN_OK) { // 确保目录存在
-        SMAP_LOGGER_ERROR("Failed to ensure directory exists: %s.", dirPath);
-        return RETURN_ERROR;
-    }
-
-    if (access(configFile, F_OK) == 0) {
-        return RETURN_OK;
-    }
-
-    int fd = open(configFile, (O_WRONLY | O_CREAT | O_TRUNC), (S_IRUSR | S_IWUSR | S_IRGRP));
-    if (fd < 0) {
-        SMAP_LOGGER_ERROR("Open file %s error: %s.", configFile, strerror(errno));
-        return RETURN_ERROR;
-    }
-
-    size_t arraySize = sizeof(strategyDefaultConfig) / sizeof(strategyDefaultConfig[0]);
-    for (size_t i = 0; i < arraySize; i++) {
-        ret = dprintf(fd, strategyDefaultConfig[i]);
-        if (ret < 0) {
-            SMAP_LOGGER_ERROR("Dprintf file %s error: %s.", configFile, strerror(errno));
-            (void)close(fd);
-            return RETURN_ERROR;
-        }
-    }
-
-    (void)close(fd);
-    return RETURN_OK;
 }
 
 static void UpdateMigrateModeAndScanCpu(void)
 {
     uint32_t oldMigrateMode = g_strategyConfig.migrateMode;
-    g_strategyConfig.migrateModeEnable = g_tmpStrategyConfig.migrateModeEnable;
-
-    if (g_strategyConfig.migrateModeEnable) {
-        if (oldMigrateMode != g_tmpStrategyConfig.migrateMode) {
-            g_strategyConfig.migrateMode = g_tmpStrategyConfig.migrateMode;
-            g_tmpStrategyConfig.migrateModeChanged = true;
-            g_strategyConfig.migrateModeChanged = true;
-            SMAP_LOGGER_INFO("Update migrate mode from %u to %u.", oldMigrateMode, g_tmpStrategyConfig.migrateMode);
-        }
+    if (oldMigrateMode != g_tmpStrategyConfig.migrateMode) {
+        g_strategyConfig.migrateMode = g_tmpStrategyConfig.migrateMode;
+        /* tmp-side flag must be set too: the later whole-struct assign
+         * g_strategyConfig = g_tmpStrategyConfig would roll it back to false otherwise */
+        g_tmpStrategyConfig.migrateModeChanged = true;
+        g_strategyConfig.migrateModeChanged = true;
+        SMAP_LOGGER_INFO("Update migrate mode from %u to %u.", oldMigrateMode, g_tmpStrategyConfig.migrateMode);
     }
 
+    g_strategyConfig.scanCpuConfigured = g_tmpStrategyConfig.scanCpuConfigured;
     if (g_strategyConfig.scanCpuMin != g_tmpStrategyConfig.scanCpuMin ||
         g_strategyConfig.scanCpuMax != g_tmpStrategyConfig.scanCpuMax) {
         g_strategyConfig.scanCpuMin = g_tmpStrategyConfig.scanCpuMin;
         g_strategyConfig.scanCpuMax = g_tmpStrategyConfig.scanCpuMax;
         g_strategyConfig.scanCpuChanged = true;
-        g_tmpStrategyConfig.scanCpuChanged = true;
+        g_tmpStrategyConfig.scanCpuChanged = true; /* keep flag through whole-struct assign, same as above */
         SMAP_LOGGER_INFO("Update scan cpu range %u-%u.", g_strategyConfig.scanCpuMin, g_strategyConfig.scanCpuMax);
+    }
+}
+
+static void UpdateRemoteScanMode(void)
+{
+    if (g_strategyConfig.remoteScanMode != g_tmpStrategyConfig.remoteScanMode) {
+        uint32_t oldRemoteScanMode = g_strategyConfig.remoteScanMode;
+        g_strategyConfig.remoteScanMode = g_tmpStrategyConfig.remoteScanMode;
+        g_strategyConfig.remoteScanModeChanged = true;
+        g_tmpStrategyConfig.remoteScanModeChanged = true; /* keep flag through whole-struct assign, same as above */
+        SMAP_LOGGER_INFO("Update remote scan mode from %u to %u.", oldRemoteScanMode, g_strategyConfig.remoteScanMode);
+    }
+}
+
+static void UpdateSwapConfig(void)
+{
+    if (g_strategyConfig.swapEnable != g_tmpStrategyConfig.swapEnable) {
+        bool oldSwapEnable = g_strategyConfig.swapEnable;
+        g_strategyConfig.swapEnable = g_tmpStrategyConfig.swapEnable;
+        g_strategyConfig.swapEnableChanged = true;
+        g_tmpStrategyConfig.swapEnableChanged = true; /* keep flag through whole-struct assign, same as above */
+        SMAP_LOGGER_INFO("Update swap enable from %d to %d.", oldSwapEnable, g_strategyConfig.swapEnable);
+    }
+
+    if (g_strategyConfig.l3ColdThreshold != g_tmpStrategyConfig.l3ColdThreshold) {
+        uint32_t oldL3ColdThreshold = g_strategyConfig.l3ColdThreshold;
+        g_strategyConfig.l3ColdThreshold = g_tmpStrategyConfig.l3ColdThreshold;
+        g_strategyConfig.l3ColdThresholdChanged = true;
+        g_tmpStrategyConfig.l3ColdThresholdChanged = true; /* keep flag through whole-struct assign, same as above */
+        SMAP_LOGGER_INFO("Update l3 cold threshold from %u to %u.", oldL3ColdThreshold,
+                         g_strategyConfig.l3ColdThreshold);
     }
 }
 
 static bool UpdateStrategyConfigChanged(void)
 {
-    uint32_t oldScanPeriod, oldMigratePeriod, oldRemoteHotThreshold, scanPeriod, migratePeriod, remoteHotThreshold;
-    uint32_t oldRemoteFreqPercentile, oldSlowThreshold, remoteFreqPercentile, slowThreshold;
-    uint32_t oldGroupSwapRatio, oldGroupSwapMinRemoteFreq, oldGroupSwapMinFreqGain;
-    uint32_t oldGroupSwapLocalWatermarkRatio, groupSwapLocalWatermarkRatio;
-    uint32_t groupSwapRatio, groupSwapMinRemoteFreq, groupSwapMinFreqGain;
-    uint64_t oldFreqWt, freqWt;
-    uint32_t oldUbBwThreshold, ubBwThreshold;
-    bool oldZeroFreqMigrateEnable, zeroFreqMigrateEnable;
-    bool oldAdaptiveRatioEnable, adaptiveRatioEnable;
-
     if (!g_tmpStrategyConfig.fileConfSwitch) {
         g_strategyConfig.fileConfSwitch = false;
         return false;
     }
     g_strategyConfig.fileConfSwitch = true;
 
-    oldScanPeriod = g_strategyConfig.scanPeriod;
-    oldMigratePeriod = g_strategyConfig.migratePeriod;
-    oldRemoteFreqPercentile = g_strategyConfig.remoteFreqPercentile;
-    oldSlowThreshold = g_strategyConfig.slowThreshold;
-    oldFreqWt = g_strategyConfig.freqWt;
-    oldRemoteHotThreshold = g_strategyConfig.remoteHotThreshold;
-    oldGroupSwapRatio = g_strategyConfig.groupSwapRatio;
-    oldGroupSwapMinRemoteFreq = g_strategyConfig.groupSwapMinRemoteFreq;
-    oldGroupSwapMinFreqGain = g_strategyConfig.groupSwapMinFreqGain;
-    oldGroupSwapLocalWatermarkRatio = g_strategyConfig.groupSwapLocalWatermarkRatio;
-    oldZeroFreqMigrateEnable = g_strategyConfig.zeroFreqMigrateEnable;
-    oldAdaptiveRatioEnable = g_strategyConfig.adaptiveRatioEnable;
-    oldUbBwThreshold = g_strategyConfig.ubBwThreshold;
-
-    scanPeriod = g_tmpStrategyConfig.scanPeriod;
-    migratePeriod = g_tmpStrategyConfig.migratePeriod;
-    remoteFreqPercentile = g_tmpStrategyConfig.remoteFreqPercentile;
-    slowThreshold = g_tmpStrategyConfig.slowThreshold;
-    freqWt = g_tmpStrategyConfig.freqWt;
-    remoteHotThreshold = g_tmpStrategyConfig.remoteHotThreshold;
-    groupSwapRatio = g_tmpStrategyConfig.groupSwapRatio;
-    groupSwapMinRemoteFreq = g_tmpStrategyConfig.groupSwapMinRemoteFreq;
-    groupSwapMinFreqGain = g_tmpStrategyConfig.groupSwapMinFreqGain;
-    groupSwapLocalWatermarkRatio = g_tmpStrategyConfig.groupSwapLocalWatermarkRatio;
-    zeroFreqMigrateEnable = g_tmpStrategyConfig.zeroFreqMigrateEnable;
-    adaptiveRatioEnable = g_tmpStrategyConfig.adaptiveRatioEnable;
-    ubBwThreshold = g_tmpStrategyConfig.ubBwThreshold;
-
-    if (oldScanPeriod == scanPeriod && oldMigratePeriod == migratePeriod &&
-        oldRemoteHotThreshold == remoteHotThreshold && oldRemoteFreqPercentile == remoteFreqPercentile &&
-        oldSlowThreshold == slowThreshold && oldFreqWt == freqWt && oldGroupSwapRatio == groupSwapRatio &&
-        oldGroupSwapMinRemoteFreq == groupSwapMinRemoteFreq && oldGroupSwapMinFreqGain == groupSwapMinFreqGain &&
-        oldGroupSwapLocalWatermarkRatio == groupSwapLocalWatermarkRatio &&
-        oldZeroFreqMigrateEnable == zeroFreqMigrateEnable && oldAdaptiveRatioEnable == adaptiveRatioEnable &&
-        oldUbBwThreshold == ubBwThreshold) {
+    StrategyConfig old = g_strategyConfig;
+    bool changed = (old.scanPeriod != g_tmpStrategyConfig.scanPeriod) ||
+                   (old.migratePeriod != g_tmpStrategyConfig.migratePeriod) ||
+                   (old.remoteFreqPercentile != g_tmpStrategyConfig.remoteFreqPercentile) ||
+                   (old.slowThreshold != g_tmpStrategyConfig.slowThreshold) ||
+                   (old.freqWt != g_tmpStrategyConfig.freqWt) ||
+                   (old.remoteHotThreshold != g_tmpStrategyConfig.remoteHotThreshold) ||
+                   (old.groupSwapRatio != g_tmpStrategyConfig.groupSwapRatio) ||
+                   (old.groupSwapMinRemoteFreq != g_tmpStrategyConfig.groupSwapMinRemoteFreq) ||
+                   (old.groupSwapMinFreqGain != g_tmpStrategyConfig.groupSwapMinFreqGain) ||
+                   (old.groupSwapLocalWatermarkRatio != g_tmpStrategyConfig.groupSwapLocalWatermarkRatio) ||
+                   (old.zeroFreqMigrateEnable != g_tmpStrategyConfig.zeroFreqMigrateEnable) ||
+                   (old.adaptiveRatioEnable != g_tmpStrategyConfig.adaptiveRatioEnable) ||
+                   (old.ubBwThreshold != g_tmpStrategyConfig.ubBwThreshold);
+    if (!changed) {
         return false;
     }
 
-    if (oldScanPeriod != scanPeriod) {
-        g_tmpStrategyConfig.scanPeriodChanged = true;
-    }
-
-    if (oldMigratePeriod != migratePeriod) {
-        g_tmpStrategyConfig.migratePeriodChanged = true;
-    }
-
-    if (oldRemoteFreqPercentile != remoteFreqPercentile) {
-        SMAP_LOGGER_INFO("Start update remote freq percentile from config to %u.", remoteFreqPercentile);
-    }
-
-    if (oldSlowThreshold != slowThreshold) {
-        SMAP_LOGGER_INFO("Start update slow threshold from config to %u.", slowThreshold);
-    }
-
-    if (oldFreqWt != freqWt) {
-        SMAP_LOGGER_INFO("Start update freq wt from config to %lu.", freqWt);
-    }
-
-    if (oldRemoteHotThreshold != remoteHotThreshold) {
-        SMAP_LOGGER_INFO("Start update remote hot threshold from config to %lu.", remoteHotThreshold);
-    }
-
-    if (oldGroupSwapRatio != groupSwapRatio) {
-        SMAP_LOGGER_INFO("Start update group swap ratio from config to %u.", groupSwapRatio);
-    }
-
-    if (oldGroupSwapMinRemoteFreq != groupSwapMinRemoteFreq) {
-        SMAP_LOGGER_INFO("Start update group swap min remote freq from config to %u.", groupSwapMinRemoteFreq);
-    }
-
-    if (oldGroupSwapMinFreqGain != groupSwapMinFreqGain) {
-        SMAP_LOGGER_INFO("Start update group swap min freq gain from config to %u.", groupSwapMinFreqGain);
-    }
-
-    if (oldGroupSwapLocalWatermarkRatio != groupSwapLocalWatermarkRatio) {
-        SMAP_LOGGER_INFO("Start update group swap local watermark ratio from config to %u.",
-                         groupSwapLocalWatermarkRatio);
-    }
-
-    if (oldZeroFreqMigrateEnable != zeroFreqMigrateEnable) {
-        SMAP_LOGGER_INFO("Start update zero freq migrate enable from config to %s.",
-                         zeroFreqMigrateEnable ? "true" : "false");
-    }
-
-    if (oldAdaptiveRatioEnable != adaptiveRatioEnable) {
-        SMAP_LOGGER_INFO("Start update adaptive ratio enable from config to %s.",
-                         adaptiveRatioEnable ? "true" : "false");
-    }
-
-    if (oldUbBwThreshold != ubBwThreshold) {
-        SMAP_LOGGER_INFO("Start update ub bandwidth threshold from config to %u.", ubBwThreshold);
-    }
-
+    LogStrategyConfigValueChanges(&old);
     return true;
 }
 
-void StrategyConfigRead(const char *configFile)
+void StrategyConfigRead(void)
 {
-    int ret = ConfigReadReadFile(configFile);
+    /* init in-memory defaults on first call (config file is RPM-installed, never
+     * generated/rewritten at runtime); idempotent against periodic reload */
+    if (!g_strategyConfigInited) {
+        InitStrategyConfig();
+        g_strategyConfigInited = true;
+    }
+    /* candidate starts from current effective values, then overwritten key by key
+     * from file: stale leftovers from a failed previous parse never apply */
+    g_tmpStrategyConfig = g_strategyConfig;
+    /* Absent profile keys use defaults on every reload, including key removal. */
+    g_tmpStrategyConfig.adaptiveFastScanPeriod = DEFAULT_SCAN_PERIOD;
+    g_tmpStrategyConfig.adaptiveFastMigratePeriod = DEFAULT_MIGRATE_PERIOD;
+    g_tmpStrategyConfig.adaptiveSlowScanPeriod = DEFAULT_ADAPTIVE_SLOW_SCAN_PERIOD;
+    g_tmpStrategyConfig.adaptiveSlowMigratePeriod = DEFAULT_ADAPTIVE_SLOW_MIGRATE_PERIOD;
+    int ret = ConfigReadReadFile(STRATEGY_CONFIG_PATH);
     if (ret != RETURN_OK) {
+        /* missing file / IO error: warn and keep current values; file is user/RPM owned, never rewritten */
         PeriodConifgReset();
         SMAP_LOGGER_ERROR("Read period config failed, ret(%d).", ret);
         return;
     }
 
-    ret = StrategyConfigReview();
+    ret = ValidatePeriodConstraint();
     if (ret != RETURN_OK) {
+        /* cross-field check failed: skip applying this round, keep current values */
         PeriodConifgReset();
         SMAP_LOGGER_ERROR("Review period config failed, ret(%d).", ret);
         return;
     }
+
+    /* The automatic-period switch is independent of the fixed file-period switch. */
+    g_strategyConfig.adaptivePeriodEnable = g_tmpStrategyConfig.adaptivePeriodEnable;
+    g_strategyConfig.adaptiveFastScanPeriod = g_tmpStrategyConfig.adaptiveFastScanPeriod;
+    g_strategyConfig.adaptiveFastMigratePeriod = g_tmpStrategyConfig.adaptiveFastMigratePeriod;
+    g_strategyConfig.adaptiveSlowScanPeriod = g_tmpStrategyConfig.adaptiveSlowScanPeriod;
+    g_strategyConfig.adaptiveSlowMigratePeriod = g_tmpStrategyConfig.adaptiveSlowMigratePeriod;
     UpdateMigrateModeAndScanCpu();
+    UpdateRemoteScanMode();
+    UpdateSwapConfig();
     if (UpdateStrategyConfigChanged()) {
         g_strategyConfig = g_tmpStrategyConfig;
     }
     PeriodConifgReset();
-    SMAP_LOGGER_DEBUG("Scan: %d, Migrate: %d, FileConfSwitch: %d.", g_strategyConfig.scanPeriod,
-                      g_strategyConfig.migratePeriod, g_strategyConfig.fileConfSwitch);
+    SMAP_LOGGER_DEBUG("FileConfSwitch: %d.", g_strategyConfig.fileConfSwitch);
     return;
 }

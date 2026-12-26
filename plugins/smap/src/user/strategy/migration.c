@@ -19,6 +19,8 @@
 #include "smap_user_log.h"
 #include "advanced-strategy/scene.h"
 #include "manage/manage.h"
+#include "manage/node_matrix.h"
+#include "manage/manage_internal.h"
 #include "manage/device.h"
 #include "manage/thread.h"
 #include "manage/access_ioctl.h"
@@ -54,19 +56,17 @@ typedef struct {
     bool shouldFreeze;
 } GroupSwapCompPlan;
 
-int AddMigList(struct MigrateMsg *mMsg, struct MigList *mList)
+static int AddMigListCapped(struct MigrateMsg *mMsg, struct MigList *mList, int cap)
 {
     int i;
-    ssize_t j;
     if (!mMsg || !mList) {
         return 0;
     }
     if (mList->nr == 0 || mList->addr == NULL) {
         return 0;
     }
-    int maxMigListCount = GetCurrentMaxNrPid() * MAX_PER_PID_MIG_LIST_COUNT;
-    if (mMsg->cnt >= maxMigListCount) {
-        SMAP_LOGGER_WARNING("Migration list reaches kernel limit %d.", maxMigListCount);
+    if (cap <= 0 || mMsg->cnt >= cap) {
+        SMAP_LOGGER_WARNING("Migration list reaches kernel limit %d.", cap);
         return -ENOSPC;
     }
     SMAP_LOGGER_DEBUG("mList->nr: %lu.", mList->nr);
@@ -86,20 +86,24 @@ int AddMigList(struct MigrateMsg *mMsg, struct MigList *mList)
     return 0;
 }
 
+int AddMigList(struct MigrateMsg *mMsg, struct MigList *mList)
+{
+    return AddMigListCapped(mMsg, mList, GetCurrentMaxNrPid() * MAX_PER_PID_MIG_LIST_COUNT);
+}
+
 int CollectNodeFreeSnapshot(bool hugePage, int nrLocalNuma, PairPlanContext *context)
 {
-    if (!context || nrLocalNuma <= 0 || nrLocalNuma > LOCAL_NUMA_NUM || nrLocalNuma + REMOTE_NUMA_NUM > MAX_NODES) {
+    if (!context || nrLocalNuma <= 0 || nrLocalNuma > SMAP_MAX_NUMNODES) {
         return -EINVAL;
     }
 
-    PairPlanContext snapshot = {
-        .nrLocalNuma = nrLocalNuma,
-    };
+    context->nrLocalNuma = nrLocalNuma;
     for (int nid = 0; nid < nrLocalNuma; nid++) {
-        uint64_t freePages = hugePage ? GetNrFreeHugePagesByNode(nid) : GetNrFreePagesByNode(nid);
-        snapshot.freePages[nid] = freePages;
+        context->freePages[nid] = hugePage ? GetNrFreeHugePagesByNode(nid) : GetNrFreePagesByNode(nid);
     }
-    *context = snapshot;
+    (void)memset_s(context->safetyReservePages, sizeof(context->safetyReservePages), 0,
+                   sizeof(context->safetyReservePages));
+    (void)memset_s(context->plannedPages, sizeof(context->plannedPages), 0, sizeof(context->plannedPages));
     return 0;
 }
 
@@ -252,7 +256,7 @@ int BuildPairSwapPlans(struct ProcessManager *manager, PairPlan plans[], size_t 
         ProcessAttr *process = GetProcessAttr(plans[i].pid);
         bool invalid = (budgetIndex < 0 || !process || process->groupPolicy.enabled || plans[i].localNid < 0 ||
                         plans[i].localNid >= context->nrLocalNuma || plans[i].remoteNid < context->nrLocalNuma ||
-                        plans[i].remoteNid >= MAX_NODES || !IsPairPlanDirectionValid(&plans[i]) ||
+                        plans[i].remoteNid >= SMAP_MAX_NUMNODES || !IsPairPlanDirectionValid(&plans[i]) ||
                         pidBudgets[budgetIndex].plannedPages > pidBudgets[budgetIndex].maxMigratePages);
         PutProcessAttr(process);
         if (invalid) {
@@ -261,7 +265,7 @@ int BuildPairSwapPlans(struct ProcessManager *manager, PairPlan plans[], size_t 
     }
 
     pid_t currentPid = -1;
-    uint64_t selectedFrom[MAX_NODES] = { 0 };
+    uint64_t selectedFrom[SMAP_MAX_NUMNODES] = { 0 };
     for (size_t i = 0; i < planCnt; i++) {
         PairPlan *plan = &plans[i];
         ProcessAttr *process = GetProcessAttr(plan->pid);
@@ -283,7 +287,11 @@ int BuildPairSwapPlans(struct ProcessManager *manager, PairPlan plans[], size_t 
                 }
             }
         }
-        if (!process->enableSwap || IsNodeForbidden(plan->remoteNid) || !IsOnlyLocalForRemote(plans, planCnt, i) ||
+        int sourceLocalNid = process->targetConfig.sourceLocalNid;
+        bool sourceMismatch = process->targetConfig.count > 0 && sourceLocalNid != NUMA_NO_NODE &&
+                              sourceLocalNid != plan->localNid;
+        if (!process->enableSwap || sourceMismatch || IsNodeForbidden(plan->remoteNid) ||
+            !IsOnlyLocalForRemote(plans, planCnt, i) ||
             (plan->targetPages == 0 && plan->demotePages == 0 && plan->promotePages == 0)) {
             PutProcessAttr(process);
             continue;
@@ -322,8 +330,7 @@ int BuildPairPlans(const PairPlan inputs[], size_t inputCnt, PairPlanContext *co
                    size_t pidBudgetCnt, PairPlan plans[], size_t planCap, size_t *planCnt)
 {
     if (!context || !planCnt || inputCnt > planCap || inputCnt > MAX_PAIR_TARGET_COUNT ||
-        pidBudgetCnt > MAX_4K_PROCESSES_CNT || context->nrLocalNuma <= 0 || context->nrLocalNuma > LOCAL_NUMA_NUM ||
-        context->nrLocalNuma + REMOTE_NUMA_NUM > MAX_NODES ||
+        pidBudgetCnt > MAX_4K_PROCESSES_CNT || context->nrLocalNuma <= 0 || context->nrLocalNuma > SMAP_MAX_NUMNODES ||
         (inputCnt > 0 && (!inputs || !plans || !pidBudgets || pidBudgetCnt == 0))) {
         return -EINVAL;
     }
@@ -353,7 +360,21 @@ int BuildPairPlans(const PairPlan inputs[], size_t inputCnt, PairPlanContext *co
         free(stagedPidBudgets);
         return -ret;
     }
-    PairPlanContext stagedContext = *context;
+    /* PairPlanContext 含节点定维数组（约数十KB），超过栈使用约束，改堆分配；
+     * staging 语义保持：失败路径不污染调用方 context */
+    PairPlanContext *stagedContext = malloc(sizeof(*stagedContext));
+    if (stagedContext == NULL) {
+        free(stagedPlans);
+        free(stagedPidBudgets);
+        return -ENOMEM;
+    }
+    ret = memcpy_s(stagedContext, sizeof(*stagedContext), context, sizeof(*stagedContext));
+    if (ret != EOK) {
+        free(stagedContext);
+        free(stagedPlans);
+        free(stagedPidBudgets);
+        return -ret;
+    }
 
     for (size_t i = 0; i < pidBudgetCnt; i++) {
         if (stagedPidBudgets[i].plannedPages > stagedPidBudgets[i].maxMigratePages) {
@@ -371,9 +392,8 @@ int BuildPairPlans(const PairPlan inputs[], size_t inputCnt, PairPlanContext *co
     qsort(stagedPlans, inputCnt, sizeof(PairPlan), ComparePairPlan);
     for (size_t i = 0; i < inputCnt; i++) {
         PairPlan *plan = &stagedPlans[i];
-        if (plan->localNid < 0 || plan->localNid >= context->nrLocalNuma || plan->remoteIndex < 0 ||
-            plan->remoteIndex >= REMOTE_NUMA_NUM || plan->remoteNid != context->nrLocalNuma + plan->remoteIndex ||
-            plan->remoteNid >= MAX_NODES || (i > 0 && ComparePairPlan(&stagedPlans[i - 1], plan) == 0)) {
+        if (plan->localNid < 0 || plan->localNid >= context->nrLocalNuma || plan->remoteNid < context->nrLocalNuma ||
+            plan->remoteNid >= SMAP_MAX_NUMNODES || (i > 0 && ComparePairPlan(&stagedPlans[i - 1], plan) == 0)) {
             ret = -EINVAL;
             goto OUT;
         }
@@ -406,15 +426,15 @@ int BuildPairPlans(const PairPlan inputs[], size_t inputCnt, PairPlanContext *co
             plan->demotePages = (uint32_t)migratePages;
         } else {
             int destination = plan->localNid;
-            uint64_t freePages = stagedContext.freePages[destination];
-            uint64_t reservePages = stagedContext.safetyReservePages[destination];
-            uint64_t plannedPages = stagedContext.plannedPages[destination];
+            uint64_t freePages = stagedContext->freePages[destination];
+            uint64_t reservePages = stagedContext->safetyReservePages[destination];
+            uint64_t plannedPages = stagedContext->plannedPages[destination];
             uint64_t safeFreePages = freePages <= reservePages || freePages - reservePages <= plannedPages ?
                                          0 :
                                          freePages - reservePages - plannedPages;
             migratePages = MIN(migratePages, safeFreePages);
             plan->promotePages = (uint32_t)migratePages;
-            stagedContext.plannedPages[destination] += migratePages;
+            stagedContext->plannedPages[destination] += migratePages;
         }
         pidBudget->plannedPages += migratePages;
     }
@@ -430,7 +450,7 @@ int BuildPairPlans(const PairPlan inputs[], size_t inputCnt, PairPlanContext *co
         ret = -ret;
         goto OUT;
     }
-    ret = memcpy_s(context->plannedPages, sizeof(context->plannedPages), stagedContext.plannedPages,
+    ret = memcpy_s(context->plannedPages, sizeof(context->plannedPages), stagedContext->plannedPages,
                    sizeof(context->plannedPages));
     if (ret != EOK) {
         ret = -ret;
@@ -439,15 +459,23 @@ int BuildPairPlans(const PairPlan inputs[], size_t inputCnt, PairPlanContext *co
     *planCnt = inputCnt;
 
 OUT:
+    free(stagedContext);
     free(stagedPlans);
     free(stagedPidBudgets);
     return ret;
 }
 
+/*
+ * 阶段暂存矩阵：迁移量按方向拆为 [nrLocalNuma][cap] 两个矩阵（demote+swap 与
+ * promote+swap），避免 [nid][nid] 全对称矩阵在 cap=1024 时单份即 5MB、
+ * MAX_4K_PROCESSES_CNT 份累计 1.5GB 的内存爆炸；pairSeen 同理收缩为
+ * [nrLocalNuma][cap]。各矩阵在 stageCnt 确定后按需堆分配。
+ */
 typedef struct {
     ProcessAttr *process;
-    bool pairSeen[LOCAL_NUMA_NUM][REMOTE_NUMA_NUM];
-    uint32_t nrMigratePages[MAX_NODES][MAX_NODES];
+    bool *pairSeen;
+    uint32_t *nrMigratePages; /* demote+swap：l→r */
+    uint32_t *nrMigrateBackPages; /* promote+swap：r→l */
 } PairPlanMatrixStage;
 
 static PairPlanMatrixStage *FindPairPlanMatrixStage(PairPlanMatrixStage stages[], size_t stageCnt, pid_t pid)
@@ -475,10 +503,14 @@ int ApplyPairPlansForState(struct ProcessManager *manager, const PairPlan plans[
     size_t stageCnt = 0;
     struct PidSlot *all[MAX_PID_SLOTS];
     size_t procCnt = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
-    if (manager->nrLocalNuma <= 0 || manager->nrLocalNuma > LOCAL_NUMA_NUM) {
+    if (manager->nrLocalNuma <= 0 || manager->nrLocalNuma > SMAP_MAX_NUMNODES) {
         ret = -EINVAL;
         goto OUT;
     }
+    int nrLocalNuma = manager->nrLocalNuma;
+    int cap = (int)GetNumaCap();
+    /* 每 stage 扁平矩阵元素数（nrLocalNuma 行 × cap 列）；循环外算一次，避免逐 stage 重复求值 */
+    size_t stageElements = NM_COUNT(nrLocalNuma);
     for (size_t k = 0; k < procCnt; k++) {
         ProcessAttr *process = all[k]->attr;
         if (process->scanType != NORMAL_SCAN || process->groupPolicy.enabled || process->state != PROC_MIGRATE) {
@@ -491,29 +523,45 @@ int ApplyPairPlansForState(struct ProcessManager *manager, const PairPlan plans[
         stages[stageCnt++].process = process;
     }
 
+    for (size_t i = 0; i < stageCnt; i++) {
+        stages[i].pairSeen = calloc(stageElements, sizeof(*stages[i].pairSeen));
+        stages[i].nrMigratePages = calloc(stageElements, sizeof(*stages[i].nrMigratePages));
+        stages[i].nrMigrateBackPages = calloc(stageElements, sizeof(*stages[i].nrMigrateBackPages));
+        if (!stages[i].pairSeen || !stages[i].nrMigratePages || !stages[i].nrMigrateBackPages) {
+            ret = -ENOMEM;
+            goto OUT;
+        }
+    }
+
     for (size_t i = 0; i < planCnt; i++) {
         const PairPlan *plan = &plans[i];
         PairPlanMatrixStage *stage = FindPairPlanMatrixStage(stages, stageCnt, plan->pid);
-        if (!stage || plan->localNid < 0 || plan->localNid >= manager->nrLocalNuma || plan->remoteIndex < 0 ||
-            plan->remoteIndex >= REMOTE_NUMA_NUM || plan->remoteNid != manager->nrLocalNuma + plan->remoteIndex ||
-            plan->remoteNid >= MAX_NODES || stage->pairSeen[plan->localNid][plan->remoteIndex] ||
+        if (!stage || plan->localNid < 0 || plan->localNid >= nrLocalNuma || plan->remoteNid < nrLocalNuma ||
+            plan->remoteNid >= cap || NM_AT(stage->pairSeen, plan->localNid, plan->remoteNid) ||
             !IsPairPlanDirectionValid(plan)) {
             ret = -EINVAL;
             goto OUT;
         }
-        stage->pairSeen[plan->localNid][plan->remoteIndex] = true;
+        NM_AT(stage->pairSeen, plan->localNid, plan->remoteNid) = true;
         if (plan->demotePages > UINT32_MAX - plan->swapPages || plan->promotePages > UINT32_MAX - plan->swapPages) {
             ret = -EOVERFLOW;
             goto OUT;
         }
-        stage->nrMigratePages[plan->localNid][plan->remoteNid] = plan->demotePages + plan->swapPages;
-        stage->nrMigratePages[plan->remoteNid][plan->localNid] = plan->promotePages + plan->swapPages;
+        NM_AT(stage->nrMigratePages, plan->localNid, plan->remoteNid) = plan->demotePages + plan->swapPages;
+        NM_AT(stage->nrMigrateBackPages, plan->localNid, plan->remoteNid) = plan->promotePages + plan->swapPages;
     }
 
+    /* 方向矩阵为扁平堆指针，分配尺寸 = nrLocalNuma 行 × cap 列元素 */
+    size_t matrixBytes = stageElements * sizeof(uint32_t);
     for (size_t i = 0; i < stageCnt; i++) {
-        ret = memcpy_s(stages[i].process->strategyAttr.nrMigratePages,
-                       sizeof(stages[i].process->strategyAttr.nrMigratePages), stages[i].nrMigratePages,
-                       sizeof(stages[i].nrMigratePages));
+        ret = memcpy_s(stages[i].process->strategyAttr.nrMigratePages, matrixBytes, stages[i].nrMigratePages,
+                       matrixBytes);
+        if (ret != EOK) {
+            ret = -ret;
+            goto OUT;
+        }
+        ret = memcpy_s(stages[i].process->strategyAttr.nrMigrateBackPages, matrixBytes, stages[i].nrMigrateBackPages,
+                       matrixBytes);
         if (ret != EOK) {
             ret = -ret;
             goto OUT;
@@ -521,17 +569,25 @@ int ApplyPairPlansForState(struct ProcessManager *manager, const PairPlan plans[
     }
 
 OUT:
+    for (size_t i = 0; i < stageCnt; i++) {
+        free(stages[i].pairSeen);
+        free(stages[i].nrMigratePages);
+        free(stages[i].nrMigrateBackPages);
+    }
     PidSlotReleaseRefs(all, procCnt);
     free(stages);
     return ret;
 }
 
+/* 为迁移中的非 grouped PID 规划 pair；plans 为 NULL 时只写回进程状态。 */
 int BuildAllPairPlans(struct ProcessManager *manager, PairPlan plans[], size_t planCap, size_t *planCnt)
 {
-    if (!manager || !plans || !planCnt || planCap > MAX_PAIR_TARGET_COUNT) {
+    if (!manager || planCap > MAX_PAIR_TARGET_COUNT) {
         return -EINVAL;
     }
-    *planCnt = 0;
+    if (planCnt) {
+        *planCnt = 0;
+    }
 
     PairPlan *inputs = planCap == 0 ? NULL : calloc(planCap, sizeof(PairPlan));
     PairPlan *stagedPlans = planCap == 0 ? NULL : calloc(planCap, sizeof(PairPlan));
@@ -548,8 +604,15 @@ int BuildAllPairPlans(struct ProcessManager *manager, PairPlan plans[], size_t p
     hugePage = manager->tracking.pageSize == PAGESIZE_2M;
     nrLocalNuma = manager->nrLocalNuma;
 
-    PairPlanContext context;
-    int ret = CollectNodeFreeSnapshot(hugePage, nrLocalNuma, &context);
+    /* PairPlanContext 含节点定维数组（约数十KB），超过栈使用约束，改堆分配 */
+    PairPlanContext *context = calloc(1, sizeof(*context));
+    if (context == NULL) {
+        free(inputs);
+        free(stagedPlans);
+        free(pidBudgets);
+        return -ENOMEM;
+    }
+    int ret = CollectNodeFreeSnapshot(hugePage, nrLocalNuma, context);
     size_t inputCnt = 0;
     size_t pidBudgetCnt = 0;
     if (!ret) {
@@ -569,56 +632,80 @@ int BuildAllPairPlans(struct ProcessManager *manager, PairPlan plans[], size_t p
     }
     size_t stagedPlanCnt = 0;
     if (!ret) {
-        ret =
-            BuildPairPlans(inputs, inputCnt, &context, pidBudgets, pidBudgetCnt, stagedPlans, planCap, &stagedPlanCnt);
+        ret = BuildPairPlans(inputs, inputCnt, context, pidBudgets, pidBudgetCnt, stagedPlans, planCap, &stagedPlanCnt);
     }
     if (!ret) {
-        ret = BuildPairSwapPlans(manager, stagedPlans, stagedPlanCnt, &context, pidBudgets, pidBudgetCnt);
+        ret = BuildPairSwapPlans(manager, stagedPlans, stagedPlanCnt, context, pidBudgets, pidBudgetCnt);
     }
     if (!ret) {
         ret = ApplyPairPlansForState(manager, stagedPlans, stagedPlanCnt);
     }
     if (!ret) {
-        if (stagedPlanCnt > 0) {
+        if (plans && stagedPlanCnt > 0) {
             ret = memcpy_s(plans, planCap * sizeof(PairPlan), stagedPlans, stagedPlanCnt * sizeof(PairPlan));
             if (ret != EOK) {
                 ret = -ret;
             }
         }
-        if (!ret) {
+        if (!ret && planCnt) {
             *planCnt = stagedPlanCnt;
         }
     }
 
+    free(context);
     free(inputs);
     free(stagedPlans);
     free(pidBudgets);
     return ret;
 }
 
-static void FreeMigList(struct MigList mList[MAX_NODES][MAX_NODES])
+static void FreeMigList(struct MigList *mList)
 {
-    for (int from = 0; from < MAX_NODES; from++) {
-        for (int to = 0; to < MAX_NODES; to++) {
-            if (mList[from][to].addr) {
-                free(mList[from][to].addr);
-                mList[from][to].addr = NULL;
-            }
+    if (!mList) {
+        return;
+    }
+    /* 稀疏布局下只需线性扫过已分配的单元 */
+    size_t count = MigListMatrixCount();
+    for (size_t i = 0; i < count; i++) {
+        free(mList[i].addr);
+        mList[i].addr = NULL;
+        mList[i].nr = 0;
+    }
+}
+
+static void StrategyInitMigList(struct MigList *mList, int pid)
+{
+    int nrLocal = GetNrLocalNuma();
+    int cap = (int)GetNumaCap();
+    size_t idx = 0;
+    /* 与 MigListCell 的行顺序保持一致：先本地行（cap 列），再远端行（nrLocal 列） */
+    for (int from = 0; from < cap; from++) {
+        int toEnd = (from < nrLocal) ? cap : nrLocal;
+        for (int to = 0; to < toEnd; to++) {
+            mList[idx].nr = 0;
+            mList[idx].pid = pid;
+            mList[idx].from = from;
+            mList[idx].to = to;
+            mList[idx].addr = NULL;
+            idx++;
         }
     }
 }
 
-static void StrategyInitMigList(struct MigList mList[MAX_NODES][MAX_NODES], int pid)
+static struct MigList *AllocMigListMatrix(int pid)
 {
-    for (int from = 0; from < MAX_NODES; from++) {
-        for (int to = 0; to < MAX_NODES; to++) {
-            mList[from][to].nr = 0;
-            mList[from][to].pid = pid;
-            mList[from][to].from = from;
-            mList[from][to].to = to;
-            mList[from][to].addr = NULL;
-        }
+    struct MigList *mList = calloc(MigListMatrixCount(), sizeof(*mList));
+    if (!mList) {
+        return NULL;
     }
+    StrategyInitMigList(mList, pid);
+    return mList;
+}
+
+static void DestroyMigListMatrix(struct MigList *mList)
+{
+    FreeMigList(mList);
+    free(mList);
 }
 
 static int BuildMigrationMsg(ProcessAttr *process, struct MigrateMsg *mMsg, uint64_t *migratePage)
@@ -627,13 +714,17 @@ static int BuildMigrationMsg(ProcessAttr *process, struct MigrateMsg *mMsg, uint
     if (ret) {
         return ret;
     }
-    uint32_t nodes = process->numaAttr.numaNodes;
-    int offset = LOCAL_NUMA_BITS - GetNrLocalNuma();
-    for (int i = LOCAL_NUMA_BITS; i < MAX_NODES; i++) {
-        if (!(nodes & (1U << i))) {
+    int nrLocal = GetNrLocalNuma();
+    int cap = (int)GetNumaCap();
+    /* 稀疏布局按 nrLocal 行分配，nrLocal 非法时矩阵会退化成 0 元素或方向错位 */
+    if (nrLocal <= 0 || nrLocal > cap) {
+        SMAP_LOGGER_ERROR("invalid nr_local_numa %d for pid %d.", nrLocal, process->pid);
+        return -EINVAL;
+    }
+    for (int nid = nrLocal; nid < cap; nid++) {
+        if (!NumaBitmapTest(&process->numaAttr.numaNodes, nid)) {
             continue;
         }
-        int nid = i - offset;
         if (IsNodeForbidden(nid) && process->groupPolicy.enabled) {
             SMAP_LOGGER_INFO("L2 node%d is forbiddened, pid %d stops migrate out.", nid, process->pid);
             return -EPERM;
@@ -647,12 +738,15 @@ static int BuildMigrationMsg(ProcessAttr *process, struct MigrateMsg *mMsg, uint
         SMAP_LOGGER_ERROR("migratePage is null.");
         return -EINVAL;
     }
-    struct MigList migList[MAX_NODES][MAX_NODES];
-    StrategyInitMigList(migList, process->pid);
-    ret = RunStrategy(process, migList, MAX_NODES);
+    struct MigList *migList = NULL;
+    migList = AllocMigListMatrix(process->pid);
+    if (!migList) {
+        return -ENOMEM;
+    }
+    ret = RunStrategy(process, migList, MigListMatrixCount());
     if (ret) {
         SMAP_LOGGER_ERROR("Run strategy for pid %d failed: %d.", process->pid, ret);
-        FreeMigList(migList);
+        DestroyMigListMatrix(migList);
         return ret;
     }
 
@@ -663,23 +757,24 @@ static int BuildMigrationMsg(ProcessAttr *process, struct MigrateMsg *mMsg, uint
        first-active scan co-schedules migrate-back into L with migrate-out
        from L, avoiding a local node being filled without being freed. */
     for (int L = 0; L < nrLocalNuma; L++) {
-        for (int R = nrLocalNuma; R < nrLocalNuma + REMOTE_NUMA_NUM; R++) {
-            struct MigList *cells[2] = { &migList[R][L], &migList[L][R] }; /* back into L, out from L */
+        for (int R = nrLocalNuma; R < cap; R++) {
+            /* back into L, out from L */
+            struct MigList *cells[2] = { MigListCell(migList, R, L), MigListCell(migList, L, R) };
             for (int c = 0; c < 2; c++) {
                 if (!cells[c]->nr) {
                     continue;
                 }
-                ret = AddMigList(mMsg, cells[c]);
+                ret = AddMigListCapped(mMsg, cells[c], MAX_PER_PID_MIG_LIST_COUNT);
                 if (ret == -ENOSPC) {
                     SMAP_LOGGER_WARNING("Pid %d migration list is deferred by kernel entry limit.", process->pid);
-                    FreeMigList(migList);
+                    DestroyMigListMatrix(migList);
                     *migratePage += nrMigTotal;
                     return 0;
                 }
                 if (ret) {
                     SMAP_LOGGER_ERROR("Pid %d AddMigList %d %d failed: %d.", process->pid, cells[c]->from, cells[c]->to,
                                       ret);
-                    FreeMigList(migList);
+                    DestroyMigListMatrix(migList);
                     return ret;
                 }
                 nrMigTotal += cells[c]->nr;
@@ -687,7 +782,7 @@ static int BuildMigrationMsg(ProcessAttr *process, struct MigrateMsg *mMsg, uint
             }
         }
     }
-    FreeMigList(migList);
+    DestroyMigListMatrix(migList);
     *migratePage = *migratePage + nrMigTotal;
     SMAP_LOGGER_DEBUG("Pid %d migList len %llu.", process->pid, nrMigTotal);
     return 0;
@@ -705,24 +800,26 @@ static uint64_t GetMigListSuccessPages(const struct MigList *list)
     return success - list->failedIsolatedNr;
 }
 
-static void RefreshPairAccountMask(ProcessAttr *process, int localNid, int remoteIndex)
+static void RefreshPairAccountMask(ProcessAttr *process, int localNid, int remoteNid)
 {
     uint32_t localBit = 1U << localNid;
-    if (process->strategyAttr.remoteNrPagesAfterMigrate[localNid][remoteIndex] > 0) {
-        process->managedLocalState.accountLocalMask[remoteIndex] |= localBit;
+    if (NM_AT(process->strategyAttr.remoteNrPagesAfterMigrate, localNid, remoteNid) > 0) {
+        process->managedLocalState.accountLocalMask[remoteNid] |= localBit;
     } else {
-        process->managedLocalState.accountLocalMask[remoteIndex] &= ~localBit;
+        process->managedLocalState.accountLocalMask[remoteNid] &= ~localBit;
     }
-    process->managedLocalState.managedLocalMask |= process->managedLocalState.accountLocalMask[remoteIndex];
+    process->managedLocalState.managedLocalMask |= process->managedLocalState.accountLocalMask[remoteNid];
 }
 
-void UpdateMigResult(struct MigrateMsg *mMsg, struct ProcessManager *manager)
+static void UpdateMigResultFrom(struct MigrateMsg *mMsg, int startIdx, struct ProcessManager *manager)
 {
     ProcessAttr *current;
     uint64_t successMigCount;
     int fromNid;
     int toNid;
-    for (int i = 0; i < mMsg->cnt; i++) {
+    /* 远端 nid 上界；循环外求值，避免每个迁移结果重复调用 GetNumaCap() */
+    int remoteNidEnd = (int)GetNumaCap();
+    for (int i = startIdx; i < mMsg->cnt; i++) {
         current = GetProcessAttr(mMsg->migList[i].pid);
         if (!current || !mMsg->migList[i].successToUser) {
             PutProcessAttr(current);
@@ -741,12 +838,10 @@ void UpdateMigResult(struct MigrateMsg *mMsg, struct ProcessManager *manager)
 
         bool fromLocal = fromNid >= 0 && fromNid < manager->nrLocalNuma;
         bool toLocal = toNid >= 0 && toNid < manager->nrLocalNuma;
-        int remoteNidEnd = manager->nrLocalNuma + REMOTE_NUMA_NUM;
         bool fromRemote = fromNid >= manager->nrLocalNuma && fromNid < remoteNidEnd;
         bool toRemote = toNid >= manager->nrLocalNuma && toNid < remoteNidEnd;
         if (fromLocal && toRemote) {
-            int remoteIndex = toNid - manager->nrLocalNuma;
-            uint32_t *account = &current->strategyAttr.remoteNrPagesAfterMigrate[fromNid][remoteIndex];
+            uint32_t *account = &NM_AT(current->strategyAttr.remoteNrPagesAfterMigrate, fromNid, toNid);
             if (successMigCount > UINT32_MAX - *account) {
                 SMAP_LOGGER_WARNING("Pid %d Pair account overflow after demote from %d to %d "
                                     "by %llu pages; saturating.",
@@ -755,10 +850,9 @@ void UpdateMigResult(struct MigrateMsg *mMsg, struct ProcessManager *manager)
             } else {
                 *account += successMigCount;
             }
-            RefreshPairAccountMask(current, fromNid, remoteIndex);
+            RefreshPairAccountMask(current, fromNid, toNid);
         } else if (fromRemote && toLocal) {
-            int remoteIndex = fromNid - manager->nrLocalNuma;
-            uint32_t *account = &current->strategyAttr.remoteNrPagesAfterMigrate[toNid][remoteIndex];
+            uint32_t *account = &NM_AT(current->strategyAttr.remoteNrPagesAfterMigrate, toNid, fromNid);
             if (successMigCount > *account) {
                 SMAP_LOGGER_WARNING("Pid %d Pair account has only %u pages while promote "
                                     "from %d to %d succeeded for %llu pages; clearing account.",
@@ -767,7 +861,7 @@ void UpdateMigResult(struct MigrateMsg *mMsg, struct ProcessManager *manager)
             } else {
                 *account -= successMigCount;
             }
-            RefreshPairAccountMask(current, toNid, remoteIndex);
+            RefreshPairAccountMask(current, toNid, fromNid);
         } else {
             SMAP_LOGGER_DEBUG("Skip non-Pair migration result for pid %d from %d to %d.", current->pid, fromNid, toNid);
             PutProcessAttr(current);
@@ -779,6 +873,11 @@ void UpdateMigResult(struct MigrateMsg *mMsg, struct ProcessManager *manager)
                          mMsg->migList[i].failedMigNr, mMsg->migList[i].failedIsolatedNr, successMigCount);
         PutProcessAttr(current);
     }
+}
+
+void UpdateMigResult(struct MigrateMsg *mMsg, struct ProcessManager *manager)
+{
+    UpdateMigResultFrom(mMsg, 0, manager);
 }
 
 static void ResetGroupedSwapRuntimeLocked(ProcessAttr *process, bool freeze)
@@ -903,23 +1002,28 @@ static int BuildGroupedSwapCompPlans(struct MigrateMsg *mMsg, struct ProcessMana
     return 0;
 }
 
-static int AppendCompMigResults(struct MigrateMsg *mMsg, const struct MigrateMsg *compMsg)
+/* 汇总迁移结果供 grouped swap 补偿使用；dst 不接管 addr。 */
+static int AppendCycleMigResult(struct MigrateMsg *dst, const struct MigrateMsg *src)
 {
-    if (compMsg->cnt == 0) {
+    if (!dst || !src || src->cnt == 0) {
         return 0;
     }
-    int oldCnt = mMsg->cnt;
-    int newCnt = oldCnt + compMsg->cnt;
-    struct MigList *newList = realloc(mMsg->migList, sizeof(struct MigList) * newCnt);
+    int oldCnt = dst->cnt;
+    int newCnt = oldCnt + src->cnt;
+    struct MigList *newList = malloc(sizeof(struct MigList) * newCnt);
     if (!newList) {
         return -ENOMEM;
     }
-    mMsg->migList = newList;
-    for (int i = 0; i < compMsg->cnt; i++) {
-        mMsg->migList[oldCnt + i] = compMsg->migList[i];
-        mMsg->migList[oldCnt + i].addr = NULL;
+    for (int i = 0; i < oldCnt; i++) {
+        newList[i] = dst->migList[i];
     }
-    mMsg->cnt = newCnt;
+    for (int i = 0; i < src->cnt; i++) {
+        newList[oldCnt + i] = src->migList[i];
+        newList[oldCnt + i].addr = NULL;
+    }
+    free(dst->migList);
+    dst->migList = newList;
+    dst->cnt = newCnt;
     return 0;
 }
 
@@ -1012,11 +1116,13 @@ static void FreezeFailedCompPlans(struct ProcessManager *manager, GroupSwapCompP
 }
 
 static int RunGroupedSwapCompensation(struct ProcessManager *manager, struct MigrateMsg *mMsg,
-                                      GroupSwapCompPlan plans[], int planCnt)
+                                      GroupSwapCompPlan plans[], int planCnt, ProcessAttr *process)
 {
     struct MigrateMsg compMsg = { 0 };
     int compPlanIdx[MAX_GROUP_SWAP_COMP_PLANS] = { 0 };
-    int ret = BuildAllPidData();
+    /* per-pid 事件流水传 process 仅刷新该 pid；轮询模式传 NULL 刷新全部 pmмоеп */
+    int ret = process ? BuildPidData(process) : RefreshAllPidData();
+
     if (ret) {
         SMAP_LOGGER_ERROR("grouped swap compensation refresh pid data failed: %d.", ret);
         for (int i = 0; i < planCnt; i++) {
@@ -1057,7 +1163,7 @@ static int RunGroupedSwapCompensation(struct ProcessManager *manager, struct Mig
                               plans[planIdx].from, plans[planIdx].to, success, compMsg.migList[i].nr);
         }
     }
-    int appendRet = AppendCompMigResults(mMsg, &compMsg);
+    int appendRet = AppendCycleMigResult(mMsg, &compMsg);
     if (appendRet) {
         for (int i = 0; i < planCnt; i++) {
             plans[i].shouldFreeze = true;
@@ -1069,7 +1175,7 @@ static int RunGroupedSwapCompensation(struct ProcessManager *manager, struct Mig
     return ret;
 }
 
-static int DecideThreadNum(struct MigrateMsg *mMsg, struct ProcessManager *manager)
+static int DecideThreadNum(struct MigrateMsg *mMsg)
 {
     uint64_t total = 0;
     bool forcedSingle = false;
@@ -1087,15 +1193,12 @@ static int DecideThreadNum(struct MigrateMsg *mMsg, struct ProcessManager *manag
         return SIG_THREAD_MIG_OUT;
     }
 
-    struct PidSlot *all[MAX_PID_SLOTS];
-    size_t n = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
-    for (size_t i = 0; i < n; i++) {
-        if (all[i]->attr->vmPidAttr.mmapType == MMAP_SHARED) {
-            forcedSingle = true;
-            break;
-        }
+    /* SHARED mmap 的 pid 强制单线程；检查范围为本消息内的 pid（per-pid 消息即当前 pid） */
+    for (int i = 0; i < mMsg->cnt && !forcedSingle; i++) {
+        ProcessAttr *attr = GetProcessAttr(mMsg->migList[i].pid);
+        forcedSingle = attr && attr->vmPidAttr.mmapType == MMAP_SHARED;
+        PutProcessAttr(attr);
     }
-    PidSlotReleaseRefs(all, n);
     if (forcedSingle) {
         SMAP_LOGGER_INFO("Forced single thread detected (SHARED mmap), set 1 migration thread.");
         return SIG_THREAD_MIG_OUT;
@@ -1108,14 +1211,17 @@ static int DecideThreadNum(struct MigrateMsg *mMsg, struct ProcessManager *manag
 static void *SubMigrateThreadFn(void *arg)
 {
     struct SubMigrateCtx *ctx = arg;
-    cpu_set_t cpuset;
 
-    CPU_ZERO(&cpuset);
-    for (uint32_t c = ctx->cpuMin; c <= ctx->cpuMax; c++) {
-        CPU_SET((int)c, &cpuset);
-    }
-    if (pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset) != 0) {
-        SMAP_LOGGER_WARNING("migrate thread setaffinity (%u-%u) failed.", ctx->cpuMin, ctx->cpuMax);
+    /* scan.cpu unset: no affinity, scheduler free (same as old all-cpu pinning) */
+    if (GetScanCpuConfigured()) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        for (uint32_t c = ctx->cpuMin; c <= ctx->cpuMax; c++) {
+            CPU_SET((int)c, &cpuset);
+        }
+        if (pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset) != 0) {
+            SMAP_LOGGER_WARNING("migrate thread setaffinity (%u-%u) failed.", ctx->cpuMin, ctx->cpuMax);
+        }
     }
     ctx->ret = (ctx->msg.cnt > 0) ? ioctl(ctx->fd, SMAP_MIG_MIGRATE, &ctx->msg) : 0;
     return NULL;
@@ -1140,7 +1246,8 @@ static int BuildSubMigrateMsgs(struct MigrateMsg *mMsg, int nrThreads, struct Su
         subs[i].msg.migList = calloc(mMsg->cnt, sizeof(struct MigList));
         subs[i].origIdx = calloc(mMsg->cnt, sizeof(int));
         if (!subs[i].msg.migList || !subs[i].origIdx) {
-            FreeSubMigrateMsgs(subs, nrThreads);
+            /* 失败时不在此释放：调用方统一调 FreeSubMigrateMsgs 清理，
+             * 避免双重释放（FreeSubMigrateMsgs 释放后不置 NULL） */
             return -ENOMEM;
         }
     }
@@ -1222,7 +1329,8 @@ static int RunMultiThreadedMigrate(struct MigrateMsg *mMsg, struct ProcessManage
     subs = calloc(nrThreads, sizeof(struct SubMigrateCtx));
     tids = calloc(nrThreads, sizeof(pthread_t));
     if (!subs || !tids) {
-        FreeSubMigrateMsgs(subs, nrThreads);
+        /* subs/tids 尚未填充，migList/origIdx 未分配，直接 free 即可；
+         * 不可调 FreeSubMigrateMsgs：subs==NULL 时其内部 subs[i] 即空指针解引用 */
         free(subs);
         free(tids);
         return -ENOMEM;
@@ -1272,7 +1380,7 @@ int DoMigration(struct MigrateMsg *mMsg, struct ProcessManager *manager)
         tmpAddr[i] = mMsg->migList[i].addr;
     }
 
-    nThread = DecideThreadNum(mMsg, manager);
+    nThread = DecideThreadNum(mMsg);
     if (nThread == SIG_THREAD_MIG_OUT) {
         err = (mMsg->cnt > 0) ? ioctl(manager->fds.migrate, SMAP_MIG_MIGRATE, mMsg) : 0;
     } else {
@@ -1292,13 +1400,11 @@ int DoMigration(struct MigrateMsg *mMsg, struct ProcessManager *manager)
     return err;
 }
 
-static int InitMigrateMsg(struct MigrateMsg *mMsg, struct ProcessManager *manager)
+static int InitPidMigrateMsg(struct MigrateMsg *mMsg, struct ProcessManager *manager)
 {
-    // 按照pid粒度进行迁移，申请的迁移数组大小为pid的数量*2
-    int maxProcessCnt = GetCurrentMaxNrPid();
-    int maxPathNum = maxProcessCnt * MAX_PER_PID_MIG_LIST_COUNT;
+    // per-pid迁移消息：容量与内核单pid条目上限对齐
     mMsg->cnt = 0;
-    mMsg->migList = calloc(maxPathNum, sizeof(struct MigList));
+    mMsg->migList = calloc(MAX_PER_PID_MIG_LIST_COUNT, sizeof(struct MigList));
     if (!mMsg->migList) {
         SMAP_LOGGER_ERROR("mMsg->migList malloc failed.");
         return -ENOMEM;
@@ -1307,74 +1413,18 @@ static int InitMigrateMsg(struct MigrateMsg *mMsg, struct ProcessManager *manage
     return 0;
 }
 
-static int CleanStrategyAttribute(struct ProcessManager *manager)
+static void FreePidMigrateMsg(struct MigrateMsg *mMsg)
 {
-    struct PidSlot *all[MAX_PID_SLOTS];
-    size_t n = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
-    for (size_t k = 0; k < n; k++) {
-        ProcessAttr *current = all[k]->attr;
-        int ret;
-        StrategyAttribute *strAttr = &current->strategyAttr;
-        for (int i = 0; i < LOCAL_NUMA_NUM; i++) {
-            ret = memset_s(strAttr->l3RemoteMemRatio[i], sizeof(strAttr->l3RemoteMemRatio[0]), 0,
-                           sizeof(strAttr->l3RemoteMemRatio[0]));
-            if (ret != EOK) {
-                PidSlotReleaseRefs(all, n);
-                return ret;
-            }
-            ret = memset_s(strAttr->allocRemoteNrPages[i], sizeof(strAttr->allocRemoteNrPages[0]), 0,
-                           sizeof(strAttr->allocRemoteNrPages[0]));
-            if (ret != EOK) {
-                PidSlotReleaseRefs(all, n);
-                return ret;
-            }
-        }
-        ret = memset_s(strAttr->nrPagesPerLocalNuma, sizeof(strAttr->nrPagesPerLocalNuma), 0,
-                       sizeof(strAttr->nrPagesPerLocalNuma));
-        if (ret != EOK) {
-            PidSlotReleaseRefs(all, n);
-            return ret;
-        }
-        for (int i = 0; i < MAX_NODES; i++) {
-            ret = memset_s(strAttr->nrMigratePages[i], sizeof(strAttr->nrMigratePages[0]), 0,
-                           sizeof(strAttr->nrMigratePages[0]));
-            if (ret != EOK) {
-                PidSlotReleaseRefs(all, n);
-                return ret;
-            }
-        }
-        ret = memset_s(strAttr->ubBwRestrict, sizeof(strAttr->ubBwRestrict), 0, sizeof(strAttr->ubBwRestrict));
-        if (ret != EOK) {
-            PidSlotReleaseRefs(all, n);
-            return ret;
-        }
+    if (!mMsg || !mMsg->migList) {
+        return;
     }
-    PidSlotReleaseRefs(all, n);
-    return 0;
-}
-
-static int PerformMigrationPreparation(struct ProcessManager *manager)
-{
-    int ret = 0;
-    if (PidSlotEmpty(manager)) {
-        return -EINVAL;
+    for (int i = 0; i < mMsg->cnt; i++) {
+        free(mMsg->migList[i].addr);
+        mMsg->migList[i].addr = NULL;
     }
-    ret = CleanStrategyAttribute(manager);
-    if (ret) {
-        SMAP_LOGGER_ERROR("Clean StrategyAttribute failed! ret: %d.", ret);
-        return ret;
-    }
-    ret = BuildAllPidData();
-    if (ret < 0) {
-        SMAP_LOGGER_ERROR("Build all pid data failed! ret:%d.", ret);
-        return ret;
-    }
-    if (ret > 0) {
-        SMAP_LOGGER_WARNING("Build pid data failed! nums:%d.", ret);
-        return 0;
-    }
-    SmapAutoRemoveRemoteEmptyProcessesWithFreshData();
-    return 0;
+    free(mMsg->migList);
+    mMsg->migList = NULL;
+    mMsg->cnt = 0;
 }
 
 static inline long CalcDurationUs(struct timeval start, struct timeval end)
@@ -1412,26 +1462,32 @@ static void PrintMigSpeed(struct ProcessManager *manager, uint64_t nr, struct ti
 static void CalProcessNuma(StrategyAttribute *strategyAttr)
 {
     int nrLocalNuma = GetNrLocalNuma();
+    /* cap 提到循环外：避免逐 (i,j) 重复调用 GetNumaCap() */
+    int cap = (int)GetNumaCap();
     for (int i = 0; i < nrLocalNuma; i++) {
         if (strategyAttr->nrPagesPerLocalNuma[i] == 0) {
             continue;
         }
-        for (int j = 0; j < REMOTE_NUMA_NUM; j++) {
-            double resRatio = ((double)strategyAttr->allocRemoteNrPages[i][j] / strategyAttr->nrPagesPerLocalNuma[i]) -
-                              (strategyAttr->l3RemoteMemRatio[i][j] / HUNDRED);
+        /* j 为绝对远端 nid；alloc/l3 数组第二维均为绝对 nid */
+        for (int j = nrLocalNuma; j < cap; j++) {
+            double resRatio =
+                ((double)NM_AT(strategyAttr->allocRemoteNrPages, i, j) / strategyAttr->nrPagesPerLocalNuma[i]) -
+                (NM_AT(strategyAttr->l3RemoteMemRatio, i, j) / HUNDRED);
             int32_t tmp = ceil(strategyAttr->nrPagesPerLocalNuma[i] * resRatio);
             SMAP_LOGGER_DEBUG("CalProcessNuma l3Ratio[%d][%d]: %.2lf, resRatio: %.2lf, tmp: %d.", i, j,
-                              strategyAttr->l3RemoteMemRatio[i][j], resRatio, tmp);
+                              NM_AT(strategyAttr->l3RemoteMemRatio, i, j), resRatio, tmp);
 
             if (tmp > 0) {
-                strategyAttr->nrMigratePages[j + nrLocalNuma][i] = tmp;
-                SMAP_LOGGER_DEBUG("CalProcessNuma tmp > 0[%d][%d]: %u.", j + nrLocalNuma, i,
-                                  strategyAttr->nrMigratePages[j + nrLocalNuma][i]);
+                /* promote：远端 j → 本地 i，写入方向矩阵 nrMigrateBackPages[i][j] */
+                NM_AT(strategyAttr->nrMigrateBackPages, i, j) = tmp;
+                SMAP_LOGGER_DEBUG("CalProcessNuma tmp > 0[%d][%d]: %u.", j, i,
+                                  NM_AT(strategyAttr->nrMigrateBackPages, i, j));
             }
             if (tmp < 0) {
-                strategyAttr->nrMigratePages[i][j + nrLocalNuma] = (-tmp);
-                SMAP_LOGGER_DEBUG("CalProcessNuma tmp < 0[%d][%d]:  %u.", i, j + nrLocalNuma,
-                                  strategyAttr->nrMigratePages[i][j + nrLocalNuma]);
+                /* demote：本地 i → 远端 j */
+                NM_AT(strategyAttr->nrMigratePages, i, j) = (-tmp);
+                SMAP_LOGGER_DEBUG("CalProcessNuma tmp < 0[%d][%d]:  %u.", i, j,
+                                  NM_AT(strategyAttr->nrMigratePages, i, j));
             }
         }
     }
@@ -1460,20 +1516,21 @@ static void NumaSwapMemPool(ProcessAttr *current)
         return;
     }
 
-    for (int i = 0; i < LOCAL_NUMA_NUM; i++) {
+    int cap = (int)GetNumaCap();
+    for (int i = 0; i < cap; i++) {
         if (!InAttrL1(current, i)) {
             continue;
         }
 
-        for (int j = 0; j < REMOTE_NUMA_NUM; j++) {
+        /* l2Node 为绝对远端 nid；memSize/remoteNrPagesAfterMigrate 第二维均为绝对 nid */
+        for (int l2Node = GetNrLocalNuma(); l2Node < cap; l2Node++) {
             StrategyAttribute *sa = &current->strategyAttr;
-            int l2Node = GetNrLocalNuma() + j;
-            uint32_t targetNum = KBToPage(sa->memSize[i][j]);
+            uint32_t targetNum = KBToPage(NM_AT(sa->memSize, i, l2Node));
             uint64_t whiteNum = current->scanAttr.actCount[i].whiteNum;
             /* 饱和减法：旧 whiteNum 残留时防止 localNum 下溢成超大值 */
             uint32_t localNum =
                 current->walkPage.nrPages[i] > whiteNum ? (uint32_t)(current->walkPage.nrPages[i] - whiteNum) : 0;
-            uint32_t remoteNum = sa->remoteNrPagesAfterMigrate[i][j];
+            uint32_t remoteNum = NM_AT(sa->remoteNrPagesAfterMigrate, i, l2Node);
             uint32_t migNum;
 
             if (remoteNum == 0 && targetNum == 0) {
@@ -1482,12 +1539,14 @@ static void NumaSwapMemPool(ProcessAttr *current)
 
             if (remoteNum > targetNum) {
                 migNum = remoteNum - targetNum;
-                sa->nrMigratePages[l2Node][i] = migNum;
+                /* promote：远端 l2Node → 本地 i，写入方向矩阵 nrMigrateBackPages[i][l2Node] */
+                NM_AT(sa->nrMigrateBackPages, i, l2Node) = migNum;
                 SMAP_LOGGER_INFO("[swap_pool] pid=%d src=%d dst=%d remote_pages=%u target_pages=%u mig_pages=%u",
                                  current->pid, l2Node, i, remoteNum, targetNum, migNum);
             } else {
                 migNum = MIN(localNum, targetNum - remoteNum);
-                sa->nrMigratePages[i][l2Node] = migNum;
+                /* demote：本地 i → 远端 l2Node */
+                NM_AT(sa->nrMigratePages, i, l2Node) = migNum;
                 SMAP_LOGGER_INFO("[swap_pool] pid=%d src=%d dst=%d remote_pages=%u target_pages=%u mig_pages=%u",
                                  current->pid, i, l2Node, remoteNum, targetNum, migNum);
             }
@@ -1502,11 +1561,16 @@ static void ApplyUbBwStop(ProcessAttr *current, struct ProcessManager *manager)
         return;
     }
 
-    for (int nid = 0; nid < MAX_NODES; nid++)
+    int cap = (int)GetNumaCap();
+    for (int nid = 0; nid < cap; nid++)
         current->strategyAttr.ubBwRestrict[nid] = UB_BW_NORMAL;
 
     for (int i = 0; i < manager->ubBwMonitor.currentFluxMb.len; i++) {
         int nid = manager->ubBwMonitor.currentFluxMb.flux[i].numaId;
+        if (nid < 0 || nid >= cap) {
+            SMAP_LOGGER_ERROR("UB BW: invalid numa id %d, skip.", nid);
+            continue;
+        }
         uint32_t totalBw =
             manager->ubBwMonitor.currentFluxMb.flux[i].readMb + manager->ubBwMonitor.currentFluxMb.flux[i].writeMb;
 
@@ -1525,236 +1589,28 @@ static void NumaMigReduceDeal(ProcessAttr *current)
     } else {
         CalProcessNuma(&current->strategyAttr);
     }
-    for (int i = 0; i < MAX_NODES; i++) {
-        for (int j = 0; j < MAX_NODES; j++) {
-            if (current->strategyAttr.nrMigratePages[i][j] > 0) {
+    /* 方向矩阵第一维为 nrLocalNuma，按 [local][remote] 遍历两个方向打印 */
+    int nrLocalNuma = GetNrLocalNuma();
+    int cap = (int)GetNumaCap();
+    for (int i = 0; i < nrLocalNuma; i++) {
+        for (int j = nrLocalNuma; j < cap; j++) {
+            if (NM_AT(current->strategyAttr.nrMigratePages, i, j) > 0) {
                 SMAP_LOGGER_INFO("After reduce migrate info: from: %d, to %d, num: %u.", i, j,
-                                 current->strategyAttr.nrMigratePages[i][j]);
+                                 NM_AT(current->strategyAttr.nrMigratePages, i, j));
+            }
+            if (NM_AT(current->strategyAttr.nrMigrateBackPages, i, j) > 0) {
+                SMAP_LOGGER_INFO("After reduce migrate info: from: %d, to %d, num: %u.", j, i,
+                                 NM_AT(current->strategyAttr.nrMigrateBackPages, i, j));
             }
         }
     }
 }
 
-static int PreMigration(struct ProcessManager *manager, struct MigrateMsg *mMsg, uint64_t *migratePages)
+static void UpdateScenePerPid(ProcessAttr *process)
 {
-    int ret;
-    ProcessAttr *current;
-    size_t candidateCnt = 0;
-    size_t planCnt = 0;
-    pid_t *candidatePids = calloc(MAX_4K_PROCESSES_CNT, sizeof(pid_t));
-    PairPlan *plans = calloc(MAX_PAIR_TARGET_COUNT, sizeof(PairPlan));
-    if (!candidatePids || !plans) {
-        free(candidatePids);
-        free(plans);
-        return -ENOMEM;
+    if (process->scanType == NORMAL_SCAN) {
+        SetProcessSceneAttr(process);
     }
-
-    ret = InitMigrateMsg(mMsg, manager);
-    if (ret) {
-        SMAP_LOGGER_ERROR("InitMigrateMsg failed! ret:%d.", ret);
-        goto OUT;
-    }
-    struct PidSlot *procs[MAX_PID_SLOTS];
-    size_t procCnt = PidSlotCollectRefs(manager, procs, MAX_PID_SLOTS);
-    for (size_t k = 0; k < procCnt; k++) {
-        current = procs[k]->attr;
-        if (current->scanType != NORMAL_SCAN) {
-            continue;
-        }
-        if (current->state != PROC_IDLE) {
-            SMAP_LOGGER_DEBUG("pid %d state is %d, skip migration.", current->pid, current->state);
-            continue;
-        }
-        bool actcNull = true;
-        for (int nn = 0; nn < MAX_NODES; nn++) {
-            actcNull &= !current->scanAttr.actcData[nn];
-        }
-        if (actcNull) {
-            SMAP_LOGGER_INFO("pid %d actcData not ready, skip migration this cycle.", current->pid);
-            continue;
-        }
-        if (current->pendingTargetConfigValid) {
-            ret = ApplyPendingMigrationTargets(current);
-            if (ret) {
-                SMAP_LOGGER_ERROR("Apply pending migration target before migration failed, "
-                                  "pid %d ret %d.",
-                                  current->pid, ret);
-                ret = 0;
-                continue;
-            }
-        }
-        if (current->pendingGroupPolicy.valid) {
-            /* Retry a previously failed deferred refresh before building new migrations. */
-            ret = ApplyPendingGroupedPolicy(current);
-            if (ret) {
-                SMAP_LOGGER_ERROR("Apply pending grouped policy before migration failed, pid %d ret %d.", current->pid,
-                                  ret);
-                ret = 0;
-                continue;
-            }
-        }
-        SMAP_LOGGER_INFO("+++++++scan_and_strategy_thread: processing pid %d.", current->pid);
-        if (candidateCnt == MAX_4K_PROCESSES_CNT) {
-            ret = -EOVERFLOW;
-            break;
-        }
-        EnvMutexLock(&procs[k]->attrLock);
-        if (current->state != PROC_IDLE) {
-            EnvMutexUnlock(&procs[k]->attrLock);
-            SMAP_LOGGER_INFO("pid %d state changed to %d during preparation, skip migration.", current->pid,
-                             current->state);
-            continue;
-        }
-        ApplyUbBwStop(current, manager);
-        current->state = PROC_MIGRATE;
-        EnvMutexUnlock(&procs[k]->attrLock);
-        candidatePids[candidateCnt++] = current->pid;
-        SMAP_LOGGER_DEBUG("change pid %d state from idle to migrate.", current->pid);
-    }
-    PidSlotReleaseRefs(procs, procCnt);
-
-    if (ret) {
-        goto ROLLBACK;
-    }
-
-    /*
-     * All candidate processes are in PROC_MIGRATE, so concurrent target
-     * updates are deferred until PostMigration and cannot race this plan.
-     */
-    ret = BuildAllPairPlans(manager, plans, MAX_PAIR_TARGET_COUNT, &planCnt);
-    if (ret) {
-        SMAP_LOGGER_ERROR("Build all pair plans failed: %d.", ret);
-        goto ROLLBACK;
-    }
-
-    for (size_t i = 0; i < candidateCnt; i++) {
-        current = GetProcessAttr(candidatePids[i]);
-        if (!current || current->state != PROC_MIGRATE) {
-            PutProcessAttr(current);
-            continue;
-        }
-        if (current->groupPolicy.enabled) {
-            NumaMigReduceDeal(current);
-        }
-        // 识别每个进程的待迁移冷热页
-        ret = BuildMigrationMsg(current, mMsg, migratePages);
-        SMAP_LOGGER_INFO("Add process: %d to migrate msg ret: %d.", current->pid, ret);
-        PutProcessAttr(current);
-    }
-
-    free(candidatePids);
-    free(plans);
-    return 0;
-
-ROLLBACK:
-    for (size_t i = 0; i < candidateCnt; i++) {
-        current = GetProcessAttr(candidatePids[i]);
-        if (current && current->state == PROC_MIGRATE) {
-            current->state = PROC_IDLE;
-        }
-        PutProcessAttr(current);
-    }
-    free(mMsg->migList);
-    mMsg->migList = NULL;
-OUT:
-    free(candidatePids);
-    free(plans);
-    return ret;
-}
-
-static void PostMigration(struct ProcessManager *manager, struct MigrateMsg *mMsg)
-{
-    GroupSwapCompPlan plans[MAX_GROUP_SWAP_COMP_PLANS] = { 0 };
-    int planCnt = 0;
-
-    int ret = BuildGroupedSwapCompPlans(mMsg, manager, plans, &planCnt);
-    if (!ret && planCnt > 0) {
-        ret = RunGroupedSwapCompensation(manager, mMsg, plans, planCnt);
-        if (ret) {
-            SMAP_LOGGER_ERROR("Run grouped swap compensation failed: %d.", ret);
-        }
-    } else if (ret) {
-        for (int i = 0; i < mMsg->cnt; i++) {
-            ProcessAttr *process = GetProcessAttr(mMsg->migList[i].pid);
-            if (process && process->groupPolicy.enabled) {
-                ResetGroupedSwapRuntimeLocked(process, true);
-            }
-            PutProcessAttr(process);
-        }
-    }
-
-    UpdateMigResult(mMsg, manager);
-    free(mMsg->migList);
-    mMsg->migList = NULL;
-    struct PidSlot *all[MAX_PID_SLOTS];
-    size_t postCnt = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
-    for (size_t k = 0; k < postCnt; k++) {
-        ProcessAttr *current = all[k]->attr;
-        if (current->state == PROC_MIGRATE) {
-            /*
-             * The old migration result is now settled; it is safe to publish
-             * pending normal targets and grouped policy.
-             */
-            int ret = ApplyPendingMigrationTargets(current);
-            if (ret) {
-                SMAP_LOGGER_ERROR("Apply pending migration target after migration failed, "
-                                  "pid %d ret %d.",
-                                  current->pid, ret);
-            }
-            ret = ApplyPendingGroupedPolicy(current);
-            if (ret) {
-                SMAP_LOGGER_ERROR("Apply pending grouped policy after migration failed, pid %d ret %d.", current->pid,
-                                  ret);
-            }
-            SMAP_LOGGER_DEBUG("set pid %d state from migrate to idle.", current->pid);
-            current->state = PROC_IDLE;
-        }
-    }
-    PidSlotReleaseRefs(all, postCnt);
-}
-
-static int PerformMigration(struct ProcessManager *manager)
-{
-    int ret;
-    uint64_t migratePages = 0;
-    struct MigrateMsg mMsg;
-    struct timeval start, end;
-
-    ret = PreMigration(manager, &mMsg, &migratePages);
-    if (ret) {
-        SMAP_LOGGER_ERROR("PreMigration failed! ret: %d.", ret);
-        return ret;
-    }
-
-    // 调用迁移接口
-    gettimeofday(&start, NULL);
-    ret = DoMigration(&mMsg, manager);
-    gettimeofday(&end, NULL);
-    PrintMigSpeed(manager, migratePages, start, end);
-    /* ret=0为所有线程ioctl成功，<0为ioctl错误码 */
-    SMAP_LOGGER_INFO("Do migration result: %d.", ret);
-    PostMigration(manager, &mMsg);
-    return ret;
-}
-
-static int UpdateScanTime(ProcessAttr *process)
-{
-    struct AccessAddPidPayload payload;
-    payload.pid = process->pid;
-    payload.numaNodes = process->numaAttr.numaNodes;
-    payload.type = process->scanType;
-    payload.duration = process->duration;
-    payload.pidType = process->type;
-    payload.scanTime = GetFileConfSwitchConfig() ? GetScanPeriodConfig() : process->sceneInfo.cycles.scanCycle;
-    int ret = AccessIoctlAddPid(1, &payload);
-    if (ret) {
-        SMAP_LOGGER_ERROR("Update scan time failed for pid %d, ret=%d.", process->pid, ret);
-    } else {
-        process->scanTime = payload.scanTime;
-        SMAP_LOGGER_INFO("Update pid %d scan cycle to %dms.", process->pid, payload.scanTime);
-    }
-
-    return ret;
 }
 
 static void UpdateScene(struct ProcessManager *manager)
@@ -1762,134 +1618,19 @@ static void UpdateScene(struct ProcessManager *manager)
     struct PidSlot *all[MAX_PID_SLOTS];
     size_t n = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
     for (size_t k = 0; k < n; k++) {
-        ProcessAttr *current = all[k]->attr;
-        if (current->scanType == NORMAL_SCAN) {
-            SetProcessSceneAttr(current);
+        if (all[k]->attr) {
+            UpdateScenePerPid(all[k]->attr);
         }
     }
     PidSlotReleaseRefs(all, n);
-}
-
-static inline void HandleHighScan(ProcessAttr *current)
-{
-    int ret = UpdateScanTime(current);
-    if (ret) {
-        SMAP_LOGGER_WARNING("Update scan time failed for pid %d.", current->pid);
-    } else {
-        current->isFirstScan = false;
-    }
-}
-
-static int HandleScene(struct ProcessManager *manager)
-{
-    int ret = 0;
-    Scene worstScene = LIGHT_STABLE_SCENE, scene;
-    PageType pageType = IsHugeMode() ? PAGETYPE_HUGE : PAGETYPE_NORMAL;
-    struct PidSlot *all[MAX_PID_SLOTS];
-    size_t n = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
-    for (size_t k = 0; k < n; k++) {
-        ProcessAttr *current = all[k]->attr;
-        // 更新进程的场景
-        SceneInfo *info = &current->sceneInfo;
-        GetProcessSceneAttr(info->currScene, info, pageType);
-        if (current->isFirstScan) {
-            if (current->walkPage.nrPage == 0) {
-                current->scanTime = DEFAULT_SCAN_PERIOD;
-            } else {
-                HandleHighScan(current);
-            }
-        } else if (info->currScene != info->lastScene) {
-            if (UpdateScanTime(current)) {
-                SMAP_LOGGER_WARNING("Update scan time failed for pid %d.", current->pid);
-            }
-        }
-        scene = current->sceneInfo.currScene;
-        if (scene > worstScene) {
-            worstScene = scene;
-        }
-    }
-    PidSlotReleaseRefs(all, n);
-
-    if (manager->sceneInfo.currScene != worstScene) {
-        SMAP_LOGGER_INFO("Manager changed scene from %d to %d.", manager->sceneInfo.currScene, worstScene);
-        manager->sceneInfo.currScene = worstScene;
-        GetProcessSceneAttr(worstScene, &manager->sceneInfo, pageType);
-        SceneCycle *cycles = &manager->sceneInfo.cycles;
-        manager->migPeriod = cycles->migCycle;
-    }
-    return ret;
-}
-
-static void UpdateAllProcessScanTime(struct ProcessManager *manager)
-{
-    int ret;
-
-    struct PidSlot *all[MAX_PID_SLOTS];
-    size_t n = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
-    for (size_t k = 0; k < n; k++) {
-        ProcessAttr *current = all[k]->attr;
-        if (current->isFirstScan) {
-            continue;
-        }
-        if (current->scanType == NORMAL_SCAN) {
-            ret = UpdateScanTime(current);
-            if (ret) {
-                SMAP_LOGGER_WARNING("Update pid %d scan cycle failed, ret=%d.", current->pid, ret);
-            }
-        }
-    }
-    PidSlotReleaseRefs(all, n);
-}
-
-static void RestoreProcessScanTime(struct ProcessManager *manager)
-{
-    struct PidSlot *all[MAX_PID_SLOTS];
-    size_t n = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
-    for (size_t k = 0; k < n; k++) {
-        ProcessAttr *current = all[k]->attr;
-        if (current->isFirstScan) {
-            if (current->walkPage.nrPage == 0) {
-                current->scanTime = DEFAULT_SCAN_PERIOD;
-                SMAP_LOGGER_INFO("Skip pid %d scan cycle restore, nrPages=0, keep high-freq scan.", current->pid);
-                continue;
-            }
-            if (current->scanType == NORMAL_SCAN) {
-                HandleHighScan(current);
-            }
-        }
-    }
-    PidSlotReleaseRefs(all, n);
-}
-
-static void UpdatePeriodFromConfig(struct ProcessManager *manager)
-{
-    if (!GetFileConfSwitchConfig()) {
-        return;
-    }
-
-    RestoreProcessScanTime(manager);
-    if (GetMigratePeriodChanged()) {
-        SMAP_LOGGER_INFO("Start update migrate period time from config to %u.", GetMigratePeriodConfig());
-        manager->migPeriod = GetMigratePeriodConfig();
-        SetMigratePeriodChanged(false);
-    }
-
-    // 为了计算ntimes需要先更新迁移周期
-    if (GetScanPeriodChanged()) {
-        SMAP_LOGGER_INFO("Start update scan period time from config\n");
-        UpdateAllProcessScanTime(manager);
-        SetScanPeriodChanged(false);
-    }
 }
 
 static void MigrationUpdateMigrateModeAndScanCpu(void)
 {
-    if (GetMigrateModeEnableConfig()) {
-        if (GetMigrateModeChanged()) {
-            IoctlUpdateUbDmaAvail(GetMigrateModeConfig());
-            SMAP_LOGGER_INFO("Start update migrate mode from config to %u.", GetMigrateModeConfig());
-            SetMigrateModeChanged(false);
-        }
+    if (GetMigrateModeChanged()) {
+        IoctlUpdateUbDmaAvail(GetMigrateModeConfig());
+        SMAP_LOGGER_INFO("Start update migrate mode from config to %u.", GetMigrateModeConfig());
+        SetMigrateModeChanged(false);
     }
 
     if (GetScanCpuChanged()) {
@@ -1897,85 +1638,458 @@ static void MigrationUpdateMigrateModeAndScanCpu(void)
         SMAP_LOGGER_INFO("Start update scan cpu (%u-%u).", GetScanCpuMinConfig(), GetScanCpuMaxConfig());
         SetScanCpuChanged(false);
     }
+
+    if (GetRemoteScanModeChanged()) {
+        IoctlSetRemoteScanMode(GetRemoteScanModeConfig());
+        SetRemoteScanModeChanged(false);
+    }
+
+    /* user space only reads the config file and pushes values down: one
+     * ioctl carries enable + threshold (+ hugetlb capability), delivered
+     * unconditionally - switching off must reach the kernel too, so
+     * set_swap_enable(0) purges the staged cold pages. swap_enable only
+     * resets when the kernel module is unloaded, so a stale on-kernel
+     * switch can never be assumed off. */
+    if (GetSwapEnableChanged() || GetL3ColdThresholdChanged()) {
+        IoctlSetSwapConfig(GetSwapEnableConfig(), GetL3ColdThresholdConfig(), GetHugetlbSwapSupported());
+        SMAP_LOGGER_INFO("Start update swap config: enable=%d, l3ColdThreshold=%u, hugetlbSwap=%d.",
+                         GetSwapEnableConfig(), GetL3ColdThresholdConfig(), GetHugetlbSwapSupported());
+        SetSwapEnableChanged(false);
+        SetL3ColdThresholdChanged(false);
+    }
+}
+/* 每个扫描完成事件触发一次 PID 迁移流水；daemon 负责周期维护。 */
+
+/* 迁移完成后重启该 pid 的下一个扫描窗口（TRACKING_CMD 复用 arg=pid 语义）；
+ * -ENOENT 表示 pid 已不被内核跟踪（正常结束路径）。 */
+static int RestartPidScan(pid_t pid)
+{
+    return AccessIoctlRestartPid(pid);
 }
 
-// 无管理进程时仅在tracking仍enable时关闭一次，之后直接跳过整个周期，
-// 避免内核空转扫描和重复disable；新进程加入后下一周期恢复正常流程
-static bool SkipCycleIfNoProcess(struct ProcessManager *manager, int *ret)
+/* 仅按新增远端需求裁剪目标页数：先用 private 容量，再用 shared 容量。
+ * privateAvail 为 [nrLocalNuma][cap] 扁平矩阵，sharedAvail 按远端绝对 nid 索引。 */
+static void ClipPidTargetsToCapacity(ProcessAttr *process, PairTarget targets[], size_t targetCnt,
+                                     uint64_t *privateAvail, uint64_t sharedAvail[])
 {
-    if (!PidSlotEmpty(manager)) {
+    if (!process || process->ignoreRemoteCapacity) {
+        return;
+    }
+    for (size_t i = 0; i < targetCnt; i++) {
+        int remote = targets[i].remoteNid;
+        int local = targets[i].localNid;
+        uint64_t baseline = NM_AT(process->strategyAttr.remoteNrPagesAfterMigrate, local, remote);
+        if (targets[i].targetPages <= baseline) {
+            continue;
+        }
+        uint64_t demand = targets[i].targetPages - baseline;
+        uint64_t privateTaken = (uint64_t)MIN(demand, NM_AT(privateAvail, local, remote));
+        uint64_t sharedTaken = MIN(demand - privateTaken, sharedAvail[remote]);
+
+        targets[i].targetPages = (uint32_t)(baseline + privateTaken + sharedTaken);
+        NM_AT(privateAvail, local, remote) -= privateTaken;
+        sharedAvail[remote] -= sharedTaken;
+    }
+}
+
+/* 在远端账本锁内裁剪计划并预扣在途页数。 */
+static int BuildPidPairPlans(struct ProcessManager *manager, ProcessAttr *process, uint32_t **plannedOut,
+                             int *plannedNrLocalOut)
+{
+    uint64_t plannedPages = 0;
+    size_t targetCnt = 0;
+    int ret;
+
+    if (plannedOut != NULL) {
+        *plannedOut = NULL;
+    }
+    if (plannedNrLocalOut != NULL) {
+        *plannedNrLocalOut = 0;
+    }
+    if (!process || process->groupPolicy.enabled || manager->nrLocalNuma <= 0 ||
+        manager->nrLocalNuma > SMAP_MAX_NUMNODES || manager->tracking.pageSize == 0) {
+        return -EINVAL;
+    }
+    int cap = (int)GetNumaCap();
+    int nrLocalNuma = manager->nrLocalNuma;
+    /* 单 pid 的 pair 上限 = 本地节点数 × 远端节点数；方向矩阵按运行期 cap 扁平存储，
+     * 大数组统一堆分配，避免随 cap 膨胀的栈占用 */
+    size_t pairCap = (size_t)nrLocalNuma * (size_t)(cap - nrLocalNuma);
+    if (pairCap == 0) {
+        return 0;
+    }
+    PairTarget *targets = calloc(pairCap, sizeof(*targets));
+    PairPlan *plans = calloc(pairCap, sizeof(*plans));
+    uint32_t *nrMigratePages = calloc(NM_COUNT(nrLocalNuma), sizeof(*nrMigratePages));
+    uint32_t *nrMigrateBackPages = calloc(NM_COUNT(nrLocalNuma), sizeof(*nrMigrateBackPages));
+    uint64_t *privateAvail = calloc(NM_COUNT(nrLocalNuma), sizeof(*privateAvail));
+    uint64_t *sharedAvail = calloc(cap, sizeof(*sharedAvail));
+    uint64_t *selectedFrom = calloc(cap, sizeof(*selectedFrom));
+    if (!targets || !plans || !nrMigratePages || !nrMigrateBackPages || !privateAvail || !sharedAvail ||
+        !selectedFrom) {
+        ret = -ENOMEM;
+        goto OUT;
+    }
+
+    /* ---------- 在线账本临界区：快照 → 剪辑 → 规划 → 预扣 ---------- */
+    EnvMutexLock(&manager->remoteNumaInfo.lock);
+    ret = BuildPidArbitratedTargetsLocked(manager, process->pid, targets, pairCap, &targetCnt);
+    if (ret) {
+        EnvMutexUnlock(&manager->remoteNumaInfo.lock);
+        goto OUT;
+    }
+    SnapshotRemoteCapacityLocked(privateAvail, sharedAvail);
+    ClipPidTargetsToCapacity(process, targets, targetCnt, privateAvail, sharedAvail);
+
+    for (size_t i = 0; i < targetCnt; i++) {
+        PairPlan *plan = &plans[i];
+        uint64_t requestedPages;
+
+        if (IsNodeForbidden(targets[i].remoteNid)) {
+            /* A disabled remote is frozen until it is enabled again. */
+            continue;
+        }
+        plan->pid = process->pid;
+        plan->localNid = targets[i].localNid;
+        plan->remoteNid = targets[i].remoteNid;
+        plan->targetPages = targets[i].targetPages;
+        plan->actualPages = NM_AT(process->strategyAttr.remoteNrPagesAfterMigrate, plan->localNid, plan->remoteNid);
+        if (plan->actualPages < plan->targetPages) {
+            requestedPages = plan->targetPages - plan->actualPages;
+            plan->demotePages = (uint32_t)MIN(requestedPages, process->walkPage.nrPage - plannedPages);
+        } else {
+            requestedPages = plan->actualPages - plan->targetPages;
+            plan->promotePages = (uint32_t)MIN(requestedPages, process->walkPage.nrPage - plannedPages);
+        }
+        plannedPages += plan->demotePages + plan->promotePages;
+    }
+
+    for (size_t i = 0; i < targetCnt && plannedPages < process->walkPage.nrPage; i++) {
+        PairPlan *plan = &plans[i];
+        uint64_t swapLimit = MIN((process->walkPage.nrPage - plannedPages) / 2, (uint64_t)UINT32_MAX);
+        uint64_t swapPages;
+
+        if (!process->enableSwap || IsNodeForbidden(plan->remoteNid) || !IsOnlyLocalForRemote(plans, targetCnt, i) ||
+            plan->promotePages > 0 || (plan->targetPages == 0 && plan->demotePages == 0 && plan->promotePages == 0)) {
+            /* promote 方向（目标要求把远端页迁回本地）不做 swap：swap 会把本地
+             * 冷页再送回远端，与本周期的 promote 目标反向抵消，远端清空目标
+             * 永远无法达成，只能靠周期性长尾收敛（远端页数每周期仅减 swap 缺口）。 */
+            continue;
+        }
+        swapPages = CountPairSwapPages(process, plan->localNid, plan->remoteNid, selectedFrom[plan->localNid],
+                                       selectedFrom[plan->remoteNid]);
+        swapPages = MIN(swapPages, swapLimit);
+        swapPages += CalcPairRemoteGuaranteeExtraSwap(process, plan, selectedFrom[plan->localNid],
+                                                      selectedFrom[plan->remoteNid], swapPages, swapLimit - swapPages);
+        plan->swapPages = (uint32_t)swapPages;
+        selectedFrom[plan->localNid] += swapPages;
+        selectedFrom[plan->remoteNid] += swapPages;
+        plannedPages += swapPages * 2;
+    }
+
+    /* 方向矩阵：descent（l→r）写 nrMigratePages，promote（r→l）写 nrMigrateBackPages */
+    for (size_t i = 0; i < targetCnt; i++) {
+        NM_AT(nrMigratePages, plans[i].localNid, plans[i].remoteNid) = plans[i].demotePages + plans[i].swapPages;
+        NM_AT(nrMigrateBackPages, plans[i].localNid, plans[i].remoteNid) = plans[i].promotePages + plans[i].swapPages;
+    }
+    size_t matrixBytes = NM_COUNT(nrLocalNuma) * sizeof(*nrMigratePages);
+    ret = memcpy_s(process->strategyAttr.nrMigratePages, matrixBytes, nrMigratePages, matrixBytes);
+    if (ret == EOK) {
+        ret = memcpy_s(process->strategyAttr.nrMigrateBackPages, matrixBytes, nrMigrateBackPages, matrixBytes);
+    }
+    if (ret == EOK) {
+        /* 在途预扣：迁移执行之前把计划量挂进账本，结算按计划全额回收 */
+        LedgerPlanInFlightLocked(nrMigratePages, nrLocalNuma);
+        /*
+         * 把本轮计划矩阵交给调用方，settle 只认这份快照：
+         * 即使 plan 之后 attr 中的方向矩阵被配置/删除路径清零，回收也不会少扣。
+         */
+        if (plannedOut != NULL) {
+            *plannedOut = nrMigratePages;
+            nrMigratePages = NULL;
+        }
+        if (plannedNrLocalOut != NULL) {
+            *plannedNrLocalOut = nrLocalNuma;
+        }
+    } else {
+        ret = -ret;
+    }
+    EnvMutexUnlock(&manager->remoteNumaInfo.lock);
+
+OUT:
+    free(targets);
+    free(plans);
+    free(nrMigratePages);
+    free(nrMigrateBackPages);
+    free(privateAvail);
+    free(sharedAvail);
+    free(selectedFrom);
+    return ret;
+}
+
+/* per-pid 收尾：swap 补偿（单 pid 可重试）→ 结果即时结算 → 计划全额回收
+ * 在途 → pending 发布 → 恢复 PROC_IDLE（持 attrLock，与候选切换对称）。 */
+static void PostPidMigration(struct ProcessManager *manager, ProcessAttr *process, struct MigrateMsg *mMsg,
+                             const uint32_t *planned, int plannedNrLocal)
+{
+    GroupSwapCompPlan plans[MAX_GROUP_SWAP_COMP_PLANS] = { 0 };
+    int planCnt = 0;
+    int ret;
+
+    ret = BuildGroupedSwapCompPlans(mMsg, manager, plans, &planCnt);
+    if (!ret && planCnt > 0) {
+        ret = RunGroupedSwapCompensation(manager, mMsg, plans, planCnt, process);
+        if (ret) {
+            SMAP_LOGGER_ERROR("Per-pid %d grouped swap compensation failed: %d.", process->pid, ret);
+        }
+    } else if (ret && process->groupPolicy.enabled) {
+        ResetGroupedSwapRuntimeLocked(process, true);
+    }
+
+    /* 成功页入账与在途释放必须原子完成，避免其他 PID 重复使用容量。 */
+    EnvMutexLock(&manager->remoteNumaInfo.lock);
+    UpdateMigResult(mMsg, manager);
+    /*
+     * 只按规划时的快照回收：grouped 路径没有预扣，不能拿可能过期的
+     * attr 方向矩阵去结算，否则会凭空释放其他 PID 的在途额度。
+     */
+    if (planned != NULL) {
+        LedgerSettleInFlightLocked(planned, plannedNrLocal);
+    }
+    EnvMutexUnlock(&manager->remoteNumaInfo.lock);
+    FreePidMigrateMsg(mMsg);
+    /* 在途已在上述锁内与成功页入账原子回收，此处不再重复结算 */
+
+    if (ApplyPendingMigrationTargets(process)) {
+        SMAP_LOGGER_ERROR("Apply pending migration target after pid %d migration failed.", process->pid);
+    }
+    if (ApplyPendingGroupedPolicy(process)) {
+        SMAP_LOGGER_ERROR("Apply pending grouped policy after pid %d migration failed.", process->pid);
+    }
+}
+
+/* 新快照和账本均显示远端为空时自动移除；成功返回 true。 */
+static bool SmapAutoRemovePidIfRemoteEmpty(ProcessAttr *attr)
+{
+    if (!attr || attr->state != PROC_IDLE || !attr->autoRemoveWhenRemoteEmpty || attr->syncWaitRemoteEmpty ||
+        attr->groupPolicy.enabled || attr->scanType != NORMAL_SCAN) {
         return false;
     }
-    if (manager->tracking.trackingEnabled) {
-        SMAP_LOGGER_DEBUG("No managed process, disable tracking and skip cycle.");
-        *ret = DisableTracking(manager);
-        if (*ret) {
-            SMAP_LOGGER_ERROR("Disable tracking failed! ret:%d.", *ret);
+    if (attr->walkPage.nrPage == 0) {
+        SMAP_LOGGER_INFO("pid %d page snapshot is empty, keep managed.", attr->pid);
+        return false;
+    }
+
+    int nrLocalNuma = GetNrLocalNuma();
+    int cap = (int)GetNumaCap();
+    uint64_t remoteSum = 0;
+    for (int remoteNid = nrLocalNuma; remoteNid < cap; remoteNid++) {
+        remoteSum += attr->walkPage.nrPages[remoteNid];
+    }
+    uint64_t accountSum = 0;
+    for (int r = nrLocalNuma; r < cap; r++) {
+        for (int l = 0; l < nrLocalNuma; l++) {
+            accountSum += NM_AT(attr->strategyAttr.remoteNrPagesAfterMigrate, l, r);
         }
     }
+    if (remoteSum != 0 || accountSum != 0) {
+        return false;
+    }
+
+    SMAP_LOGGER_INFO("pid %d remote pages empty (%llu snapshot pages), auto remove from per-pid flow.", attr->pid,
+                     attr->walkPage.nrPage);
+
+    /* 先注销 mem_freq 监听，避免内核移除后 HUP 事件反复触发。 */
+    struct PidSlot *slot = PidSlotGetRefByAttr(attr);
+    if (slot) {
+        EnvMutexLock(&slot->attrLock);
+        EventLoopUnregisterSlotLocked(slot);
+        EnvMutexUnlock(&slot->attrLock);
+        PidSlotReleaseRefs(&slot, 1);
+    }
+
+    struct RemoveMsg msg = { 0 };
+    msg.count = 1;
+    msg.payload[0].pid = attr->pid;
+    msg.payload[0].count = 0;
+
+    int ret = IoctlRemoveProcess(&msg);
+    if (ret) {
+        SMAP_LOGGER_WARNING("per-pid auto remove ioctl for pid %d failed: %d.", attr->pid, ret);
+        return false;
+    }
+    ClearManagedProcess(1, &msg.payload[0]);
     return true;
 }
 
-// 管理线程函数
-int ScanMigrateWork(struct ProcessManager *manager)
+/* Reapply effective periods before the next scan window; failed ioctls retry next window. */
+static void UpdateProcessPeriods(ProcessAttr *attr)
 {
-    int ret = 0;
-    if (SkipCycleIfNoProcess(manager, &ret)) {
-        return ret;
+    bool adaptive = PreparePidAdaptivePeriod(attr);
+    uint32_t scan = attr->scanTime;
+    uint32_t migrate = attr->migPeriod;
+    if (!adaptive) {
+        GetProcessPeriods(attr, &scan, &migrate);
     }
-
-    ret = DisableTracking(manager);
+    struct AccessAddPidPayload payload = {
+        .pid = attr->pid,
+        .numaNodes = attr->numaAttr.numaNodes,
+        .type = NORMAL_SCAN,
+        .pidType = attr->type,
+        .scanTime = scan,
+        .duration = migrate,
+    };
+    int ret = AccessIoctlUpdatePid(1, &payload);
     if (ret) {
-        SMAP_LOGGER_ERROR("Disable tracking failed! ret:%d.", ret);
-        goto out;
+        SMAP_LOGGER_WARNING("Update pid %d periods failed: %d.", attr->pid, ret);
+    } else {
+        RecordPidAppliedPeriods(attr, scan, migrate, adaptive);
+        SMAP_LOGGER_INFO("[pid_period] pid=%d scan_ms=%u migrate_ms=%u", attr->pid, scan, migrate);
     }
-    SMAP_LOGGER_DEBUG("Tracking disabled.");
-    StrategyConfigRead(STRATEGY_CONFIG_PATH); // 从配置文件中读取策略配置
+}
+
+/* 执行单 PID 的扫描、规划和迁移；调用方须持有 slot 引用。 */
+static int ProcessPidScanMigrate(struct ProcessManager *manager, struct PidSlot *slot)
+{
+    struct MigrateMsg msg = { 0 };
+    ProcessAttr *attr = PidSlotAttr(slot);
+    pid_t pid = slot->pid;
+    uint64_t migratePages = 0;
+    struct timeval start, end;
+    /* 规划时的方向矩阵快照：settle 只认它，不回头读 attr */
+    uint32_t *plannedSnapshot = NULL;
+    int plannedNrLocal = 0;
+    int ret = 0;
+
+    if (!attr || attr->scanType != NORMAL_SCAN || attr->state != PROC_IDLE) {
+        if (attr) {
+            EnvMutexLock(&slot->attrLock);
+            attr->periodFeedbackReady = false;
+            ObservePidAdaptivePeriod(attr);
+            EnvMutexUnlock(&slot->attrLock);
+        }
+        goto enable;
+    }
+    attr->periodFeedbackReady = false;
+    ret = BuildPidData(attr);
+    EnvMutexLock(&slot->attrLock);
+    if (ret) {
+        attr->periodFeedbackReady = false;
+    }
+    ObservePidAdaptivePeriod(attr);
+    EnvMutexUnlock(&slot->attrLock);
+    if (ret) {
+        SMAP_LOGGER_ERROR("Build pid %d data failed: %d.", pid, ret);
+        goto enable;
+    }
+    /* 已移除的 PID 不再重启扫描。 */
+    if (SmapAutoRemovePidIfRemoteEmpty(attr)) {
+        return 0;
+    }
+    if (!GetFileConfSwitchConfig()) {
+        UpdateScenePerPid(attr);
+    }
+    ApplyUbBwStop(attr, manager);
+    /* 候选切换（attrLock 双检），与 API 线程状态读写序列化 */
+    EnvMutexLock(&slot->attrLock);
+    if (attr->state != PROC_IDLE) {
+        EnvMutexUnlock(&slot->attrLock);
+        goto enable;
+    }
+    attr->state = PROC_MIGRATE;
+    EnvMutexUnlock(&slot->attrLock);
+
+    if (attr->groupPolicy.enabled) {
+        NumaMigReduceDeal(attr);
+        ret = 0;
+    } else {
+        ret = BuildPidPairPlans(manager, attr, &plannedSnapshot, &plannedNrLocal);
+    }
+    if (ret) {
+        goto settle;
+    }
+    ret = InitPidMigrateMsg(&msg, manager);
+    if (ret) {
+        goto settle;
+    }
+    ret = BuildMigrationMsg(attr, &msg, &migratePages);
+    if (!ret && msg.cnt > 0) {
+        gettimeofday(&start, NULL);
+        ret = DoMigration(&msg, manager);
+        gettimeofday(&end, NULL);
+        PrintMigSpeed(manager, migratePages, start, end);
+        SMAP_LOGGER_INFO("Pid %d migration pages %llu, result %d.", pid, migratePages, ret);
+    }
+settle:
+    PostPidMigration(manager, attr, &msg, plannedSnapshot, plannedNrLocal);
+    free(plannedSnapshot);
+    plannedSnapshot = NULL;
+    EnvMutexLock(&slot->attrLock);
+    if (attr->state == PROC_MIGRATE) {
+        attr->state = PROC_IDLE;
+    }
+    EnvMutexUnlock(&slot->attrLock);
+enable:
+    if (attr && attr->scanType == NORMAL_SCAN) {
+        EnvMutexLock(&slot->attrLock);
+        UpdateProcessPeriods(attr);
+        EnvMutexUnlock(&slot->attrLock);
+    }
+    if (RestartPidScan(pid) && ret == 0) {
+        ret = -EIO;
+    }
+    return ret;
+}
+
+/* 执行流水并归还事件循环转交的 slot 引用。 */
+void PidMigrationWork(struct ProcessManager *manager, struct PidSlot *slot, pid_t pid)
+{
+    (void)ProcessPidScanMigrate(manager, slot);
+    /*
+     * 本周期"扫描→决策→迁移→收尾"闭环结束，actc 快照消费完毕，
+     * 立即释放（actcLen 清零 + 缓冲归还），不在两周期间常驻。
+     * freq_query 见空后注册 FreqWaiter 等待下一轮 BuildPidData 填充回调取数。
+     */
+    ClearProcessActcData(PidSlotAttr(slot));
+    EventLoopResetEnqueued(slot);
+    PidSlotReleaseRefs(&slot, 1);
+}
+
+/* 周期性维护配置、进程状态和远端容量；迁移由 PID worker 执行。 */
+int ManagerDaemonWork(struct ProcessManager *manager)
+{
+    if (PidSlotEmpty(manager)) {
+        return 0;
+    }
+    /* 远端 NUMA 可能在运行期动态上线/下线，每个周期同步一次节点集合，
+     * 避免策略选页、swap、扫描校验等 for_each_remote_nid 路径长期停留在启动时的快照上 */
+    if (RemoteNidSetChanged()) {
+        SMAP_LOGGER_INFO("Remote numa set changed, rebuild remote nid list.");
+        RebuildRemoteNids();
+    }
+    EventLoopEnsureRegistered(manager);
+    StrategyConfigRead(); // read strategy config from file
+    manager->migPeriod = GetMigratePeriodConfig();
     manager->ubBwMonitor.ubBwThreshold = GetUbBwThresholdConfig();
     if (GetFileConfSwitchConfig()) {
         SetAdaptMem(GetAdaptiveRatioEnableConfig());
     }
     // 由于进程销毁是异步，后续涉及ProcessAttr需要合理处理异常
     CheckAndRemoveInvalidProcess();
-    ret = PerformMigrationPreparation(manager);
-    if (ret) {
-        SMAP_LOGGER_DEBUG("Migration preparation failed: %d.", ret);
-        goto out;
-    }
-
+    CalcMigrateNrPagesPerPidMultiNuma();
     GetUbFluxMb();
-
-    // 更新虚机所处的场景
-    UpdateScene(manager);
-    SMAP_LOGGER_DEBUG("Scene updated.");
     // 根据内存使用情况更新配比
     ConfigRatios(manager);
     SMAP_LOGGER_DEBUG("Ratio configured.");
     // 处理迁移参数
     MigrationUpdateMigrateModeAndScanCpu();
-    if (GetFileConfSwitchConfig()) {
-        SMAP_LOGGER_DEBUG("Updating period from config.");
-        UpdatePeriodFromConfig(manager);
-    } else {
-        ret = HandleScene(manager);
-        if (ret) {
-            SMAP_LOGGER_ERROR("Handle scene failed! ret:%d.", ret);
-            goto out;
-        }
-        SMAP_LOGGER_DEBUG("Handle scene done.");
-    }
     UpdateRemoteNumaCriticalErr();
-    ret = PerformMigration(manager);
+    RefreshRemoteRam(manager);
     // 迁移结束后：仅在开启带宽限制时配置ub_watch开启统计（下周期查询时得到纯业务带宽）
     if (IsBwMonitorEnabled(manager)) {
         ConfigUbWatch(manager->migPeriod);
     }
-out:
-    RefreshRemoteRam(manager);
-    // 启动扫描
-    EnableTracking(manager);
-    SMAP_LOGGER_DEBUG("Tracking enabled.");
-    return ret;
+    return 0;
 }
 
 int MigrateRemoteNuma(struct ProcessManager *manager, struct MigrateNumaIoctlMsg *msg)
