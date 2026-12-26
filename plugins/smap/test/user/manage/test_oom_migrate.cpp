@@ -32,7 +32,7 @@ protected:
 /*
  * mockcpp 在 aarch64 上连续 mock 同一函数后恢复不稳定（函数入口点 jmp 覆写后恢复失败）。
  * 因此不在 UT 中直接 mock MigratePidFromToL2/SmapMovePages 等同一二进制内的内部函数，
- * 改为 mock 它们调用的外部接口（OpenNumaMaps → pclose、malloc/free 通过 libc PLT 可靠拦截），
+ * 改为 mock 它们调用的外部接口（OpenNumaMaps → fclose、malloc/free 通过 libc PLT 可靠拦截），
  * 让 MigratePidFromToL2 走真实内部逻辑。
  *
  * 真实 securec/string 已链接进 smap_dt，snprintf_s/sscanf_s/strstr/strtoull 跑真实。
@@ -98,10 +98,10 @@ TEST_F(OomMigrateTest, TestMigratePidFromToL2_OpenFail)
 }
 
 /* 预算为 0：不进迁移循环，返回 0。
- * OpenNumaMaps 返回 fakeFile，但 pclose(fakeFile) 会崩溃，故 mock pclose。
+ * OpenNumaMaps 返回 fakeFile，但 fclose(fakeFile) 会崩溃，故 mock fclose。
  * CollectVaddrsBatch 内的 fgets 读 fakeFile 返回空 → 无候选 → while 不进入。
  */
-extern "C" int pclose(FILE *stream);
+extern "C" int fclose(FILE *__stream);
 
 /* fgets mock：返回 NULL 表示 EOF，防止真实 fgets 对 fake FILE* 崩溃。
  * aarch64 mockcpp mock fgets 在 .stubs().will(returnValue(nullptr)) 模式下不涉及 char[] 类型退化问题。 */
@@ -113,7 +113,7 @@ TEST_F(OomMigrateTest, TestMigratePidFromToL2_ZeroBudget)
     static FILE fakeFile;
     MOCKER(OpenNumaMaps).stubs().will(returnValue(&fakeFile));
     MOCKER(fgets).stubs().will(returnValue(static_cast<char *>(nullptr)));
-    MOCKER(pclose).stubs().will(returnValue(0));
+    MOCKER(fclose).stubs().will(returnValue(0));
     MOCKER(SmapMovePages).expects(never());
     uint64_t budget = 0;
     int ret = MigratePidFromToL2(123, 2, 2, 4096, &budget);
@@ -127,7 +127,7 @@ TEST_F(OomMigrateTest, TestMigratePidFromToL2_NoAddrs)
     static FILE fakeFile;
     MOCKER(OpenNumaMaps).stubs().will(returnValue(&fakeFile));
     MOCKER(fgets).stubs().will(returnValue(static_cast<char *>(nullptr)));
-    MOCKER(pclose).stubs().will(returnValue(0));
+    MOCKER(fclose).stubs().will(returnValue(0));
     MOCKER(SmapMovePages).expects(never());
     uint64_t budget = 100;
     int ret = MigratePidFromToL2(123, 2, 2, 4096, &budget);
@@ -142,7 +142,8 @@ extern "C" struct ProcessManager *GetProcessManager(void);
 /* size < pageSize：budget=0，直接返回，不调 OpenNumaMaps */
 TEST_F(OomMigrateTest, TestFindPidMigrateSize_SizeTooSmall)
 {
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.tracking.pageSize = PAGESIZE_4K;
     EnvMutexInit(&manager.threadLock);
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
@@ -167,7 +168,8 @@ TEST_F(OomMigrateTest, TestFindPidMigrateSize_IdleNotSkippedLogic)
 /* PROC_MIGRATE 状态被跳过：OpenNumaMaps 不应被调 */
 TEST_F(OomMigrateTest, TestFindPidMigrateSize_SkipMigrating)
 {
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.tracking.pageSize = PAGESIZE_4K;
     manager.nrLocalNuma = 2;
     EnvMutexInit(&manager.threadLock);
@@ -177,7 +179,8 @@ TEST_F(OomMigrateTest, TestFindPidMigrateSize_SkipMigrating)
     SetAttrL2(&attr, 2);
     attr.next = nullptr;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     MOCKER(OpenNumaMaps).expects(never());
     FindPidMigrateSize(8192);
@@ -186,7 +189,8 @@ TEST_F(OomMigrateTest, TestFindPidMigrateSize_SkipMigrating)
 /* PROC_MOVE 逃生态被跳过 */
 TEST_F(OomMigrateTest, TestFindPidMigrateSize_SkipMove)
 {
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.tracking.pageSize = PAGESIZE_4K;
     manager.nrLocalNuma = 2;
     EnvMutexInit(&manager.threadLock);
@@ -195,7 +199,8 @@ TEST_F(OomMigrateTest, TestFindPidMigrateSize_SkipMove)
     SetAttrL2(&attr, 2);
     attr.next = nullptr;
     attr.pid = 123;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     MOCKER(OpenNumaMaps).expects(never());
     FindPidMigrateSize(8192);
@@ -204,16 +209,19 @@ TEST_F(OomMigrateTest, TestFindPidMigrateSize_SkipMove)
 /* 远端(L2)已有页：跳过紧急腾挪，不重复介入 */
 TEST_F(OomMigrateTest, TestFindPidMigrateSize_RemoteHasPages)
 {
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.tracking.pageSize = PAGESIZE_4K;
     manager.nrLocalNuma = 2;
     EnvMutexInit(&manager.threadLock);
     ProcessAttr attr = {};
     attr.state = PROC_IDLE;
     SetAttrL2(&attr, 2);
-    attr.scanAttr.actcLen[2] = 100; /* L2 节点 2 上已有页 */
+    /* actc 快照周期末释放，判重用常驻的 walkPage 元数据 */
+    attr.walkPage.nrPages[2] = 100; /* L2 节点 2 上已有驻留页 */
     attr.next = nullptr;
-    memset(&manager.slots, 0, sizeof(manager.slots)); PidSlotAdd(&manager, &attr);
+    memset(&manager.slots, 0, sizeof(manager.slots));
+    PidSlotAdd(&manager, &attr);
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));
     MOCKER(OpenNumaMaps).expects(never());
     FindPidMigrateSize(8192);
@@ -230,7 +238,8 @@ TEST_F(OomMigrateTest, TestFindPidMigrateSize_NullManager)
 /* pageSize 为 0：直接返回，不迁移 */
 TEST_F(OomMigrateTest, TestFindPidMigrateSize_ZeroPageSize)
 {
-    struct ProcessManager manager; memset(&manager, 0, sizeof(manager));
+    struct ProcessManager manager;
+    memset(&manager, 0, sizeof(manager));
     manager.tracking.pageSize = 0; /* 未初始化 */
     EnvMutexInit(&manager.threadLock);
     MOCKER(GetProcessManager).stubs().will(returnValue(&manager));

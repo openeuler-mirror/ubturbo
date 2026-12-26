@@ -20,6 +20,9 @@
 #define PAGE_SHIFT		12
 #define PAGE_SIZE		(_AC(1, UL) << PAGE_SHIFT)
 #define PAGE_MASK		(~(PAGE_SIZE - 1))
+#define PMD_SHIFT		21
+#define PMD_SIZE		(_AC(1, UL) << PMD_SHIFT)
+#define PMD_MASK		(~(PMD_SIZE - 1))
 
 static inline int page_mapcount(struct page *page)
 {
@@ -37,11 +40,13 @@ static inline int page_mapcount(struct page *page)
 #define NODES_MASK		((1UL << NODES_WIDTH) - 1)
 
 pte_t *drivers__pte_offset_map(pmd_t *pmd, unsigned long addr, pmd_t *pmdvalp_);
+pte_t *pte_offset_map(pmd_t *pmd, unsigned long addr);
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 int page_to_nid(const struct page *page);
+phys_addr_t page_to_phys(struct page *page);
 bool pfn_valid(unsigned long pfn);
 struct page *pfn_to_online_page(unsigned long pfn);
 void mmput(struct mm_struct *);
@@ -156,5 +161,42 @@ static inline struct folio *pfn_folio(unsigned long pfn)
 #else /* KERNEL_VERSION(5, 10, 0) */
 #endif /* LINUX_VERSION_CODE */
 
+static inline bool try_get_page(struct page *page)
+{
+    return true;
+}
+
+extern void put_page(struct page *page);
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern void folio_put(struct folio *folio);
+
+/* stubs for helpers used by the SMAP kernel fixes */
+static inline bool folio_is_file_lru(struct folio *folio)
+{
+	return false;
+}
+static inline struct pglist_data *folio_pgdat(struct folio *folio)
+{
+	return NULL;
+}
+static inline long folio_nr_pages(struct folio *folio)
+{
+	return 1;
+}
+static inline unsigned long totalram_pages(void)
+{
+	return 1UL << 20;
+}
+static inline unsigned long long div64_u64(unsigned long long dividend,
+					   unsigned long long divisor)
+{
+	return dividend / divisor;
+}
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _LINUX_MM_H */

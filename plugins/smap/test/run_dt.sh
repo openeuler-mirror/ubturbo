@@ -41,7 +41,7 @@ replace_string() {
             return 0
         fi
     fi
-    
+
     sed -i "s/\b$search_string\b/$replace_string/g" "$filename"
 }
 
@@ -91,6 +91,13 @@ CURRENT_PATH=$(cd "$(dirname "$0")"; pwd)
 echo "${CURRENT_PATH:?}"
 cd "${CURRENT_PATH:?}"
 
+# 测试依赖来自 Git 子模块，未初始化时 mockcpp 补丁与构建都会失败，提前给出明确提示
+if [[ ! -f "${CURRENT_PATH}/3rdparty/mockcpp/CMakeLists.txt" ]]
+then
+    echo "错误：测试依赖子模块未初始化，请在仓库根目录执行：git submodule update --init --recursive" >&2
+    exit 1
+fi
+
 DT_SRC_DIR=$CURRENT_PATH/dt_src
 if [[ ! -d "$DT_SRC_DIR" ]]
 then
@@ -102,22 +109,20 @@ cp -r ${CURRENT_PATH}/../src $DT_SRC_DIR
 
 code_dir=$(cd ${DT_SRC_DIR} && pwd)
 
-rm -f ${CURRENT_PATH}/tiering/test_iomem.cpp
-
 remove_static ${code_dir}/src
 remove_inline ${code_dir}/src
 rename_class ${code_dir}/src
 rename_min ${code_dir}/src
 add_atomic ${code_dir}/src
 
-replace_string "${code_dir}/src/drivers/access_mmu.c" "walk->private" "walk->private_data" "true"
+replace_string "${code_dir}/src/kernel/scan/access_mmu.c" "walk->private" "walk->private_data" "true"
 
-replace_string "${code_dir}/src/drivers/accessed_bit.c" "walk->private" "walk->private_data" "true"
+replace_string "${code_dir}/src/kernel/scan/accessed_bit.c" "walk->private" "walk->private_data" "true"
 # hist_ops.c
 # migration.c
 
-replace_string "${code_dir}/src/tiering/coherence_maintain.c" "walk->private" "walk->private_data" "true"
-replace_string "${code_dir}/src/tiering/ham_migration.c" "walk->private" "walk->private_data" "true"
+replace_string "${code_dir}/src/kernel/migrate/coherence_maintain.c" "walk->private" "walk->private_data" "true"
+replace_string "${code_dir}/src/kernel/migrate/ham_migration.c" "walk->private" "walk->private_data" "true"
 # test/depends/include/linux/pagewalk.h
 replace_string "${CURRENT_PATH}/depends/include/linux/pagewalk.h" "private;" "private_data;" "true"
 
@@ -148,13 +153,13 @@ then
     git apply mockcpp_support_arm64.patch
 fi
 cd $CURRENT_PATH/build
- 
+
 N_CPUS=$(grep processor /proc/cpuinfo | wc -l)
 echo "$N_CPUS processors detected."
- 
+
 CMAKE_CMD="cmake -DCMAKE_BUILD_TYPE=Debug $CURRENT_PATH"
 BUILD_CMD="make -j $((N_CPUS-2))"
- 
+
 echo $CMAKE_CMD
 $CMAKE_CMD || {
     echo "Failed to configure smap_dt build!"
@@ -174,16 +179,16 @@ echo Success
 # mockcpp 依赖 4K 内存页对齐（mprotect 修改代码段页属性实现打桩），
 # 非 4K 页环境（如鲲鹏 64K 页）下 mprotect 失败会导致测试进程崩溃。
 # 此处检测页大小，不兼容时跳过 UT 执行，保证整体流程正常完成，
-# 详见 doc/3rdparty_open_source_components.md（2.2 mockcpp 兼容性限制）。
+# 详见仓库根目录 docs/third_party_components.md（mockcpp 兼容性限制）。
 UT_PAGE_SIZE="${MOCKCPP_PAGE_SIZE_OVERRIDE:-$(getconf PAGESIZE 2>/dev/null || echo 4096)}"
 if [ "${UT_PAGE_SIZE}" != "4096" ]; then
-    echo "[SKIP] 当前系统内存页大小为 ${UT_PAGE_SIZE}（非 4K），mockcpp 不兼容，跳过 UT 执行，不影响整体流程；详见 doc/3rdparty_open_source_components.md"
+    echo "[SKIP] 当前系统内存页大小为 ${UT_PAGE_SIZE}（非 4K），mockcpp 不兼容，跳过 UT 执行，不影响整体流程；详见仓库根目录 docs/third_party_components.md"
     exit 0
 fi
 
 ./smap_dt
 
 mkdir -p build/gcovr_report
-lcov --d ./ --c --output-file test.info --rc branch_coverage=1
-lcov -e test.info "*/dt_src/src/*" -output-file coverage.info --rc branch_coverage=1
-genhtml -o gcovr_report coverage.info --show-details --legend --rc branch_coverage=1
+lcov --d ./ --c --output-file test.info --rc branch_coverage=1 --ignore-errors inconsistent,unused,empty
+lcov -e test.info "*/dt_src/src/*" -output-file coverage.info --rc branch_coverage=1 --ignore-errors inconsistent,unused,empty
+genhtml --ignore-errors inconsistent,corrupt -o gcovr_report coverage.info --show-details --legend --rc branch_coverage=1

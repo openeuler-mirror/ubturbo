@@ -31,7 +31,7 @@ if(NOT RAPIDJSON_INCLUDE_DIR)
     set(RAPIDJSON_TARBALL_NAME "rapidjson-${RAPIDJSON_VERSION}.tar.gz")
     set(RAPIDJSON_TARBALL_SHA256 "bf7ced29704a1e696fbccf2a2b4ea068e7774fa37f6d7dd4039d0787f8bed98e")
     set(RAPIDJSON_DOWNLOAD_DIR ${CMAKE_BINARY_DIR}/3rdparty/rapidjson-download)
-    set(RAPIDJSON_OPENEULER_RAW_URL "https://gitcode.com/api/v5/repos/src-openeuler/rapidjson/raw/${RAPIDJSON_TARBALL_NAME}?ref=master")
+    set(RAPIDJSON_OPENEULER_RAW_URL "https://gitee.com/src-openeuler/rapidjson/raw/master/${RAPIDJSON_TARBALL_NAME}")
     set(RAPIDJSON_INCLUDE_DIR ${RAPIDJSON_DOWNLOAD_DIR}/rapidjson-${RAPIDJSON_VERSION}/include)
     if(NOT EXISTS ${RAPIDJSON_INCLUDE_DIR})
         message(STATUS "rapidjson: fetch from src-openeuler ${RAPIDJSON_TARBALL_NAME}")
@@ -51,6 +51,7 @@ endif()
 # 全局作用域的头文件定义，不依赖具体模块
 include_directories(
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/include              # 内部共享头文件
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/smap                 # smap 公共接口头（守护进程 devel 头，rmrs 共用）
         ${CMAKE_BINARY_DIR}/include     # 自动生成头文件
         ${SECUREC_INCLUDE_DIR}
         ${RAPIDJSON_INCLUDE_DIR}

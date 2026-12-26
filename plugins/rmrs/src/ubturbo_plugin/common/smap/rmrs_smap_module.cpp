@@ -31,11 +31,6 @@ SmapQueryProcessConfigFunc SmapModule::smapQueryProcessConfigFunc = nullptr;
 
 RmrsResult SmapModule::Init()
 {
-    struct stat sb;
-    if (lstat(SMAP_LIBSMAPSO_PATH_RMRS, &sb) == 0 && S_ISLNK(sb.st_mode)) {
-        UBTURBO_LOG_ERROR(RMRS_MODULE_NAME, RMRS_MODULE_CODE) << "[RmrsSmapModule] SMAP path is a symbolic link.";
-        return RMRS_ERROR;
-    }
     smapHandle = dlopen(SMAP_LIBSMAPSO_PATH_RMRS, RTLD_LAZY);
     if (smapHandle == nullptr) {
         UBTURBO_LOG_ERROR(RMRS_MODULE_NAME, RMRS_MODULE_CODE) << "[RmrsSmapModule] Load libsmap.so failed.";
@@ -236,10 +231,11 @@ SmapEnableProcessMigrateFunc SmapModule::GetSmapEnableProcessMigrateFunc()
         return nullptr;
     }
 
-    smapEnableProcessMigrateFunc = (SmapEnableProcessMigrateFunc)dlsym(smapHandle, "SmapEnableProcessMigrate");
+    smapEnableProcessMigrateFunc =
+        (SmapEnableProcessMigrateFunc)dlsym(smapHandle, "ubturbo_smap_process_migrate_enable");
     if (smapEnableProcessMigrateFunc == nullptr) {
         UBTURBO_LOG_ERROR(RMRS_MODULE_NAME, RMRS_MODULE_CODE)
-            << "[RmrsSmapModule] Get SmapEnableProcessMigrate ptr failed.";
+            << "[RmrsSmapModule] Get ubturbo_smap_process_migrate_enable ptr failed.";
         return nullptr;
     }
     return smapEnableProcessMigrateFunc;

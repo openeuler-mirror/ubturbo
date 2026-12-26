@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <pwd.h>
@@ -26,9 +27,12 @@
 #include "smap_env.h"
 #include "smap_user_log.h"
 #include "manage/manage.h"
+#include "manage/node_matrix.h"
+#include "manage/manage_internal.h"
 #include "manage/oom_migrate.h"
 #include "manage/device.h"
 #include "manage/thread.h"
+#include "manage/thread_pool.h"
 #include "manage/access_ioctl.h"
 #include "manage/smap_ioctl.h"
 #include "manage/smap_config.h"
@@ -44,24 +48,26 @@
 
 static EnvAtomic g_status;
 
+/* 未指定 taskID 时，与当前秒数一起生成任务 ID。 */
+static EnvAtomic g_migBackTaskSeq;
+
 inline bool ubturbo_smap_is_running(void)
 {
     return EnvAtomicRead(&g_status) == RUNNING;
 }
 
-static int IoctlHandler(const void *msg)
+static int IoctlHandler(int fd, const void *msg)
 {
-    int fd = open(SMAP_DEVICE, O_RDWR);
     if (fd < 0) {
-        SMAP_LOGGER_ERROR("cannot find %s, skipped.", SMAP_DEVICE);
+        SMAP_LOGGER_ERROR("migrate device fd is invalid: %d.", fd);
         return -EBADF;
     }
     int ret = ioctl(fd, SMAP_MIGRATE_BACK, msg);
     if (ret < 0) {
-        SMAP_LOGGER_ERROR("ioctl failed, result: %d.", ret);
-        ret = -EBADF;
+        SMAP_LOGGER_ERROR("ioctl failed, result: %d, errno: %d. (kernel returns -ETIMEDOUT/-EAGAIN are real results)",
+                          ret, errno);
+        return -errno;
     }
-    close(fd);
     return ret;
 }
 
@@ -136,13 +142,16 @@ static bool IsPageTypeConsistent(int pageType)
 }
 
 /*
- * 本期不支持 4K 虚机与 2M 普通进程：pid 身份须与全局页大小匹配（VM 仅 2M / PROCESS 仅 4K）。
+ * 2M 模式仅支持虚机；4K 模式支持普通进程与虚机（4K 虚机已支持）。2M 普通进程本期仍不支持。
  * IsPidUsingHugePages != IsHugeMode 只拦页大小不匹配，拦不住「页大小匹配但身份与页大小组合本期不支持」，
  * 故补此身份-模式一致性校验。
  */
 static bool IsPidTypeCompatibleWithMode(int pidType)
 {
-    return IsHugeMode() ? (pidType == VM_TYPE) : (pidType == PROCESS_TYPE);
+    if (pidType == VM_TYPE) {
+        return true;
+    }
+    return !IsHugeMode() && pidType == PROCESS_TYPE;
 }
 
 static bool IsLocalNidValid(int nid)
@@ -231,6 +240,18 @@ static bool IsPidArrValid(pid_t *pidArr, int len, bool ignoreUnmanaged)
     return true;
 }
 
+static bool HasDuplicatePid(const pid_t *pidArr, int len)
+{
+    for (int i = 0; i < len; i++) {
+        for (int j = i + 1; j < len; j++) {
+            if (pidArr[i] == pidArr[j]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static int InitAllThreads(struct ProcessManager *manager)
 {
     int ret;
@@ -239,11 +260,22 @@ static int InitAllThreads(struct ProcessManager *manager)
     if (GetFileConfSwitchConfig()) {
         migPeriod = GetMigratePeriodConfig();
     }
-    ret = InitScanMigrateThread(manager, migPeriod);
+    ret = ThreadPoolInit(manager, 0);
+    if (ret) {
+        SMAP_LOGGER_ERROR("init migrate worker thread pool error: %d.", ret);
+    }
+    ret = ret ? ret : InitEventLoop(manager);
+    if (ret) {
+        SMAP_LOGGER_ERROR("init mem_freq event loop error: %d.", ret);
+        ThreadPoolDestroy(manager);
+    }
+    ret = ret ? ret : InitScanMigrateThread(manager, migPeriod);
     if (ret) {
         SMAP_LOGGER_ERROR("init scan migrate work thread error: %d.", ret);
         /* InitScanMigrateThread 失败时 scanMigrateThread 已被清零，
          * 无需调用 DestroyScanMigrateThread，避免对未定义 pthread_t 执行操作 */
+        DestroyEventLoop(manager);
+        ThreadPoolDestroy(manager);
     }
     EnvMutexUnlock(&manager->threadLock);
     return ret;
@@ -330,8 +362,12 @@ static bool IsMigParaValid(struct MigrateOutPayload *payload)
         SMAP_LOGGER_ERROR("migrate out payload is null.");
         return false;
     }
-    if (payload->count < 0 || payload->count > REMOTE_NUMA_NUM) {
+    if (payload->count < 0 || payload->count > SMAP_MAX_NUMNODES) {
         SMAP_LOGGER_ERROR("pid %d migrate out target count %d invalid.", payload->pid, payload->count);
+        return false;
+    }
+    if (!IsLocalNidValid(payload->srcNid)) {
+        SMAP_LOGGER_ERROR("pid %d migrate out source local node %d invalid.", payload->pid, payload->srcNid);
         return false;
     }
     if (payload->count == 0) {
@@ -357,7 +393,7 @@ static bool IsMigParaValid(struct MigrateOutPayload *payload)
 
 static int BuildProcessTargetConfig(const struct MigrateOutPayload *payload, ProcessTargetConfig *config)
 {
-    if (!payload || !config || payload->count < 0 || payload->count > REMOTE_NUMA_NUM) {
+    if (!payload || !config || payload->count < 0 || payload->count > SMAP_MAX_NUMNODES) {
         return -EINVAL;
     }
 
@@ -367,6 +403,7 @@ static int BuildProcessTargetConfig(const struct MigrateOutPayload *payload, Pro
     }
 
     config->migrateMode = payload->inner[0].migrateMode;
+    config->sourceLocalNid = payload->srcNid;
     config->count = payload->count;
     for (uint32_t i = 0; i < config->count; i++) {
         config->targets[i].remoteNid = payload->inner[i].destNid;
@@ -379,6 +416,7 @@ static int BuildProcessTargetConfig(const struct MigrateOutPayload *payload, Pro
 static int CheckMigrateOutMsg(struct MigrateOutMsg *msg, int pageType)
 {
     int i;
+    bool hasPidNotExist = false;
     if (!msg) {
         SMAP_LOGGER_ERROR("Smap mig out msg is null.");
         return -EINVAL;
@@ -406,11 +444,7 @@ static int CheckMigrateOutMsg(struct MigrateOutMsg *msg, int pageType)
     for (i = 0; i < msg->count; i++) {
         uniquePids[i] = msg->payload[i].pid;
     }
-    if (!IsMigOutCountValid(uniquePids, msg->count)) {
-        SMAP_LOGGER_ERROR("migrate out count will exceed current max pid count: %d.", GetCurrentMaxNrPid());
-        return -EINVAL;
-    }
-
+    bool invalidPid[MAX_NR_MIGOUT] = { false };
     for (i = 0; i < msg->count; i++) {
         ProcessAttr *attr = GetProcessAttr(msg->payload[i].pid);
         if (attr && attr->groupPolicy.enabled) {
@@ -418,17 +452,25 @@ static int CheckMigrateOutMsg(struct MigrateOutMsg *msg, int pageType)
             PutProcessAttr(attr);
             return -EINVAL;
         }
+        if (attr && attr->scanType != NORMAL_SCAN) {
+            SMAP_LOGGER_ERROR("pid %d is in tracking mode %d, migrate out is not allowed.", msg->payload[i].pid,
+                              attr->scanType);
+            PutProcessAttr(attr);
+            return -EINVAL;
+        }
         PutProcessAttr(attr);
-        if (msg->payload[i].count < 0 || msg->payload[i].count > REMOTE_NUMA_NUM) {
+        if (msg->payload[i].count < 0 || msg->payload[i].count > SMAP_MAX_NUMNODES) {
             SMAP_LOGGER_ERROR("pid: %d, migrate out payload count:%d is invalid.", msg->payload[i].pid,
                               msg->payload[i].count);
             return -EINVAL;
         }
 
         for (int j = 0; j < msg->payload[i].count; j++) {
-            SMAP_LOGGER_INFO("mig out msg num:[%d] pid:%d, destNid:%d, ratio:%d, memSize:%llu, migMode:%d.", j,
-                             msg->payload[i].pid, msg->payload[i].inner[j].destNid, msg->payload[i].inner[j].ratio,
-                             msg->payload[i].inner[j].memSize, msg->payload[i].inner[j].migrateMode);
+            SMAP_LOGGER_INFO("mig out msg num:[%d] pid:%d, srcNid:%d, destNid:%d, ratio:%d, memSize:%llu, "
+                             "migMode:%d.",
+                             j, msg->payload[i].pid, msg->payload[i].srcNid, msg->payload[i].inner[j].destNid,
+                             msg->payload[i].inner[j].ratio, msg->payload[i].inner[j].memSize,
+                             msg->payload[i].inner[j].migrateMode);
         }
 
         if (!IsMigParaValid(&msg->payload[i])) {
@@ -439,21 +481,46 @@ static int CheckMigrateOutMsg(struct MigrateOutMsg *msg, int pageType)
         int pidType = GetPidTypeFromComm(msg->payload[i].pid);
         if (!IsPidTypeValid(pidType)) {
             SMAP_LOGGER_ERROR("migrate out pid %d type detect failed: %d.", msg->payload[i].pid, pidType);
-            return -EINVAL;
+            /* PID 探测失败时跳过该 PID，其他 PID 继续处理。 */
+            hasPidNotExist = true;
+            invalidPid[i] = true;
+            continue;
         }
         if (!IsPidTypeCompatibleWithMode(pidType)) {
             SMAP_LOGGER_ERROR("migrate out pid %d type %d not allowed in current page mode "
-                              "(4K VM and 2M process unsupported).",
+                              "(2M process unsupported).",
                               msg->payload[i].pid, pidType);
             return -EINVAL;
         }
 
-        if (IsPidUsingHugePages(msg->payload[i].pid) != IsHugeMode()) {
+        int hugeFlag = IsPidUsingHugePages(msg->payload[i].pid);
+        if (hugeFlag < 0) {
+            /* 页面类型探测失败时跳过该 PID，其他 PID 继续处理。 */
+            SMAP_LOGGER_ERROR("migrate out pid %d page type probe failed: %d.", msg->payload[i].pid, hugeFlag);
+            hasPidNotExist = true;
+            invalidPid[i] = true;
+            continue;
+        }
+        if ((hugeFlag != 0) != IsHugeMode()) {
             SMAP_LOGGER_ERROR("migrate out pid %d page type mismatch smap mode.", msg->payload[i].pid);
             return -EINVAL;
         }
     }
-    return 0;
+
+    pid_t validPids[MAX_NR_MIGOUT];
+    int validPidCount = 0;
+    for (i = 0; i < msg->count; i++) {
+        if (!invalidPid[i]) {
+            validPids[validPidCount++] = msg->payload[i].pid;
+        }
+    }
+    if (!IsMigOutCountValid(validPids, validPidCount)) {
+        SMAP_LOGGER_ERROR("migrate out count will exceed current max pid count: %d.", GetCurrentMaxNrPid());
+        return -EINVAL;
+    }
+
+    /* 存在无效 PID 时返回 -ESRCH，其余合法 PID 已正常完成检查。 */
+    return hasPidNotExist ? -ESRCH : 0;
 }
 
 static bool HasDuplicateInt(const int *arr, int count)
@@ -501,7 +568,7 @@ static int CheckGroupedTarget(const struct MigrationGroup *group, int payloadIdx
 
 static int CheckGroupedPayload(struct GroupedMigrateOutPayload *payload, int payloadIdx)
 {
-    bool localUsed[MAX_NODES] = { 0 };
+    bool localUsed[SMAP_MAX_NUMNODES] = { 0 };
     if (!IsCountValid(payload->groupCount, MAX_MIGRATION_GROUP_NUM)) {
         SMAP_LOGGER_ERROR("[%d] grouped group count %d invalid.", payloadIdx, payload->groupCount);
         return -EINVAL;
@@ -531,7 +598,7 @@ static int CheckGroupedPayload(struct GroupedMigrateOutPayload *payload, int pay
                 SMAP_LOGGER_ERROR("[%d:%d:%d] grouped local reserve is zero.", payloadIdx, i, j);
                 return -EINVAL;
             }
-            if (!IsLocalNidValid(nid) || nid < 0 || nid >= MAX_NODES) {
+            if (!IsLocalNidValid(nid) || nid < 0 || nid >= SMAP_MAX_NUMNODES) {
                 SMAP_LOGGER_ERROR("[%d:%d:%d] grouped local nid %d invalid.", payloadIdx, i, j, nid);
                 return -EINVAL;
             }
@@ -597,13 +664,13 @@ static int CheckGroupedMigrateOutMsg(struct GroupedMigrateOutMsg *msg, int pageT
     return 0;
 }
 
-static void BuildGroupedNodeBitmap(const struct GroupedMigrateOutPayload *payload, uint32_t *nodeBitmap)
+static void BuildGroupedNodeBitmap(const struct GroupedMigrateOutPayload *payload, NumaBitmap *nodeBitmap)
 {
-    *nodeBitmap = 0;
+    NumaBitmapZero(nodeBitmap);
     for (int i = 0; i < payload->groupCount; i++) {
         const struct MigrationGroup *group = &payload->groups[i];
         for (int j = 0; j < group->localCount; j++) {
-            AddL1(nodeBitmap, group->locals[j].nid);
+            NumaBitmapSet(nodeBitmap, group->locals[j].nid);
         }
         for (int j = 0; j < group->targetCount; j++) {
             AddL2ByNid(nodeBitmap, group->targets[j].nid);
@@ -611,7 +678,7 @@ static void BuildGroupedNodeBitmap(const struct GroupedMigrateOutPayload *payloa
     }
 }
 
-static int BuildGroupPolicy(const struct GroupedMigrateOutPayload *payload, const uint64_t numaPages[MAX_NODES],
+static int BuildGroupPolicy(const struct GroupedMigrateOutPayload *payload, const uint64_t numaPages[SMAP_MAX_NUMNODES],
                             GroupMigrationPolicy *policy)
 {
     policy->enabled = true;
@@ -638,7 +705,7 @@ static int BuildGroupPolicy(const struct GroupedMigrateOutPayload *payload, cons
     return InitGroupedUsedPages(payload->pid, policy, numaPages);
 }
 
-static int ProcessAddGroupedTrackingManageFiltered(struct GroupedMigrateOutMsg *msg, uint32_t *nodeBitmap,
+static int ProcessAddGroupedTrackingManageFiltered(struct GroupedMigrateOutMsg *msg, NumaBitmap *nodeBitmap,
                                                    const bool *skipTracking)
 {
     struct AccessAddPidPayload payload[MAX_NR_GROUPED_MIGOUT] = { 0 };
@@ -658,7 +725,7 @@ static int ProcessAddGroupedTrackingManageFiltered(struct GroupedMigrateOutMsg *
             SMAP_LOGGER_WARNING("grouped pid %d doesn't exist.", msg->payload[i].pid);
             payload[count].pid = NON_EXIST_PID;
         }
-        SMAP_LOGGER_INFO("grouped pid %d numaNodes %#x.", msg->payload[i].pid, payload[count].numaNodes);
+        SMAP_LOGGER_INFO("grouped pid %d numaNodes set.", msg->payload[i].pid);
         count++;
     }
     if (count == 0) {
@@ -671,7 +738,7 @@ static int ProcessAddGroupedTrackingManageFiltered(struct GroupedMigrateOutMsg *
     return ret;
 }
 
-static int ProcessAddGroupedTrackingManage(struct GroupedMigrateOutMsg *msg, uint32_t *nodeBitmap)
+static int ProcessAddGroupedTrackingManage(struct GroupedMigrateOutMsg *msg, NumaBitmap *nodeBitmap)
 {
     return ProcessAddGroupedTrackingManageFiltered(msg, nodeBitmap, NULL);
 }
@@ -679,7 +746,7 @@ static int ProcessAddGroupedTrackingManage(struct GroupedMigrateOutMsg *msg, uin
 static int BuildGroupedPolicies(struct GroupedMigrateOutMsg *msg, GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT])
 {
     for (int i = 0; i < msg->count; i++) {
-        uint64_t numaPages[MAX_NODES] = { 0 };
+        uint64_t numaPages[SMAP_MAX_NUMNODES] = { 0 };
         pid_t pid = msg->payload[i].pid;
         if (PidIsValid(pid)) {
             int ret = GetPidNumaPagesFromNumaMaps(pid, numaPages, true);
@@ -700,19 +767,19 @@ static int BuildGroupedPolicies(struct GroupedMigrateOutMsg *msg, GroupMigration
 
 static void RollbackGroupedManagerAdds(const pid_t *addedPids, int addedCnt);
 static void RollbackGroupedTrackingManage(struct GroupedMigrateOutMsg *msg, const bool *keepTracking);
-static int AddGroupedProcessesToGlobalManagerFiltered(struct GroupedMigrateOutMsg *msg, uint32_t *nodeBitmap,
+static int AddGroupedProcessesToGlobalManagerFiltered(struct GroupedMigrateOutMsg *msg, NumaBitmap *nodeBitmap,
                                                       GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT],
                                                       bool keepTracking[MAX_NR_GROUPED_MIGOUT],
                                                       const bool *pendingUpdate);
 
-static int AddGroupedProcessesToGlobalManager(struct GroupedMigrateOutMsg *msg, uint32_t *nodeBitmap,
+static int AddGroupedProcessesToGlobalManager(struct GroupedMigrateOutMsg *msg, NumaBitmap *nodeBitmap,
                                               GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT],
                                               bool keepTracking[MAX_NR_GROUPED_MIGOUT])
 {
     return AddGroupedProcessesToGlobalManagerFiltered(msg, nodeBitmap, policies, keepTracking, NULL);
 }
 
-static int AddGroupedProcessesToGlobalManagerFiltered(struct GroupedMigrateOutMsg *msg, uint32_t *nodeBitmap,
+static int AddGroupedProcessesToGlobalManagerFiltered(struct GroupedMigrateOutMsg *msg, NumaBitmap *nodeBitmap,
                                                       GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT],
                                                       bool keepTracking[MAX_NR_GROUPED_MIGOUT],
                                                       const bool *pendingUpdate)
@@ -731,7 +798,7 @@ static int AddGroupedProcessesToGlobalManagerFiltered(struct GroupedMigrateOutMs
         ProcessAttr *prev = GetProcessAttr(msg->payload[i].pid);
         existedBefore[i] = (prev != NULL);
         PutProcessAttr(prev);
-        int ret = ProcessAddGroupedManage(msg->payload[i].pid, nodeBitmap[i], &policies[i]);
+        int ret = ProcessAddGroupedManage(msg->payload[i].pid, &nodeBitmap[i], &policies[i]);
         if (ret) {
             SMAP_LOGGER_ERROR("add grouped process %d failed: %d.", msg->payload[i].pid, ret);
             RollbackGroupedManagerAdds(addedPids, addedCnt);
@@ -817,7 +884,7 @@ static bool HasGroupedPendingUpdate(const bool *pendingUpdate, int count)
     return false;
 }
 
-static int SetPendingGroupedPolicies(struct GroupedMigrateOutMsg *msg, uint32_t *nodeBitmap,
+static int SetPendingGroupedPolicies(struct GroupedMigrateOutMsg *msg, NumaBitmap *nodeBitmap,
                                      GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT], const bool *pendingUpdate)
 {
     for (int i = 0; i < msg->count; i++) {
@@ -825,7 +892,7 @@ static int SetPendingGroupedPolicies(struct GroupedMigrateOutMsg *msg, uint32_t 
             continue;
         }
         /* Save the fully validated policy; no external ABI changes are needed. */
-        int ret = ProcessSetPendingGroupedManage(msg->payload[i].pid, nodeBitmap[i], &policies[i]);
+        int ret = ProcessSetPendingGroupedManage(msg->payload[i].pid, &nodeBitmap[i], &policies[i]);
         if (ret) {
             SMAP_LOGGER_ERROR("Set pending grouped pid %d failed: %d.", msg->payload[i].pid, ret);
             return ret;
@@ -895,38 +962,58 @@ static void DiscardMigrateOutCandidates(ProcessManageCandidate *candidates, int 
 }
 
 static int PrepareMigrateOutCandidatesWithCapacityPolicy(struct MigrateOutMsg *msg, int pageType,
-                                                         ProcessManageCandidate *candidates, uint32_t *nodeBitmap,
-                                                         bool ignoreRemoteCapacity)
+                                                         ProcessManageCandidate *candidates, bool ignoreRemoteCapacity)
 {
     int firstError = 0;
     for (int i = 0; i < msg->count; i++) {
-        ProcessParam param;
-        int ret = BuildMigrateOutProcessParamWithCapacityPolicy(&msg->payload[i], &param, ignoreRemoteCapacity);
+        /* ProcessParam 含节点定维数组（约数十KB），超过栈使用约束，改堆分配 */
+        ProcessParam *param = calloc(1, sizeof(*param));
+        if (param == NULL) {
+            SMAP_LOGGER_ERROR("Prepare pid %d update failed: -ENOMEM.", msg->payload[i].pid);
+            if (firstError == 0) {
+                firstError = -ENOMEM;
+            }
+            continue;
+        }
+        int ret = BuildMigrateOutProcessParamWithCapacityPolicy(&msg->payload[i], param, ignoreRemoteCapacity);
+        if (ret == 0) {
+            /* 进程可能在检查阶段之后变为 zombie；重新探测以避免将其提交给 access。 */
+            int hugeFlag = IsPidUsingHugePages(msg->payload[i].pid);
+            if (hugeFlag < 0) {
+                ret = -ESRCH;
+            } else {
+                uint32_t residentLocalMask = 0;
+                uint64_t numaPages[SMAP_MAX_NUMNODES] = { 0 };
+                ret = GetProcessNumaMapsObservation(msg->payload[i].pid, IsHugeMode(), &residentLocalMask, numaPages);
+            }
+            if (ret) {
+                SMAP_LOGGER_ERROR("Observe pid %d numa maps failed during migrate out preparation: %d.",
+                                  msg->payload[i].pid, ret);
+                ret = -ESRCH;
+            }
+        }
         if (ret == 0) {
             PidType type = GetPidTypeFromComm(msg->payload[i].pid);
-            ret = PrepareProcessManageCandidate(&param, type, &candidates[i]);
+            if (!IsPidTypeValid(type)) {
+                ret = -ESRCH;
+            } else {
+                ret = PrepareProcessManageCandidate(param, type, &candidates[i]);
+            }
         }
+        free(param);
         if (ret) {
             SMAP_LOGGER_ERROR("Prepare pid %d update failed: %d.", msg->payload[i].pid, ret);
             if (firstError == 0) {
                 firstError = ret;
             }
-            continue;
-        }
-
-        if (candidates[i].isPending) {
-            nodeBitmap[i] = candidates[i].prepared->pendingTargetNumaNodes;
-        } else {
-            nodeBitmap[i] = candidates[i].prepared->numaAttr.numaNodes;
         }
     }
     return firstError;
 }
 
-static int PrepareMigrateOutCandidates(struct MigrateOutMsg *msg, int pageType, ProcessManageCandidate *candidates,
-                                       uint32_t *nodeBitmap)
+static int PrepareMigrateOutCandidates(struct MigrateOutMsg *msg, int pageType, ProcessManageCandidate *candidates)
 {
-    return PrepareMigrateOutCandidatesWithCapacityPolicy(msg, pageType, candidates, nodeBitmap, false);
+    return PrepareMigrateOutCandidatesWithCapacityPolicy(msg, pageType, candidates, false);
 }
 
 static int TrackMigrateOutCandidates(ProcessManageCandidate *candidates, int count)
@@ -963,7 +1050,17 @@ static int TrackMigrateOutCandidates(ProcessManageCandidate *candidates, int cou
 static void PublishMigrateOutCandidates(ProcessManageCandidate *candidates, int count)
 {
     for (int i = 0; i < count; i++) {
+        ProcessAttr *prepared = candidates[i].prepared;
+        bool registerEvent = prepared && candidates[i].isNew && prepared->scanType == NORMAL_SCAN;
+        pid_t pid = registerEvent ? prepared->pid : 0;
+
         PublishProcessManageCandidate(&candidates[i]);
+        if (registerEvent) {
+            int ret = EventLoopRegisterPid(pid);
+            if (ret) {
+                SMAP_LOGGER_WARNING("Register migration event for pid %d failed: %d.", pid, ret);
+            }
+        }
     }
 }
 
@@ -978,16 +1075,17 @@ static int MigrateOutWithCapacityPolicy(struct MigrateOutMsg *msg, int pageType,
     }
 
     int ret = CheckMigrateOutMsg(msg, pageType);
-    if (ret) {
+    if (ret && ret != -ESRCH) {
         SMAP_LOGGER_ERROR("Migrate out msg check failed, ret: %d.", ret);
-        return -EINVAL;
+        return ret;
     }
+    /* 部分进程不存在（-ESRCH）时继续迁出其余进程：Prepare 阶段会跳过失败 pid 并以
+     * firstError 收集 -ESRCH，最终随 prepareError 返回给调用方 */
 
-    uint32_t nodeBitmap[MAX_NR_MIGOUT] = { 0 };
     ProcessManageCandidate candidates[MAX_NR_MIGOUT] = { 0 };
     int prepareError = ignoreRemoteCapacity ?
-                           PrepareMigrateOutCandidatesWithCapacityPolicy(msg, pageType, candidates, nodeBitmap, true) :
-                           PrepareMigrateOutCandidates(msg, pageType, candidates, nodeBitmap);
+                           PrepareMigrateOutCandidatesWithCapacityPolicy(msg, pageType, candidates, true) :
+                           PrepareMigrateOutCandidates(msg, pageType, candidates);
 
     ret = TrackMigrateOutCandidates(candidates, msg->count);
     if (ret) {
@@ -1022,23 +1120,36 @@ int ubturbo_smap_migrate_out_grouped(struct GroupedMigrateOutMsg *msg, int pageT
         return ret;
     }
 
-    uint32_t nodeBitmap[MAX_NR_GROUPED_MIGOUT] = { 0 };
-    for (int i = 0; i < msg->count; i++) {
+    NumaBitmap nodeBitmap[MAX_NR_GROUPED_MIGOUT] = { 0 };
+    GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT] = { 0 };
+    bool pendingUpdate[MAX_NR_GROUPED_MIGOUT] = { 0 };
+    bool keepTracking[MAX_NR_GROUPED_MIGOUT] = { 0 };
+    bool hasPendingUpdate = false;
+    int bmCount = 0;
+    int i;
+
+    for (i = 0; i < msg->count; i++) {
+        if (!NumaBitmapAlloc(&nodeBitmap[i])) {
+            SMAP_LOGGER_ERROR("Alloc grouped node bitmap failed.");
+            for (int j = 0; j < bmCount; j++) {
+                NumaBitmapFree(&nodeBitmap[j]);
+            }
+            return -ENOMEM;
+        }
+        bmCount = i + 1;
         BuildGroupedNodeBitmap(&msg->payload[i], &nodeBitmap[i]);
     }
 
-    GroupMigrationPolicy policies[MAX_NR_GROUPED_MIGOUT] = { 0 };
     ret = BuildGroupedPolicies(msg, policies);
     if (ret) {
         SMAP_LOGGER_ERROR("Build grouped policies failed: %d.", ret);
-        return ret;
+        goto out_free_bitmap;
     }
 
-    bool pendingUpdate[MAX_NR_GROUPED_MIGOUT] = { 0 };
-    for (int i = 0; i < msg->count; i++) {
+    for (i = 0; i < msg->count; i++) {
         pendingUpdate[i] = IsGroupedPendingUpdate(msg->payload[i].pid);
     }
-    bool hasPendingUpdate = HasGroupedPendingUpdate(pendingUpdate, msg->count);
+    hasPendingUpdate = HasGroupedPendingUpdate(pendingUpdate, msg->count);
 
     /*
      * New grouped PIDs still enter tracking immediately. Existing grouped PIDs
@@ -1049,19 +1160,23 @@ int ubturbo_smap_migrate_out_grouped(struct GroupedMigrateOutMsg *msg, int pageT
                              ProcessAddGroupedTrackingManage(msg, nodeBitmap);
     if (ret) {
         SMAP_LOGGER_ERROR("Add grouped process tracking failed: %d.", ret);
-        return ret;
+        goto out_free_bitmap;
     }
 
-    bool keepTracking[MAX_NR_GROUPED_MIGOUT] = { 0 };
     ret = hasPendingUpdate ?
               AddGroupedProcessesToGlobalManagerFiltered(msg, nodeBitmap, policies, keepTracking, pendingUpdate) :
               AddGroupedProcessesToGlobalManager(msg, nodeBitmap, policies, keepTracking);
     if (ret) {
         RollbackGroupedTrackingManage(msg, keepTracking);
-        return ret;
+        goto out_free_bitmap;
     }
 
     ret = SetPendingGroupedPolicies(msg, nodeBitmap, policies, pendingUpdate);
+
+out_free_bitmap:
+    for (i = 0; i < bmCount; i++) {
+        NumaBitmapFree(&nodeBitmap[i]);
+    }
     return ret;
 }
 
@@ -1220,6 +1335,12 @@ int ubturbo_smap_migrate_back(struct MigrateBackMsg *msg)
     }
 
     struct ProcessManager *manager = GetProcessManager();
+    // 未指定 taskID 时生成任务 ID，避免连续调用使用相同值。
+    if (msg->taskID == 0) {
+        unsigned int seq = (unsigned int)(EnvAtomicAdd(&g_migBackTaskSeq, 1) + 1);
+        msg->taskID = ((unsigned long long)(unsigned int)time(NULL) << 32) | seq;
+        SMAP_LOGGER_INFO("Migrate back taskID not set, use %llu.", msg->taskID);
+    }
     ret = SetMigrateBackForbiddenLocked(msg);
     if (ret) {
         SMAP_LOGGER_ERROR("Smap check grouped pid for mig back err: %d.", ret);
@@ -1234,7 +1355,7 @@ int ubturbo_smap_migrate_back(struct MigrateBackMsg *msg)
         }
     }
     SMAP_LOGGER_INFO("migrateback start.");
-    ret = IoctlHandler(msg);
+    ret = IoctlHandler(GetProcessManager()->fds.migrate, msg);
     SMAP_LOGGER_INFO("migrateback result: %d.", ret);
     if (ret != 0) {
         ClearMigrateBackBusyForbidden(msg);
@@ -1258,7 +1379,7 @@ static int CheckSmapRemoveMsg(struct RemoveMsg *msg, int pageType)
     }
     for (int i = 0; i < msg->count; i++) {
         struct RemovePayload *payload = &msg->payload[i];
-        if (payload->count < 0 || payload->count > REMOTE_NUMA_NUM) {
+        if (payload->count < 0 || payload->count > SMAP_MAX_NUMNODES) {
             SMAP_LOGGER_ERROR("[%d] smap remove payload nid count %d invalid.", i, payload->count);
             return -EINVAL;
         }
@@ -1284,91 +1405,12 @@ static int CheckSmapRemoveMsg(struct RemoveMsg *msg, int pageType)
     return 0;
 }
 
-/* A remove payload with no nid keeps the legacy whole-process remove behavior. */
-static bool IsRemoveWholeProcess(const struct RemovePayload *payload)
-{
-    return payload->count == 0;
-}
-
-/* Remove all access-tracking state for pid from the kernel module. */
-static int AccessRemovePid(pid_t pid)
-{
-    struct AccessRemovePidPayload payload = { .pid = pid };
-    int ret = AccessIoctlRemovePid(1, &payload);
-    if (ret) {
-        SMAP_LOGGER_ERROR("access ioctl remove pid %d error: %d.", pid, ret);
-    }
-    return ret;
-}
-
-/* Build the remaining remote-node mask after clearing requested remote nodes. */
-static uint32_t ClearRemovePayloadRemoteNodes(ProcessAttr *attr, const struct RemovePayload *payload)
-{
-    uint32_t numaNodes = attr->numaAttr.numaNodes;
-    int nrLocalNuma = GetNrLocalNuma();
-    for (int i = 0; i < payload->count; i++) {
-        ClearNodeBit(&numaNodes, payload->nid[i] + (LOCAL_NUMA_BITS - nrLocalNuma));
-    }
-    return numaNodes;
-}
-
-/* Refresh kernel access-tracking state with the remaining remote nodes. */
-static int AccessUpdateProcessRemoteNodes(ProcessAttr *attr, uint32_t numaNodes)
-{
-    struct AccessAddPidPayload payload = { .pid = attr->pid };
-    payload.numaNodes = numaNodes;
-    payload.scanTime = attr->scanTime;
-    payload.duration = attr->duration;
-    payload.type = attr->scanType;
-    payload.pidType = attr->type;
-    int ret = AccessIoctlAddPid(1, &payload);
-    if (ret) {
-        SMAP_LOGGER_ERROR("access ioctl update pid %d error: %d.", attr->pid, ret);
-    }
-    return ret;
-}
-
-/* Apply remove requests to kernel access tracking before changing manager state. */
-static int IoctlRemoveProcess(struct RemoveMsg *msg)
-{
-    for (int i = 0; i < msg->count; i++) {
-        struct RemovePayload *payload = &msg->payload[i];
-        pid_t pid = payload->pid;
-        if (IsRemoveWholeProcess(payload)) {
-            int ret = AccessRemovePid(pid);
-            if (ret) {
-                return ret;
-            }
-            continue;
-        }
-
-        ProcessAttr *attr = GetProcessAttr(pid);
-        if (!attr) {
-            int ret = AccessRemovePid(pid);
-            if (ret) {
-                PutProcessAttr(attr);
-                return ret;
-            }
-            PutProcessAttr(attr);
-            continue;
-        }
-        uint32_t numaNodes = ClearRemovePayloadRemoteNodes(attr, payload);
-        int ret = GetL2Count(numaNodes) == 0 ? AccessRemovePid(pid) : AccessUpdateProcessRemoteNodes(attr, numaNodes);
-        if (ret) {
-            PutProcessAttr(attr);
-            return ret;
-        }
-        PutProcessAttr(attr);
-    }
-    return 0;
-}
-
 /* Partial remove cannot safely update grouped policy state, so reject it. */
 static int CheckSmapRemoveGroupedPidLocked(struct RemoveMsg *msg)
 {
     for (int i = 0; i < msg->count; i++) {
         struct RemovePayload *payload = &msg->payload[i];
-        if (IsRemoveWholeProcess(payload)) {
+        if (payload->count == 0) {
             continue;
         }
         ProcessAttr *attr = GetProcessAttr(payload->pid);
@@ -1380,119 +1422,6 @@ static int CheckSmapRemoveGroupedPidLocked(struct RemoveMsg *msg)
         PutProcessAttr(attr);
     }
     return 0;
-}
-
-static void ClearManagedWholeProcess(pid_t pid, bool *removed)
-{
-    struct ProcessManager *manager = GetProcessManager();
-    ProcessAttr *attr = GetProcessAttr(pid);
-    if (!attr) {
-        SMAP_LOGGER_WARNING("pid: %d, not exist, not need to remove.", pid);
-        *removed = false;
-        return;
-    }
-
-    PidType type = attr->type;
-    PidSlotRemove(manager, attr->pid);
-    if (type >= PROCESS_TYPE && type < TYPE_MAX && manager->nr[type] > 0) {
-        manager->nr[type]--;
-    }
-    *removed = true;
-    SMAP_LOGGER_INFO("Remove pid: %d, from managed process.", pid);
-    PutProcessAttr(attr);
-}
-
-/* Clear strategy/accounting fields that belong to the removed remote node. */
-static void ClearRemovedRemoteStrategy(ProcessAttr *attr, int remoteNid)
-{
-    int nrLocalNuma = GetNrLocalNuma();
-    int remoteIdx = remoteNid - nrLocalNuma;
-    if (remoteIdx < 0 || remoteIdx >= REMOTE_NUMA_NUM) {
-        return;
-    }
-
-    for (int i = 0; i < LOCAL_NUMA_NUM; i++) {
-        attr->strategyAttr.initRemoteMemRatio[i][remoteIdx] = 0;
-        attr->strategyAttr.l2RemoteMemRatio[i][remoteIdx] = 0;
-        attr->strategyAttr.l3RemoteMemRatio[i][remoteIdx] = 0;
-        attr->strategyAttr.memSize[i][remoteIdx] = 0;
-        attr->strategyAttr.allocRemoteNrPages[i][remoteIdx] = 0;
-        attr->strategyAttr.remoteNrPagesAfterMigrate[i][remoteIdx] = 0;
-    }
-    for (int i = 0; i < MAX_NODES; i++) {
-        attr->strategyAttr.nrMigratePages[i][remoteNid] = 0;
-        attr->strategyAttr.nrMigratePages[remoteNid][i] = 0;
-    }
-}
-
-/* Drop one remote node from a managed process and compact migrateParam. */
-static void RemoveManagedProcessRemoteNode(ProcessAttr *attr, int remoteNid)
-{
-    int nrLocalNuma = GetNrLocalNuma();
-    int remotePos = remoteNid + (LOCAL_NUMA_BITS - nrLocalNuma);
-    ClearNodeBit(&attr->numaAttr.numaNodes, remotePos);
-    ClearRemovedRemoteStrategy(attr, remoteNid);
-    (void)RemoveProcessRemoteTarget(&attr->targetConfig, remoteNid);
-    if (attr->pendingTargetConfigValid) {
-        (void)RemoveProcessRemoteTarget(&attr->pendingTargetConfig, remoteNid);
-    }
-
-    int writeIdx = 0;
-    for (int i = 0; i < attr->remoteNumaCnt; i++) {
-        if (attr->migrateParam[i].nid == remoteNid) {
-            continue;
-        }
-        if (writeIdx != i) {
-            attr->migrateParam[writeIdx] = attr->migrateParam[i];
-        }
-        writeIdx++;
-    }
-    for (int i = writeIdx; i < REMOTE_NUMA_NUM; i++) {
-        attr->migrateParam[i].nid = 0;
-        attr->migrateParam[i].memSize = 0;
-    }
-    attr->remoteNumaCnt = attr->targetConfig.count;
-}
-
-static void ClearManagedPartialRemoteNodes(struct RemovePayload *payload, bool *removed, bool *changed)
-{
-    struct ProcessManager *manager = GetProcessManager();
-    ProcessAttr *attr = GetProcessAttr(payload->pid);
-    if (!attr) {
-        SMAP_LOGGER_WARNING("pid: %d, not exist, not need to remove.", payload->pid);
-        *changed = false;
-        PutProcessAttr(attr);
-        return;
-    }
-    for (int i = 0; i < payload->count; i++) {
-        RemoveManagedProcessRemoteNode(attr, payload->nid[i]);
-    }
-    *changed = true;
-    if (attr->remoteNumaCnt == 0) {
-        ClearManagedWholeProcess(payload->pid, removed);
-    }
-    PutProcessAttr(attr);
-}
-
-/* Keep manager state and persisted process config consistent after remove. */
-static void ClearManagedProcess(int nr, struct RemovePayload *payload)
-{
-    bool removed = false;
-    bool changed = false;
-
-    for (int i = 0; i < nr; i++) {
-        if (IsRemoveWholeProcess(&payload[i])) {
-            ClearManagedWholeProcess(payload[i].pid, &removed);
-        } else {
-            ClearManagedPartialRemoteNodes(&payload[i], &removed, &changed);
-        }
-    }
-    if (removed || changed) {
-        int ret = SyncAllProcessConfig();
-        if (ret) {
-            SMAP_LOGGER_WARNING("Synchronize process config maybe failed: %d.", ret);
-        }
-    }
 }
 
 int ubturbo_smap_remove(struct RemoveMsg *msg, int pageType)
@@ -1533,9 +1462,9 @@ int ubturbo_smap_remove(struct RemoveMsg *msg, int pageType)
 
 static bool HasRemotePages(ProcessAttr *attr)
 {
-    int nrLocalNuma = GetNrLocalNuma();
-
-    for (int nid = nrLocalNuma; nid < MAX_NODES; nid++) {
+    int nid;
+    for_each_remote_nid(nid)
+    {
         if (attr->walkPage.nrPages[nid] != 0) {
             return true;
         }
@@ -1561,25 +1490,14 @@ static bool IsMigrateBackAutoRemoveCandidate(ProcessAttr *attr, const struct Mig
     if (!msg) {
         return false;
     }
-    for (int nid = GetNrLocalNuma(); nid < MAX_NODES; nid++) {
+    int nid;
+    for_each_remote_nid(nid)
+    {
         if (InAttrL2(attr, nid) && IsMigrateBackSourceNid(msg, nid)) {
             return true;
         }
     }
     return false;
-}
-
-static bool IsAutoRemoveCandidate(ProcessAttr *attr)
-{
-    if (!attr || !attr->autoRemoveWhenRemoteEmpty || attr->syncWaitRemoteEmpty || attr->groupPolicy.enabled ||
-        attr->scanType != NORMAL_SCAN || attr->state == PROC_MOVE) {
-        return false;
-    }
-    if (attr->walkPage.nrPage == 0) {
-        SMAP_LOGGER_INFO("Pid %d page snapshot is empty, skip auto remove.", attr->pid);
-        return false;
-    }
-    return true;
 }
 
 static void MarkAutoRemoveByMigrateBack(struct MigrateBackMsg *msg)
@@ -1597,6 +1515,19 @@ static void MarkAutoRemoveByMigrateBack(struct MigrateBackMsg *msg)
         }
     }
     PidSlotReleaseRefs(all, n);
+}
+
+static bool IsAutoRemoveCandidate(ProcessAttr *attr)
+{
+    if (!attr || !attr->autoRemoveWhenRemoteEmpty || attr->syncWaitRemoteEmpty || attr->groupPolicy.enabled ||
+        attr->scanType != NORMAL_SCAN || attr->state == PROC_MOVE) {
+        return false;
+    }
+    if (attr->walkPage.nrPage == 0) {
+        SMAP_LOGGER_INFO("Pid %d page snapshot is empty, skip auto remove.", attr->pid);
+        return false;
+    }
+    return true;
 }
 
 static bool IsPidAlreadyCollected(pid_t *pids, int count, pid_t pid)
@@ -1681,7 +1612,6 @@ void SmapAutoRemoveRemoteEmptyProcessesWithFreshData(void)
 
 int ubturbo_smap_node_enable(struct EnableNodeMsg *msg)
 {
-    struct ProcessManager *pm = GetProcessManager();
     SMAP_LOGGER_INFO("Receive ubturbo_smap_node_enable msg.");
     if (!ubturbo_smap_is_running()) {
         SMAP_LOGGER_ERROR("Smap already stopped, ubturbo_smap_node_enable failed.");
@@ -1691,7 +1621,7 @@ int ubturbo_smap_node_enable(struct EnableNodeMsg *msg)
         SMAP_LOGGER_ERROR("Smap enable node msg is null.");
         return -EINVAL;
     }
-    if (msg->nid < pm->nrLocalNuma || msg->nid >= MAX_NODES) {
+    if (!IsRemoteNidValid(msg->nid)) {
         SMAP_LOGGER_ERROR("Smap enable node nid %d is invalid.", msg->nid);
         return -EINVAL;
     }
@@ -1896,15 +1826,24 @@ static bool CheckUbFeatureUbDma(void)
 
 static void MigrateAndCpuConfig(void)
 {
-    if (GetMigrateModeEnableConfig()) {
-        unsigned int mode = GetMigrateModeConfig();
-        if (mode == MIGRATE_MODE_URMA) {
-            mode = CheckUbFeatureUbDma() ? MIGRATE_MODE_URMA : MIGRATE_MODE_LD_ST;
-        }
-        IoctlUpdateUbDmaAvail(mode);
+    unsigned int mode = GetMigrateModeConfig();
+    if (mode == MIGRATE_MODE_URMA) {
+        mode = CheckUbFeatureUbDma() ? MIGRATE_MODE_URMA : MIGRATE_MODE_LD_ST;
     }
+    IoctlUpdateUbDmaAvail(mode);
 
-    IoctlSetScanCpuRange(GetScanCpuMinConfig(), GetScanCpuMaxConfig());
+    /* scan.cpu empty = unset: kernel default cpumask (all cpus), no push */
+    if (GetScanCpuConfigured()) {
+        IoctlSetScanCpuRange(GetScanCpuMinConfig(), GetScanCpuMaxConfig());
+    }
+    IoctlSetRemoteScanMode(GetRemoteScanModeConfig());
+    /* deliver the swap switch unconditionally: one ioctl carries enable +
+     * threshold (+ hugetlb capability) both to switch on and to switch
+     * off. set_swap_enable(0) purges the staged cold pages, and the
+     * kernel swap_enable only resets on modprobe -r smap - stopping the
+     * user-space daemon leaves it running - so a stale on-kernel switch
+     * can never be assumed off. */
+    IoctlSetSwapConfig(GetSwapEnableConfig(), GetL3ColdThresholdConfig(), GetHugetlbSwapSupported());
 }
 
 int ubturbo_smap_start(uint32_t pageType, Logfunc extlog)
@@ -1941,6 +1880,13 @@ int ubturbo_smap_start(uint32_t pageType, Logfunc extlog)
         SMAP_LOGGER_ERROR("Smap init tracking dev failed, ret = %d.", ret);
         goto EXIT_DEV;
     }
+    /* nrLocalNuma 已上报，先分配远端账本二维数组再进入 Recover/Rebuild 等读写路径 */
+    ret = InitRemoteNumaInfoArrays();
+    if (ret) {
+        SMAP_LOGGER_ERROR("Smap init remote numa arrays failed, ret = %d.", ret);
+        goto EXIT_DEV;
+    }
+    RebuildRemoteNids();
     MigrateAndCpuConfig();
 
     // No need to remove procfs if subsequent steps fail
@@ -1994,12 +1940,15 @@ int ubturbo_smap_stop(void)
     struct ProcessManager *manager = GetProcessManager();
     EnvMutexLock(&manager->threadLock);
     DestroyScanMigrateThread(manager);
+    DestroyEventLoop(manager);
+    ThreadPoolDestroy(manager);
     EnvMutexUnlock(&manager->threadLock);
     SMAP_LOGGER_INFO("ScanMigrate thread destroyed.");
 
     RemoveAllManagedProcess();
     SMAP_LOGGER_INFO("All managed processes removed.");
-    for (int nid = 0; nid < MAX_NODES; nid++) {
+    int cap = (int)GetNumaCap();
+    for (int nid = 0; nid < cap; nid++) {
         ClearNodeForbidden(nid);
     }
     SMAP_LOGGER_INFO("All node forbidden state cleared.");
@@ -2137,38 +2086,87 @@ static int QueryVMFreqFromKernel(int pid, uint16_t *data, uint32_t lengthIn, uin
     return ret;
 }
 
+/* 回调余量：窗口结束后 scan worker 还需被事件循环调度并完成 BuildPidData。 */
+#define FREQ_QUERY_WAIT_MARGIN_MS 5000
+
+/* 实际等待上限：内核要累计 nTimes（= 迁移周期 / 扫描周期，向下取整）轮扫描窗口后才置
+ * freq_ready 唤醒用户态，所以最坏等待约等于一个迁移周期；nTimes 取整会让窗口略短于迁移周期，
+ * 因此再加一个扫描周期覆盖取整误差与窗口漂移，最后加一段回调调度余量。 */
+static int GetFreqQueryWaitTimeoutMs(const ProcessAttr *attr)
+{
+    uint32_t scanTime = 0;
+    uint32_t migPeriod = 0;
+    GetProcessPeriods(attr, &scanTime, &migPeriod);
+
+    return (int)migPeriod + scanTime + FREQ_QUERY_WAIT_MARGIN_MS;
+}
+
 static int QueryVMFreqFromUser(int pid, uint16_t *data, uint32_t lengthIn, uint32_t *lengthOut)
 {
-    uint64_t i = 0;
-    uint64_t actcLen = 0;
-    struct ProcessManager *manager = GetProcessManager();
     ProcessAttr *attr = GetProcessAttr(pid);
     if (!attr) {
         SMAP_LOGGER_ERROR("pid %d doesn't exist, ubturbo_smap_freq_query failed.", pid);
         PutProcessAttr(attr);
         return -EINVAL;
     }
-    for (int nid = 0; nid < MAX_NODES; nid++) {
-        actcLen += attr->scanAttr.actcLen[nid];
-    }
-    if (actcLen == 0) {
+    /*
+     * 等待语义（callback + 信号量）：freq_query 注册 FreqWaiter 到 freqWaiters 链表后
+     * sem_timedwait；scan worker 在 BuildPidData 填充完成后持 attrLock 遍历链表 copy
+     * actcData→waiter.buf 并 sem_post。IPC 线程全程不碰 actcData，无 UAF 无锁。
+     * 非 NORMAL_SCAN 进程 BuildPidData 不填充，快速失败不等待。
+     */
+    if (attr->scanType != NORMAL_SCAN) {
         *lengthOut = 0;
-        SMAP_LOGGER_ERROR("pid %d, actcLen %llu, ubturbo_smap_freq_query failed.", pid, actcLen);
+        SMAP_LOGGER_ERROR("pid %d scanType %d not normal, ubturbo_smap_freq_query failed.", pid, attr->scanType);
         PutProcessAttr(attr);
         return -EINVAL;
     }
-    *lengthOut = (actcLen > lengthIn) ? lengthIn : actcLen;
-    for (int nid = 0; nid < MAX_NODES; nid++) {
-        ActcData *actc = attr->scanAttr.actcData[nid];
-        actcLen = attr->scanAttr.actcLen[nid];
-        for (uint64_t j = 0; j < actcLen && i < lengthIn; i++, j++) {
-            data[i] = actc[j].freq;
-        }
+    struct FreqWaiter waiter = { .buf = data, .bufLen = lengthIn, .outLen = 0, .retCode = -ETIMEDOUT };
+    sem_init(&waiter.sem, 0, 0);
+    int regRet = RegisterFreqWaiter(attr, &waiter);
+    if (regRet != 0) {
+        /* 槽位未注册（并发 remove / 未跟踪）：无回调来源，立即失败而非白等满超时 */
+        *lengthOut = 0;
+        sem_destroy(&waiter.sem);
+        SMAP_LOGGER_ERROR("pid %d no slot registered, ubturbo_smap_freq_query failed, ret %d.", pid, regRet);
+        PutProcessAttr(attr);
+        return -EINVAL;
     }
-    SMAP_LOGGER_INFO("ubturbo_smap_freq_query success, pid %d lengthIn %llu lengthOut %llu.", pid, lengthIn,
-                     *lengthOut);
+
+    struct timeval tv;
+    struct timespec ts;
+    int waitTimeoutMs = GetFreqQueryWaitTimeoutMs(attr);
+    gettimeofday(&tv, NULL);
+    ts.tv_sec = tv.tv_sec + waitTimeoutMs / 1000;
+    ts.tv_nsec = tv.tv_usec * 1000 + (long)(waitTimeoutMs % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    int r = sem_timedwait(&waiter.sem, &ts);
+
+    if (r != 0) {
+        /* 超时或被信号打断（EINTR 为未消费唤醒）：waiter 仍可能在链表中，必须摘除后
+         * 再返回，否则栈帧销毁后 scan worker 的回调将写已失效栈内存（UAF）。
+         * 若已不在链表（scan worker 已 take+copy+post 完成），消费 sem 取其结果。 */
+        int cancelled = CancelFreqWaiter(attr, &waiter);
+        if (cancelled == 0) {
+            sem_trywait(&waiter.sem);
+        }
+        /* cancelled<0（attr 异常/未注册）或 >0（已摘除）：retCode 保持 -ETIMEDOUT */
+    }
+
+    *lengthOut = waiter.outLen;
+    int retCode = waiter.retCode;
+    sem_destroy(&waiter.sem);
     PutProcessAttr(attr);
-    return 0;
+    if (retCode == 0) {
+        SMAP_LOGGER_INFO("ubturbo_smap_freq_query success, pid %d lengthIn %llu lengthOut %llu.", pid, lengthIn,
+                         *lengthOut);
+    } else {
+        SMAP_LOGGER_ERROR("ubturbo_smap_freq_query failed, pid %d ret %d.", pid, retCode);
+    }
+    return retCode;
 }
 
 int ubturbo_smap_freq_query(int pid, uint16_t *data, uint32_t lengthIn, uint32_t *lengthOut, int dataSource)
@@ -2280,6 +2278,13 @@ static int CheckAddProcessTrackingMsg(pid_t *pidArr, uint32_t *scanTime, uint32_
     return 0;
 }
 
+static void FreePayloadBitmaps(struct AccessAddPidPayload *payload, int count)
+{
+    for (int i = 0; i < count; i++) {
+        NumaBitmapFree(&payload[i].numaNodes);
+    }
+}
+
 static int AddProcessTracking(pid_t *pidArr, uint32_t *scanTime, uint32_t *duration, int len, int scanType)
 {
     int ret = 0;
@@ -2291,11 +2296,18 @@ static int AddProcessTracking(pid_t *pidArr, uint32_t *scanTime, uint32_t *durat
         return -ENOMEM;
     }
     for (int i = 0; i < len; i++) {
+        if (!NumaBitmapAlloc(&payload[i].numaNodes)) {
+            SMAP_LOGGER_ERROR("Alloc payload[%d] numaNodes failed.", i);
+            FreePayloadBitmaps(payload, i);
+            free(payload);
+            return -ENOMEM;
+        }
+    }
+    for (int i = 0; i < len; i++) {
         ret = SetProcessLocalNuma(pidArr[i], &payload[i].numaNodes, IsHugeMode());
         if (ret) {
             SMAP_LOGGER_ERROR("Query pid %d memory usage failed: %d.", pidArr[i], ret);
-            free(payload);
-            return ret;
+            goto out_free;
         }
         payload[i].pid = pidArr[i];
         payload[i].scanTime = scanTime[i];
@@ -2305,48 +2317,50 @@ static int AddProcessTracking(pid_t *pidArr, uint32_t *scanTime, uint32_t *durat
         if (attr) {
             int nrLocalNuma = GetNrLocalNuma();
             bool hasRemoteTracking = false;
-            for (int remoteNid = nrLocalNuma; remoteNid < nrLocalNuma + REMOTE_NUMA_NUM; remoteNid++) {
+            int remoteNid;
+            for_each_remote_nid(remoteNid)
+            {
                 if (InAttrL2(attr, remoteNid)) {
                     hasRemoteTracking = true;
                     if (scanType == NORMAL_SCAN && !IsOnlineRemoteNidValid(remoteNid)) {
                         SMAP_LOGGER_ERROR("pid %d remote node %d is invalid, scan type is %d.", attr->pid, remoteNid,
                                           scanType);
-                        free(payload);
                         PutProcessAttr(attr);
-                        return -EINVAL;
+                        ret = -EINVAL;
+                        goto out_free;
                     }
                 }
             }
             if (scanType == NORMAL_SCAN && !hasRemoteTracking) {
                 SMAP_LOGGER_ERROR("pid %d has no remote tracking node, scan type can not be %d.", pidArr[i], scanType);
-                free(payload);
                 PutProcessAttr(attr);
-                return -EINVAL;
+                ret = -EINVAL;
+                goto out_free;
             }
-            /* Keep every historically tracked remote node when changing scan type. */
-            payload[i].numaNodes |= attr->numaAttr.numaNodes & REMOTE_NUMA_MASK;
+            /* numaAttr.numaNodes is user-synthesized from page-count readback:
+             * duplicate add keeps the current value, no bitmap re-sent here. */
         } else if (scanType == NORMAL_SCAN) {
             SMAP_LOGGER_ERROR("pid %d is not managed, scan type can not be %d.", pidArr[i], scanType);
-            free(payload);
             PutProcessAttr(attr);
-            return -EINVAL;
+            ret = -EINVAL;
+            goto out_free;
         } else {
-            ClearL2(&payload[i].numaNodes);
+            NumaClearL2(&payload[i].numaNodes, GetNrLocalNuma());
         }
         int pidTypeDetected = attr ? attr->type : GetPidTypeFromComm(pidArr[i]);
         if (!IsPidTypeValid(pidTypeDetected)) {
             SMAP_LOGGER_ERROR("pid %d type detect failed: %d.", pidArr[i], pidTypeDetected);
-            free(payload);
             PutProcessAttr(attr);
-            return -EINVAL;
+            ret = -EINVAL;
+            goto out_free;
         }
         if (scanType != STATISTIC_SCAN && !IsPidTypeCompatibleWithMode(pidTypeDetected)) {
             SMAP_LOGGER_ERROR("pid %d type %d not allowed in current page mode "
-                              "(4K VM and 2M process unsupported).",
+                              "(2M process unsupported).",
                               pidArr[i], pidTypeDetected);
-            free(payload);
             PutProcessAttr(attr);
-            return -EINVAL;
+            ret = -EINVAL;
+            goto out_free;
         }
         payload[i].pidType = (PidType)pidTypeDetected;
         PutProcessAttr(attr);
@@ -2355,6 +2369,8 @@ static int AddProcessTracking(pid_t *pidArr, uint32_t *scanTime, uint32_t *durat
     if (ret) {
         SMAP_LOGGER_ERROR("access module add pids error: %d.", ret);
     }
+out_free:
+    FreePayloadBitmaps(payload, len);
     free(payload);
     return ret;
 }
@@ -2368,8 +2384,9 @@ int ubturbo_smap_process_tracking_add(pid_t *pidArr, uint32_t *scanTime, uint32_
         SMAP_LOGGER_ERROR("Smap isn't running, add process tracking failed.");
         return -EPERM;
     }
-    if (!IsHugeMode() && scanType != STATISTIC_SCAN) {
-        SMAP_LOGGER_ERROR("Smap Add Process Tracking non-statistic scan requires huge mode, scanType %d.", scanType);
+    /* HAM 扫描依赖硬件访问监控，仅适用于 2M 虚机；4K 模式不支持。 */
+    if (!IsHugeMode() && scanType == HAM_SCAN) {
+        SMAP_LOGGER_ERROR("Smap Add Process Tracking HAM scan requires huge mode, scanType %d.", scanType);
         return -EINVAL;
     }
     ret = CheckAddProcessTrackingMsg(pidArr, scanTime, duration, len, scanType);
@@ -2402,16 +2419,22 @@ int ubturbo_smap_process_tracking_add(pid_t *pidArr, uint32_t *scanTime, uint32_
         }
         PutProcessAttr(attr);
 
-        ProcessParam param = { 0 };
-        param.count = 1;
-        param.pid = pidArr[i];
-        param.numaParam[0].ratio = 0;
-        param.numaParam[0].nid = DEFAULT_L2_NODE;
-        param.scanTime = scanTime[i];
-        param.duration = duration[i];
-        param.scanType = scanType;
-        param.numaParam[0].migrateMode = MIG_RATIO_MODE;
-        ret = ProcessAddManage(&param, NULL);
+        /* ProcessParam 含节点定维数组（约数十KB），超过栈使用约束，改堆分配 */
+        ProcessParam *param = calloc(1, sizeof(*param));
+        if (param == NULL) {
+            SMAP_LOGGER_ERROR("Add process tracking %d failed: -ENOMEM.", pidArr[i]);
+            return -ENOMEM;
+        }
+        param->count = 1;
+        param->pid = pidArr[i];
+        param->numaParam[0].ratio = 0;
+        param->numaParam[0].nid = DEFAULT_L2_NODE;
+        param->scanTime = scanTime[i];
+        param->duration = duration[i];
+        param->scanType = scanType;
+        param->numaParam[0].migrateMode = MIG_RATIO_MODE;
+        ret = ProcessAddManage(param);
+        free(param);
         if (ret) {
             SMAP_LOGGER_ERROR("Add process tracking %d failed: %d.", pidArr[i], ret);
             return ret;
@@ -2509,6 +2532,10 @@ int ubturbo_smap_process_migrate_enable(pid_t *pidArr, int len, int enable, int 
     }
     if (!IsPidArrValid(pidArr, len, true)) {
         SMAP_LOGGER_ERROR("ubturbo_smap_process_migrate_enable not all pid is valid.");
+        return -EINVAL;
+    }
+    if (HasDuplicatePid(pidArr, len)) {
+        SMAP_LOGGER_ERROR("ubturbo_smap_process_migrate_enable duplicate pid found.");
         return -EINVAL;
     }
     SMAP_LOGGER_DEBUG("ubturbo_smap_process_migrate_enable parameters are all valid.");
@@ -2664,7 +2691,7 @@ static bool IsMigrateOutPayloadRemoteTargetZero(const struct MigrateOutPayload *
     if (!payload || payload->count < 0) {
         return false;
     }
-    if (payload->count > REMOTE_NUMA_NUM) {
+    if (payload->count > SMAP_MAX_NUMNODES) {
         return false;
     }
     if (payload->count == 0) {
@@ -2707,6 +2734,7 @@ static void SetSyncWaitRemoteEmpty(struct MigrateOutMsg *msg, bool enable)
             continue;
         }
         attr->syncWaitRemoteEmpty = enable;
+        attr->syncWaitRemoteEmptySnapshotValid = false;
         SMAP_LOGGER_INFO("Pid %d sync wait remote empty protection %s.", attr->pid, enable ? "enabled" : "disabled");
         PutProcessAttr(attr);
     }
@@ -2876,13 +2904,17 @@ static bool IsPidArrRemoteDestConflict(struct MigrateEscapeMsg *msg)
 
 static int GetAttrNidInitRatio(pid_t pid, int nid)
 {
-    int nrLocalNuma = GetNrLocalNuma();
     ProcessAttr *attr = GetProcessAttr(pid);
     if (!attr) {
         return -EINVAL;
     }
     int l1node = GetAttrL1(attr);
-    int curRatio = attr->strategyAttr.initRemoteMemRatio[l1node][nid - nrLocalNuma];
+    /* L1 位图为空返回 NUMA_NO_NODE(-1)，不可作 initRemoteMemRatio 第一维下标 */
+    if (l1node < 0) {
+        PutProcessAttr(attr);
+        return -EINVAL;
+    }
+    int curRatio = NM_AT(attr->strategyAttr.initRemoteMemRatio, l1node, nid);
     PutProcessAttr(attr);
     return curRatio;
 }
@@ -3130,9 +3162,22 @@ out:
     return ret;
 }
 
+/*
+ * 查询返回实际生效的扫描周期：NORMAL_SCAN 以最近一次成功下发的 appliedScan 为准
+ * （smap.period.file.config.switch=true 时文件值只体现在这里），attr->scanTime 保留
+ * per-pid 基线；非 NORMAL_SCAN 不参与文件周期覆盖，沿用配置值。
+ */
+static uint32_t GetEffectiveScanTime(const ProcessAttr *attr)
+{
+    if (attr->scanType == NORMAL_SCAN && attr->adaptivePeriod.appliedScan != 0) {
+        return attr->adaptivePeriod.appliedScan;
+    }
+    return attr->scanTime;
+}
+
 static int AssignOldProcessPayload(struct OldProcessPayload *result, ProcessAttr *attr, int l2Node)
 {
-    int len, l2Index;
+    int len;
     int nrLocalNuma = GetNrLocalNuma();
     int l1Node = GetAttrL1(attr);
     const ProcessRemoteTarget *target = FindProcessRemoteTarget(&attr->targetConfig, l2Node);
@@ -3141,16 +3186,15 @@ static int AssignOldProcessPayload(struct OldProcessPayload *result, ProcessAttr
         return -EINVAL;
     }
 
-    l2Index = l2Node - nrLocalNuma;
     len = sizeof(result->l1Node) / sizeof(result->l1Node[0]);
     result->pid = attr->pid;
-    result->ratio = target ? target->ratio : attr->strategyAttr.initRemoteMemRatio[l1Node][l2Index];
+    result->ratio = target ? target->ratio : NM_AT(attr->strategyAttr.initRemoteMemRatio, l1Node, l2Node);
     result->scanType = attr->scanType;
     result->type = attr->type;
     result->state = attr->state;
     result->l1Node[0] = l1Node;
     result->l2Node[0] = l2Node;
-    result->scanTime = attr->scanTime;
+    result->scanTime = GetEffectiveScanTime(attr);
     result->migrateMode = attr->migrateMode;
     result->memSize = target ? target->memSizeKB : 0;
     // only the first elem of l1Node and l2Node is used, so assign invalid nid to other elems
@@ -3203,12 +3247,15 @@ int ubturbo_smap_process_config_query(int nid, struct OldProcessPayload *result,
     struct PidSlot *all[MAX_PID_SLOTS];
     size_t n = PidSlotCollectRefs(manager, all, MAX_PID_SLOTS);
     for (size_t k = 0; k < n; k++) {
+        EnvMutexLock(&all[k]->attrLock);
         ProcessAttr *attr = all[k]->attr;
         if (!InAttrL2(attr, nid)) {
+            EnvMutexUnlock(&all[k]->attrLock);
             SMAP_LOGGER_INFO("Skip pid %d because L2 node != %d.", attr->pid, nid);
             continue;
         }
         ret = AssignOldProcessPayload(&result[i], attr, nid);
+        EnvMutexUnlock(&all[k]->attrLock);
         if (ret) {
             SMAP_LOGGER_ERROR("Smap pid %d config is invalid.", attr->pid);
             break;
@@ -3240,7 +3287,7 @@ int ubturbo_smap_remote_numa_freq_query(uint16_t *numa, uint64_t *freq, uint16_t
         SMAP_LOGGER_ERROR("ubturbo_smap_remote_numa_freq_query numa or freq is NULL.");
         return -EINVAL;
     }
-    if (length == 0 || length > REMOTE_NUMA_BITS) {
+    if (length == 0 || length > SMAP_MAX_NUMNODES) {
         SMAP_LOGGER_ERROR("ubturbo_smap_remote_numa_freq_query length %u invalid.", length);
         return -EINVAL;
     }

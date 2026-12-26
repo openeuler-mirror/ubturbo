@@ -12,6 +12,15 @@
 ###
 ### Options:
 ###     <target>                Build target used by Make
+###                             RPM packaging targets (rpmbuild + ubturbo.spec), must be
+###                             given explicitly; without a target only the CMake build runs:
+###                                 `all`           build every RPM defined in the spec into
+###                                                 output/ (ubturbo, ubturbo-rmrs, ubturbo-smap,
+###                                                 the -kmod/-dkms module packages, ubturbo-ucache,
+###                                                 ubturbo-devel)
+###                                 `ubturbo`       build the ubturbo RPM into output/
+###                                 `ubturbo-rmrs`  build the ubturbo-rmrs RPM into output/
+###                                 `ubturbo-smap`  build the ubturbo-smap RPM into output/
 ###     -h | --help             Show help message
 ###     -D | --debug            Build debug version
 ###     -C | --coverage         Generate coverage report files
@@ -21,9 +30,9 @@
 ###     -j | --jobs             Specifying running jobs for make
 ###     -v | --verbose          Verbose output
 ###     -V | --deploy-version   Release version for deploy
-###     -t | --target           Specifying build target, default is `all`
+###     -t | --target           Specifying build target; default (no target) is the CMake `all` build
 ###                             Supported targets:
-###                                 `all`       build all target in source code
+###                                 `all`       build all RPM packages (see above)
 ###                                 `3rdparty`  build 3rdparty libs
 ###                                 `test`      build all tests in test/ directory
 ###     -T | --type             Build type
@@ -36,6 +45,8 @@
 ###     --lsan                  Enable LeakSanitizer (LSAN)
 ###     --tsan                  Enable ThreadSanitizer (TSAN)
 ###     --ubsan                 Enable UndefinedBehaviorSanitizer (UBSAN)
+###     --no-package            Only run the CMake build even when the target is `all`
+###                             (used by the RPM %build step to avoid recursive packaging)
 
 # 函数内命令（后台命令）失败时，立即退出函数
 set -o errtrace
@@ -89,6 +100,8 @@ enable_coverage="OFF"
 enable_test="OFF"
 skip_run_tests="OFF"
 force_colored_output="OFF" # 强制启用ANSI颜色输出
+no_package="OFF"           # 仅执行 CMake 构建，不走 RPM 打包
+target_explicit="OFF"      # 目标是否由命令行显式给出（只有显式给出打包目标时才走 RPM 打包）
 
 # 判断是否在流水线构建
 build_in_ci=false
@@ -163,6 +176,7 @@ function parse_args() {
         -t | --target)
             if [[ $# -gt 1 && "$2" != "-"* ]]; then
                 build_target="$2"
+                target_explicit='ON'
                 shift 2
             else
                 log_info "Error: Argument required after -t|--target."
@@ -203,6 +217,10 @@ function parse_args() {
             skip_run_tests='ON'
             shift
             ;;
+        --no-package)
+            no_package='ON'
+            shift
+            ;;
         --asan)
             enable_asan='ON'
             shift
@@ -236,7 +254,10 @@ function parse_args() {
                 trans_params+=("$1")
             else
                 # 否则，可能是未识别的选项或默认的目标（取决于具体需求）
-                [ "$1" != "" ] && build_target="$1"
+                if [ "$1" != "" ]; then
+                    build_target="$1"
+                    target_explicit='ON'
+                fi
             fi
             shift
             ;;
@@ -359,6 +380,34 @@ START_TIME=$(date +%s.%N)
 cd "${PROJECT_ROOT_DIR}"
 
 parse_args "$@" # 解析脚本参数
+
+# RPM 打包目标：build.sh all / build.sh ubturbo / build.sh ubturbo-rmrs / build.sh ubturbo-smap
+# 仅在命令行显式给出上述目标时生效；不带目标（bash build.sh / bash build.sh -c）保持只做 CMake 构建，
+# 避免 CI 与日常编译被 rpmbuild 依赖（rpmbuild、kernel-devel、aarch64）卡住
+# 基于 ubturbo.spec 通过 scripts/rpm/package.sh 调用 rpmbuild，产物收集到 output/
+# --no-package 时跳过打包，只做 CMake 构建（spec 的 %build 内部使用，避免递归打包）
+if [[ $no_package != 'ON' ]] && [[ $target_explicit == 'ON' ]] &&
+    [[ $build_target == 'all' || $build_target == 'ubturbo' ||
+        $build_target == 'ubturbo-rmrs' || $build_target == 'ubturbo-smap' ]]; then
+    # 打包固定使用普通 Release 构建，不支持覆盖率与 sanitizer：显式给出这些选项时报错，而不是静默忽略
+    if [[ $build_type != 'Release' || $enable_coverage == 'ON' ||
+        $enable_asan == 'ON' || $enable_lsan == 'ON' ||
+        $enable_tsan == 'ON' || $enable_ubsan == 'ON' ]]; then
+        echo "Error: RPM packaging always uses a plain Release build; -T/-C/--asan/--lsan/--tsan/--ubsan are not supported." >&2
+        echo "Drop these options to build RPM packages, or add --no-package to only run the CMake build." >&2
+        exit 1
+    fi
+    bash "${PROJECT_ROOT_DIR}/scripts/rpm/package.sh" "$build_target"
+    exit $?
+fi
+
+# 旧的 CPack 打包方式（build.sh package）已废弃
+if [[ $build_target == 'package' ]]; then
+    echo "Error: 'build.sh package' (CPack) 已移除。" >&2
+    echo "请改用 'bash build.sh ubturbo' 或 'bash build.sh ubturbo-rmrs' 构建 RPM 包。" >&2
+    exit 1
+fi
+
 build_cmake     # 执行 CMake 构建
 
 END_TIME=$(date +%s.%N)

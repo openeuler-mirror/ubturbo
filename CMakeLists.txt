@@ -101,7 +101,7 @@ if(NOT RAPIDJSON_INCLUDE_DIR)
     set(RAPIDJSON_TARBALL_NAME "rapidjson-${RAPIDJSON_VERSION}.tar.gz")
     set(RAPIDJSON_TARBALL_SHA256 "bf7ced29704a1e696fbccf2a2b4ea068e7774fa37f6d7dd4039d0787f8bed98e")
     set(RAPIDJSON_DOWNLOAD_DIR ${CMAKE_BINARY_DIR}/3rdparty/rapidjson-download)
-    set(RAPIDJSON_OPENEULER_RAW_URL "https://gitcode.com/api/v5/repos/src-openeuler/rapidjson/raw/${RAPIDJSON_TARBALL_NAME}?ref=master")
+    set(RAPIDJSON_OPENEULER_RAW_URL "https://gitee.com/src-openeuler/rapidjson/raw/master/${RAPIDJSON_TARBALL_NAME}")
     set(RAPIDJSON_INCLUDE_DIR ${RAPIDJSON_DOWNLOAD_DIR}/rapidjson-${RAPIDJSON_VERSION}/include)
     if(NOT EXISTS ${RAPIDJSON_INCLUDE_DIR})
         message(STATUS "rapidjson: fetch from src-openeuler ${RAPIDJSON_TARBALL_NAME}")
@@ -143,69 +143,8 @@ file(COPY ${PROJECT_SOURCE_DIR}/conf/
 )
 
 # ------------------------------
-# 安装配置（组件化）
+# RPM 打包说明
 # ------------------------------
-# 组件 : rmrs
-install(
-  TARGETS ub_turbo_exec
-  DESTINATION bin
-  COMPONENT rmrs
-)
-install(
-  DIRECTORY ${CMAKE_BINARY_DIR}/lib/
-  DESTINATION lib
-  COMPONENT rmrs
-  PATTERN "libcli_agent.so" EXCLUDE
-  PATTERN "libcli_ubturbo_plugin.so" EXCLUDE
-)
-install(
-  DIRECTORY ${CMAKE_BINARY_DIR}/conf/
-  DESTINATION conf
-  COMPONENT rmrs
-)
-install(
-  FILES ${PROJECT_SOURCE_DIR}/build/rpm/ubturbo.service
-  DESTINATION scripts
-  COMPONENT rmrs
-)
-# 安装脚本文件
-install(
-  PROGRAMS ${PROJECT_SOURCE_DIR}/build/rpm/cat.sh
-  DESTINATION bin
-  COMPONENT rmrs
-)
-# ------------------------------
-# CPack 配置
-# ------------------------------
-
-file(READ "/etc/openEuler-release" OS_RELEASE_CONTENT)
- 
-# 匹配 openEuler release 22.03 (LTS-SP1)
-string(REGEX MATCH "([0-9]+)\\.([0-9]+).*-?SP-?([0-9]+)" _ "${OS_RELEASE_CONTENT}")
- 
-# 拼接为 oe2203sp1
-set(OS_VERSION "oe${CMAKE_MATCH_1}${CMAKE_MATCH_2}sp${CMAKE_MATCH_3}")
- 
-message(STATUS "OS_VERSION = ${OS_VERSION}")
-
-set(CPACK_GENERATOR "RPM")
-set(CPACK_PACKAGE_NAME "ubturbo")
-set(CPACK_PACKAGE_VERSION "1.1.1")
-set(CPACK_PACKAGE_RELEASE "1")
-set(CPACK_OUTPUT_FILE_PREFIX "${CMAKE_BINARY_DIR}/output")
-set(CPACK_PACKAGING_INSTALL_PREFIX "/opt/ubturbo")
-set(CPACK_COMPONENTS_ALL rmrs)
-
-# ------------------------------
-# 配置 RPM
-# ------------------------------
-# 指定不同组件的打包规则
-set(CPACK_RPM_COMPONENT_INSTALL ON)
-set(CPACK_RPM_rmrs_FILE_NAME "ubturbo-rmrs-${CPACK_PACKAGE_VERSION}-${CPACK_PACKAGE_RELEASE}.${OS_VERSION}.aarch64.rpm")
-
-set(CPACK_RPM_PRE_INSTALL_SCRIPT_FILE "${CMAKE_SOURCE_DIR}/build/rpm/pre_install.sh")
-set(CPACK_RPM_POST_INSTALL_SCRIPT_FILE "${CMAKE_SOURCE_DIR}/build/rpm/post_install.sh")
-set(CPACK_RPM_PRE_UNINSTALL_SCRIPT_FILE "${CMAKE_SOURCE_DIR}/build/rpm/pre_uninstall.sh")
-set(CPACK_RPM_POST_UNINSTALL_SCRIPT_FILE "${CMAKE_SOURCE_DIR}/build/rpm/post_uninstall.sh")
-
-include(CPack)
+# RPM 打包不再使用 CPack，改为基于仓库根目录的 ubturbo.spec 通过 rpmbuild 构建。
+# 入口：bash build.sh ubturbo 或 bash build.sh ubturbo-rmrs
+#（内部调用 scripts/rpm/package.sh），产物位于 output/。
